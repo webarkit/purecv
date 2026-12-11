@@ -863,6 +863,44 @@ mod imgproc_tests {
         }
     }
 
+    /// A tall one-column ellipse: `r * r` must not overflow `i32` for `r > 46340` (a panic in
+    /// a debug build). Every row of a one-column ellipse holds its centre column.
+    #[test]
+    #[cfg_attr(miri, ignore)] // 92683 rows; the arithmetic is the same at any size
+    fn test_get_structuring_element_tall_ellipse_does_not_overflow() {
+        let height = 2 * 46341 + 1;
+        let kernel = get_structuring_element(
+            MorphShapes::Ellipse,
+            types::Size::new(1_usize, height),
+            types::Point::new(-1_i32, -1_i32),
+        )
+        .unwrap();
+        assert_eq!((kernel.rows, kernel.cols), (height, 1));
+        assert!(kernel.data.iter().all(|&v| v == 1));
+    }
+
+    /// An empty kernel stands for a `(1 + 2 * iterations)`-square rectangle anchored at
+    /// `iterations`. When that side overflows `usize` or the anchor does not fit in `i32`,
+    /// erode and dilate return `InvalidInput` before allocating anything.
+    #[test]
+    fn test_empty_kernel_iterations_overflow_returns_error() {
+        let src = Matrix::<u8>::new(4, 4, 1);
+        let empty = Matrix::<u8>::new(0, 0, 1);
+        let centre = types::Point::new(-1_i32, -1_i32);
+        for iterations in [usize::MAX, usize::MAX / 2 + 1, i32::MAX as usize + 1] {
+            let e = erode(&src, &empty, centre, iterations, BorderTypes::Constant);
+            assert!(
+                matches!(e, Err(PureCvError::InvalidInput(_))),
+                "erode {iterations}"
+            );
+            let d = dilate(&src, &empty, centre, iterations, BorderTypes::Constant);
+            assert!(
+                matches!(d, Err(PureCvError::InvalidInput(_))),
+                "dilate {iterations}"
+            );
+        }
+    }
+
     #[test]
     fn test_erode_basic() {
         // 5×5 image with a bright 3×3 block in the centre

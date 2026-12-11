@@ -34,7 +34,7 @@
  *
  */
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{format, string::ToString, vec::Vec};
 // `vec!` is only used by the SIMD-only separable kernel below.
 #[cfg(feature = "simd")]
 use alloc::vec;
@@ -179,9 +179,11 @@ pub fn get_structuring_element(
             MorphShapes::Ellipse => {
                 let dy = ii - r;
                 if dy.abs() <= r {
-                    // saturate_cast<int>: rounded half to even, as OpenCV.
+                    // saturate_cast<int>: rounded half to even, as OpenCV. The radicand is
+                    // computed in i64: `r * r` overflows i32 once r > 46340.
+                    let (r64, dy64) = (i64::from(r), i64::from(dy));
                     let dx = i32::saturate_from_f64(
-                        c as f64 * Float::sqrt(((r * r - dy * dy) as f64) * inv_r2),
+                        c as f64 * Float::sqrt(((r64 * r64 - dy64 * dy64) as f64) * inv_r2),
                     );
                     let j1 = (c - dx).max(0);
                     let j2 = (c + dx + 1).min(ksize.width as i32);
@@ -543,10 +545,23 @@ where
 /// rectangle anchored at `(iterations, iterations)`, applied once.
 /// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L960-L965>
 fn empty_kernel_substitute(iterations: usize) -> Result<(Matrix<u8>, Point<i32>)> {
-    let side = 1 + 2 * iterations;
+    // Checked before anything is allocated: the side must not overflow, the anchor must fit
+    // in i32 and the area in usize. Sizes that can be represented are not refused, as
+    // OpenCV would allocate them.
+    let too_large = || {
+        PureCvError::InvalidInput(format!(
+            "An empty kernel with {iterations} iterations needs a rectangle too large to represent"
+        ))
+    };
+    let anchor = i32::try_from(iterations).map_err(|_| too_large())?;
+    let side = iterations
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(too_large)?;
+    side.checked_mul(side).ok_or_else(too_large)?;
     let kernel =
         get_structuring_element(MorphShapes::Rect, Size::new(side, side), Point::new(-1, -1))?;
-    Ok((kernel, Point::new(iterations as i32, iterations as i32)))
+    Ok((kernel, Point::new(anchor, anchor)))
 }
 
 /// Erodes an image by using a specific structuring element.
