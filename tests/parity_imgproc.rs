@@ -683,10 +683,6 @@ fn erode_dilate_match_opencv() {
 
 /// Multi-channel u8 erode matches, but panics with `--features simd` (separable SIMD path).
 #[test]
-#[cfg_attr(
-    feature = "simd",
-    ignore = "diverges from OpenCV 4.10.0 with --features simd (panics), see #234"
-)]
 fn erode_multichannel_matches_opencv() {
     let src = pattern_u8(6, 7, 3);
     let k3 = get_structuring_element(MorphShapes::Rect, Size::new(3, 3), anchor()).unwrap();

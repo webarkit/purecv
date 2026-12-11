@@ -363,8 +363,8 @@ where
     let row_stride = cols * channels;
 
     // Step 1: Horizontal min/max into `tmp`
-    // We pad each source row by kcols-1 elements using border interpolation,
-    // then run simd_row_min_max across the padded row.
+    // We pad each source row by kcols-1 pixels (`(kcols-1) * channels` elements) using
+    // border interpolation, then run simd_row_min_max across the padded row.
     let mut tmp = vec![
         if is_erode {
             T::max_value()
@@ -375,9 +375,11 @@ where
     ];
 
     let process_row_h = |row: usize, dst_row: &mut [T]| {
+        // Padding widths in pixels; the buffer is indexed in elements.
         let pad_left = ax as usize;
         let pad_right = (kcols as i32 - 1 - ax) as usize;
-        let padded_len = pad_left + cols * channels + pad_right;
+        let left_len = pad_left * channels;
+        let padded_len = (pad_left + cols + pad_right) * channels;
         let mut padded = vec![
             if is_erode {
                 T::max_value()
@@ -390,7 +392,7 @@ where
         // Fill padded buffer
         for col in 0..cols {
             for ch in 0..channels {
-                padded[pad_left + col * channels + ch] =
+                padded[left_len + col * channels + ch] =
                     *src.get(row, col, ch).unwrap_or(&T::default());
             }
         }
@@ -413,7 +415,7 @@ where
             for ch in 0..channels {
                 let bc = border_interpolate(src_col, cols as i32, border_type);
                 if bc >= 0 {
-                    padded[(pad_left + cols * channels) + i * channels + ch] =
+                    padded[left_len + cols * channels + i * channels + ch] =
                         *src.get(row, bc as usize, ch).unwrap_or(&T::default());
                 }
             }

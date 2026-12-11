@@ -834,6 +834,74 @@ mod imgproc_tests {
         assert_eq!(*eroded.get(1, 2, 0).unwrap(), 0);
     }
 
+    /// #234: rectangular kernels take the separable SIMD path under `--features simd`.
+    /// Its horizontal padding was sized in pixels but indexed in elements, so any
+    /// multichannel input panicked. Rows of at least 64 elements reach the SIMD lanes;
+    /// the result must equal a direct min/max over the kernel window.
+    #[test]
+    fn test_morph_rect_multichannel_wide_rows_match_direct_window() {
+        fn direct(
+            src: &Matrix<u8>,
+            kw: usize,
+            kh: usize,
+            border: BorderTypes,
+            is_erode: bool,
+        ) -> Vec<u8> {
+            let (rows, cols, ch) = (src.rows as i32, src.cols as i32, src.channels);
+            let (ax, ay) = ((kw / 2) as i32, (kh / 2) as i32);
+            let mut out = Vec::with_capacity(src.data.len());
+            for y in 0..rows {
+                for x in 0..cols {
+                    for c in 0..ch {
+                        let mut acc = if is_erode { u8::MAX } else { u8::MIN };
+                        for dy in 0..kh as i32 {
+                            for dx in 0..kw as i32 {
+                                let (mut sy, mut sx) = (y + dy - ay, x + dx - ax);
+                                let inside = sy >= 0 && sy < rows && sx >= 0 && sx < cols;
+                                if !inside {
+                                    if border == BorderTypes::Constant {
+                                        continue;
+                                    }
+                                    sy = sy.clamp(0, rows - 1);
+                                    sx = sx.clamp(0, cols - 1);
+                                }
+                                let v = *src.get(sy as usize, sx as usize, c).unwrap();
+                                acc = if is_erode { acc.min(v) } else { acc.max(v) };
+                            }
+                        }
+                        out.push(acc);
+                    }
+                }
+            }
+            out
+        }
+
+        for channels in [3_usize, 4] {
+            // 24 px * 3 ch = 72 and 24 px * 4 ch = 96 elements per row.
+            let (rows, cols) = (5_usize, 24_usize);
+            let data: Vec<u8> = (0..rows * cols * channels)
+                .map(|i| ((i * 37 + (i / 7) * 11) % 256) as u8)
+                .collect();
+            let src = Matrix::from_vec(rows, cols, channels, data);
+            for (kw, kh) in [(3_usize, 3_usize), (5, 3)] {
+                let kernel = get_structuring_element(
+                    MorphShapes::Rect,
+                    types::Size::new(kw, kh),
+                    types::Point::new(-1_i32, -1_i32),
+                )
+                .unwrap();
+                for border in [BorderTypes::Constant, BorderTypes::Replicate] {
+                    let anchor = types::Point::new(-1, -1);
+                    let e = erode(&src, &kernel, anchor, 1, border).unwrap();
+                    let d = dilate(&src, &kernel, anchor, 1, border).unwrap();
+                    let ctx = format!("{channels} ch, {kw}x{kh}, {border:?}");
+                    assert_eq!(e.data, direct(&src, kw, kh, border, true), "erode {ctx}");
+                    assert_eq!(d.data, direct(&src, kw, kh, border, false), "dilate {ctx}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_dilate_basic() {
         // 5×5 image with a single bright pixel at the centre
