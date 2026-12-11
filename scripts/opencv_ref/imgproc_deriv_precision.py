@@ -95,6 +95,12 @@ def main() -> None:
             "sigma_1e9_u8": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.uint8), (0, 0), 1e9)),
             "sigma_1e9_f32": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.float32), (0, 0), 1e9)),
             "sigma_nan": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.uint8), (0, 0), float("nan"))),
+            "sigma_4e8_u8": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.uint8), (0, 0), 4e8)),
+            "sigma_4e8_f32": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.float32), (0, 0), 4e8)),
+            "sigma_nan_f32": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.float32), (0, 0), float("nan"))),
+            "sigma_inf_f32": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.float32), (0, 0), float("inf"))),
+            "width3_sigma2_inf_u8": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.uint8), (3, 0), 1.0, sigmaY=float("inf"))),
+            "sigma_100_u8_shape": attempt(lambda: cv2.GaussianBlur(np.zeros((5, 5), np.uint8), (0, 0), 100.0).shape),
             "kernel_sigma_inf_k5": attempt(lambda: cv2.getGaussianKernel(5, float("inf")).ravel()),
         },
     }

@@ -51,7 +51,7 @@
 //! `docs/parity/AGENTS.md`).
 
 use purecv::core::types::{BorderTypes, Point2i, Scalar, Size, Size2i, TermCriteria, TermType};
-use purecv::core::{Matrix, Point2f};
+use purecv::core::{Matrix, Point2f, PureCvError};
 use purecv::imgproc::*;
 
 use ocv::*;
@@ -224,6 +224,38 @@ fn gaussian_blur_ksize_from_sigma() {
         auto.data,
         OCV_GAUSSIAN_BLUR_U8_K0_SIGMA1_AUTO_KSIZE.to_vec()
     );
+}
+
+/// OpenCV derives the size as `cvRound(sigma * (u8 ? 3 : 4) * 2 + 1) | 1` and asserts that it
+/// is positive and odd. For sigma = inf, NaN or 1e9 that assert fails (-215): an out-of-range
+/// `cvRound` gives `INT_MIN`, and NaN leaves the size at 0
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L280-L300>).
+/// Values: `scripts/opencv_ref/imgproc_deriv_precision.py`, key `gaussian_size`. purecv must
+/// return `InvalidInput` without allocating the kernel. A large size that fits is accepted.
+#[test]
+fn gaussian_blur_rejects_sizes_from_sigma_that_overflow() {
+    let u8_src = Matrix::<u8>::new(5, 5, 1);
+    let f32_src = Matrix::<f32>::new(5, 5, 1);
+    for sigma in [f64::INFINITY, f64::NAN, 1e9, 4e8] {
+        assert!(
+            matches!(
+                gaussian_blur(&u8_src, Size2i::new(0, 0), sigma, 0.0, B101),
+                Err(PureCvError::InvalidInput(_))
+            ),
+            "u8 sigma {sigma}"
+        );
+        assert!(
+            matches!(
+                gaussian_blur(&f32_src, Size2i::new(0, 0), sigma, 0.0, B101),
+                Err(PureCvError::InvalidInput(_))
+            ),
+            "f32 sigma {sigma}"
+        );
+    }
+    // A fixed width with an overflowing height from sigma2.
+    assert!(gaussian_blur(&u8_src, Size2i::new(3, 0), 1.0, f64::INFINITY, B101).is_err());
+    // sigma 100: a 601-tap kernel, which OpenCV accepts.
+    assert!(gaussian_blur(&u8_src, Size2i::new(0, 0), 100.0, 0.0, B101).is_ok());
 }
 
 /// OpenCV: sigma2 = 0 means sigma2 = sigma1 for any ksize. purecv clones the width kernel for

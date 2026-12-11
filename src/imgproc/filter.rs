@@ -396,7 +396,17 @@ fn gaussian_kernel_sizes(
 ) -> Result<(Size2i, f64, f64)> {
     let sigma2 = if sigma2 <= 0.0 { sigma1 } else { sigma2 };
     let factor = if is_u8 { 3.0 } else { 4.0 };
-    let auto = |s: f64| -> i32 { i32::saturate_from_f64(s * factor * 2.0 + 1.0) | 1 };
+    // cvRound gives INT_MIN for a value outside int (x86 cvtsd2si), so an infinite sigma or one
+    // whose size overflows int fails the check below, as in OpenCV, before any allocation.
+    // Below 2147483647.5 the rounded value fits (2147483647.5 itself rounds to an even 2^31).
+    let auto = |s: f64| -> i32 {
+        let v = s * factor * 2.0 + 1.0;
+        if v.is_finite() && v < 2_147_483_647.5 {
+            i32::saturate_from_f64(v) | 1
+        } else {
+            i32::MIN
+        }
+    };
     let mut ksize = ksize;
     if ksize.width <= 0 && sigma1 > 0.0 {
         ksize.width = auto(sigma1);
@@ -493,7 +503,8 @@ fn gaussian_blur_u8_fixed(
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] when a kernel size is even, or non-positive with a
-/// non-positive sigma.
+/// non-positive or NaN sigma, or when a size derived from an infinite or very large sigma
+/// does not fit in `i32` (OpenCV fails its assert in all these cases).
 pub fn gaussian_blur<T>(
     src: &Matrix<T>,
     ksize: Size2i,
