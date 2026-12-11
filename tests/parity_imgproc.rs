@@ -868,10 +868,6 @@ fn threshold_u8_pixels_match_opencv() {
 /// A threshold below 0 sets every pixel to maxval. The u8 SIMD kernel clamps the threshold to
 /// [0, 255] first, so with `--features simd` pixels equal to 0 stay 0.
 #[test]
-#[cfg_attr(
-    feature = "simd",
-    ignore = "diverges from OpenCV 4.10.0 with --features simd, see #235"
-)]
 fn threshold_u8_negative_thresh_matches_opencv() {
     let src = pattern_u8(8, 8, 1);
     let (_, dst) = threshold(&src, -1.0, 200.0, ThresholdTypes::THRESH_BINARY).unwrap();
@@ -882,7 +878,6 @@ fn threshold_u8_negative_thresh_matches_opencv() {
 /// `maxval = saturate_cast(cvRound(maxval))`. Flipped by the fix for #235; the integer
 /// truncation it also hits is #157.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #235"]
 fn threshold_integer_floors_thresh_and_rounds_maxval() {
     let src = pattern_u8(8, 8, 1);
     let (ret, _) = threshold(&src, 127.5, 200.0, ThresholdTypes::THRESH_BINARY).unwrap();
@@ -897,6 +892,166 @@ fn threshold_integer_floors_thresh_and_rounds_maxval() {
         dst.data,
         OCV_THRESHOLD_I16_BINARY_T20_5_M90_6_1.to_vec(),
         "i16"
+    );
+}
+
+/// `imgproc_threshold.py`: `((x*x + 7*y*x + 3*y) * 37) % 256` on 4x80 (every u8 value).
+fn threshold_wide_u8() -> Matrix<u8> {
+    let mut data = Vec::with_capacity(4 * 80);
+    for y in 0..4 {
+        for x in 0..80 {
+            data.push((((x * x + 7 * y * x + 3 * y) * 37) % 256) as u8);
+        }
+    }
+    Matrix::from_vec(4, 80, 1, data)
+}
+
+/// `imgproc_threshold.py`: a histogram peaked right of centre (the triangle method's
+/// flipped branch).
+fn threshold_skewed_u8() -> Matrix<u8> {
+    let mut data = Vec::with_capacity(4 * 80);
+    for y in 0..4 {
+        for x in 0..80 {
+            let v = if (x + y) % 5 == 0 {
+                (x * 7 + y * 13) % 120
+            } else {
+                200 + (x + 3 * y) % 40
+            };
+            data.push(v as u8);
+        }
+    }
+    Matrix::from_vec(4, 80, 1, data)
+}
+
+/// `sum((i + 1) * (v - min)) mod 2^32`, the script's checksum.
+fn threshold_checksum<T: Copy + Into<i64>>(data: &[T], min: i64) -> u32 {
+    data.iter().enumerate().fold(0_u32, |acc, (i, &v)| {
+        acc.wrapping_add((i as u32 + 1).wrapping_mul((v.into() - min) as u32))
+    })
+}
+
+/// #235 on rows of 80 elements (the u8 SIMD lanes): floored thresh, rounded and saturated
+/// maxval, TRUNC writing the floored thresh and the out-of-range shortcuts, on u8, i16 and
+/// u16 with the five types (`fixed`).
+#[test]
+fn threshold_integer_depths_wide_rows_match_opencv() {
+    let u8src = threshold_wide_u8();
+    let i16src = Matrix::from_vec(
+        4,
+        80,
+        1,
+        u8src.data.iter().map(|&v| v as i16 * 127 - 16000).collect(),
+    );
+    let u16src = Matrix::from_vec(
+        4,
+        80,
+        1,
+        u8src.data.iter().map(|&v| v as u16 * 257).collect(),
+    );
+    for &(depth, ty, t, m, ret, sum) in ocv_threshold::FIXED {
+        let ctx = format!("{depth} {ty:?} t {t} m {m}");
+        let (got_ret, got_sum) = match depth {
+            "u8" => {
+                let (r, d) = threshold(&u8src, t, m, ty).unwrap();
+                (r, threshold_checksum(&d.data, 0))
+            }
+            "i16" => {
+                let (r, d) = threshold(&i16src, t, m, ty).unwrap();
+                (r, threshold_checksum(&d.data, i16::MIN as i64))
+            }
+            _ => {
+                let (r, d) = threshold(&u16src, t, m, ty).unwrap();
+                (r, threshold_checksum(&d.data, 0))
+            }
+        };
+        assert_eq!(got_ret, ret, "returned thresh, {ctx}");
+        assert_eq!(got_sum, sum, "checksum, {ctx}");
+    }
+    let (r, d) = threshold(&u8src, -1.0, 200.0, ThresholdTypes::THRESH_BINARY).unwrap();
+    assert_eq!(r, ocv_threshold::FULL_U8_BINARY_T_1_M200_RET);
+    assert_eq!(d.data, ocv_threshold::FULL_U8_BINARY_T_1_M200.to_vec());
+}
+
+/// `THRESH_OTSU` (u8, u16) and `THRESH_TRIANGLE` (u8, both histogram orientations) through
+/// `threshold_with` (`auto`).
+#[test]
+fn threshold_with_otsu_and_triangle_match_opencv() {
+    let u8src = threshold_wide_u8();
+    let skew = threshold_skewed_u8();
+    let u16src = Matrix::from_vec(
+        4,
+        80,
+        1,
+        u8src.data.iter().map(|&v| v as u16 * 257).collect(),
+    );
+    for &(img, method, ty, m, ret, sum) in ocv_threshold::AUTO {
+        let auto = if method == "otsu" {
+            AutoThreshold::Otsu
+        } else {
+            AutoThreshold::Triangle
+        };
+        let ctx = format!("{img} {method} {ty:?}");
+        let (got_ret, got_sum) = match img {
+            "u16" => {
+                let (r, d) = threshold_with(&u16src, 0.0, m, ty, auto).unwrap();
+                (r, threshold_checksum(&d.data, 0))
+            }
+            _ => {
+                let src = if img == "u8" { &u8src } else { &skew };
+                let (r, d) = threshold_with(src, 0.0, m, ty, auto).unwrap();
+                (r, threshold_checksum(&d.data, 0))
+            }
+        };
+        assert_eq!(got_ret, ret, "returned thresh, {ctx}");
+        assert_eq!(got_sum, sum, "checksum, {ctx}");
+    }
+    let (r, d) = threshold_with(
+        &skew,
+        0.0,
+        255.0,
+        ThresholdTypes::THRESH_BINARY,
+        AutoThreshold::Triangle,
+    )
+    .unwrap();
+    assert_eq!(r, ocv_threshold::FULL_SKEW_TRIANGLE_BINARY_RET);
+    assert_eq!(d.data, ocv_threshold::FULL_SKEW_TRIANGLE_BINARY.to_vec());
+}
+
+/// `imgproc_threshold.py`, `rejected`: OpenCV rejects `CV_8S` and `CV_32S`, Otsu on
+/// anything but single-channel u8/u16 and the triangle method on anything but
+/// single-channel u8.
+#[test]
+fn threshold_rejects_what_opencv_rejects() {
+    let u8src = threshold_wide_u8();
+    let b = ThresholdTypes::THRESH_BINARY;
+    let i8src = Matrix::from_vec(4, 80, 1, u8src.data.iter().map(|&v| v as i8).collect());
+    assert!(threshold(&i8src, 10.0, 20.0, b).is_err(), "i8");
+    let i32src = Matrix::from_vec(4, 80, 1, u8src.data.iter().map(|&v| v as i32).collect());
+    assert!(threshold(&i32src, 10.0, 20.0, b).is_err(), "i32");
+    let c3 = Matrix::from_vec(
+        4,
+        80,
+        3,
+        u8src.data.iter().flat_map(|&v| [v, v, v]).collect(),
+    );
+    assert!(
+        threshold_with(&c3, 0.0, 255.0, b, AutoThreshold::Otsu).is_err(),
+        "otsu u8c3"
+    );
+    let f32src = to_f32(&u8src);
+    assert!(
+        threshold_with(&f32src, 0.0, 255.0, b, AutoThreshold::Otsu).is_err(),
+        "otsu f32"
+    );
+    let i16src = Matrix::from_vec(4, 80, 1, u8src.data.iter().map(|&v| v as i16).collect());
+    assert!(
+        threshold_with(&i16src, 0.0, 255.0, b, AutoThreshold::Otsu).is_err(),
+        "otsu i16"
+    );
+    let u16src = Matrix::from_vec(4, 80, 1, u8src.data.iter().map(|&v| v as u16).collect());
+    assert!(
+        threshold_with(&u16src, 0.0, 255.0, b, AutoThreshold::Triangle).is_err(),
+        "triangle u16"
     );
 }
 
@@ -2317,4 +2472,27 @@ mod ocv_gaussian {
     /// `blur_checksum`: (channels, kw, kh, sigma1, sigma2, border, checksum).
     #[rustfmt::skip]
     pub const BLUR_CHECKSUMS: &[(usize, i32, i32, f64, f64, &str, u32)] = &[(1, 3, 3, 0.0, 0.0, "Reflect101", 25803626), (3, 3, 3, 0.0, 0.0, "Reflect101", 8310688), (1, 5, 5, 0.0, 0.0, "Reflect101", 25760980), (3, 5, 5, 0.0, 0.0, "Reflect101", 8280566), (1, 7, 7, 0.0, 0.0, "Reflect101", 25745820), (3, 7, 7, 0.0, 0.0, "Reflect101", 8274462), (1, 9, 9, 0.0, 0.0, "Reflect101", 25728715), (3, 9, 9, 0.0, 0.0, "Reflect101", 8269710), (1, 11, 11, 0.0, 0.0, "Reflect101", 25701654), (3, 11, 11, 0.0, 0.0, "Reflect101", 8270533), (1, 5, 5, 1.5, 0.0, "Reflect101", 25767188), (3, 5, 5, 1.5, 0.0, "Reflect101", 8273664), (1, 7, 7, 2.0, 2.0, "Reflect101", 25720101), (3, 7, 7, 2.0, 2.0, "Reflect101", 8272044), (1, 13, 13, 3.3, 0.0, "Reflect101", 25627477), (3, 13, 13, 3.3, 0.0, "Reflect101", 8273041), (1, 31, 31, 0.0, 0.0, "Reflect101", 25546880), (3, 31, 31, 0.0, 0.0, "Reflect101", 8274521), (1, 3, 5, 1.5, 0.0, "Reflect101", 25774470), (3, 3, 5, 1.5, 0.0, "Reflect101", 8262411), (1, 7, 3, 0.8, 2.5, "Reflect101", 25789298), (3, 7, 3, 0.8, 2.5, "Reflect101", 8254735), (1, 0, 0, 1.0, 0.0, "Reflect101", 25741742), (3, 0, 0, 1.0, 0.0, "Reflect101", 8277716), (1, 0, 0, 2.2, 0.7, "Reflect101", 25684025), (3, 0, 0, 2.2, 0.7, "Reflect101", 8309189), (1, 3, 3, 0.0, 0.0, "Replicate", 25551559), (3, 3, 3, 0.0, 0.0, "Replicate", 8419771), (1, 5, 5, 0.0, 0.0, "Replicate", 25408834), (3, 5, 5, 0.0, 0.0, "Replicate", 8420148), (1, 7, 7, 0.0, 0.0, "Replicate", 25298405), (3, 7, 7, 0.0, 0.0, "Replicate", 8437802), (1, 9, 9, 0.0, 0.0, "Replicate", 25221714), (3, 9, 9, 0.0, 0.0, "Replicate", 8449436), (1, 11, 11, 0.0, 0.0, "Replicate", 25139142), (3, 11, 11, 0.0, 0.0, "Replicate", 8462263), (1, 5, 5, 1.5, 0.0, "Replicate", 25344799), (3, 5, 5, 1.5, 0.0, "Replicate", 8436887), (1, 7, 7, 2.0, 2.0, "Replicate", 25205970), (3, 7, 7, 2.0, 2.0, "Replicate", 8452686), (1, 13, 13, 3.3, 0.0, "Replicate", 24883401), (3, 13, 13, 3.3, 0.0, "Replicate", 8479276), (1, 31, 31, 0.0, 0.0, "Replicate", 24387888), (3, 31, 31, 0.0, 0.0, "Replicate", 8472582), (1, 3, 5, 1.5, 0.0, "Replicate", 25368546), (3, 3, 5, 1.5, 0.0, "Replicate", 8429121), (1, 7, 3, 0.8, 2.5, "Replicate", 25478220), (3, 7, 3, 0.8, 2.5, "Replicate", 8397654), (1, 0, 0, 1.0, 0.0, "Replicate", 25406761), (3, 0, 0, 1.0, 0.0, "Replicate", 8415968), (1, 0, 0, 2.2, 0.7, "Replicate", 25418559), (3, 0, 0, 2.2, 0.7, "Replicate", 8416977), (1, 3, 3, 0.0, 0.0, "Constant", 24089391), (3, 3, 3, 0.0, 0.0, "Constant", 7372190), (1, 5, 5, 0.0, 0.0, "Constant", 23217080), (3, 5, 5, 0.0, 0.0, "Constant", 6868006), (1, 7, 7, 0.0, 0.0, "Constant", 22218388), (3, 7, 7, 0.0, 0.0, "Constant", 6274563), (1, 9, 9, 0.0, 0.0, "Constant", 21475339), (3, 9, 9, 0.0, 0.0, "Constant", 5840459), (1, 11, 11, 0.0, 0.0, "Constant", 20737949), (3, 11, 11, 0.0, 0.0, "Constant", 5415939), (1, 5, 5, 1.5, 0.0, "Constant", 22572882), (3, 5, 5, 1.5, 0.0, "Constant", 6484438), (1, 7, 7, 2.0, 2.0, "Constant", 21368693), (3, 7, 7, 2.0, 2.0, "Constant", 5783579), (1, 13, 13, 3.3, 0.0, "Constant", 18182201), (3, 13, 13, 3.3, 0.0, "Constant", 4038556), (1, 31, 31, 0.0, 0.0, "Constant", 13812908), (3, 31, 31, 0.0, 0.0, "Constant", 2567789), (1, 3, 5, 1.5, 0.0, "Constant", 22685729), (3, 3, 5, 1.5, 0.0, "Constant", 6573080), (1, 7, 3, 0.8, 2.5, "Constant", 23613994), (3, 7, 3, 0.8, 2.5, "Constant", 7079722), (1, 0, 0, 1.0, 0.0, "Constant", 23291896), (3, 0, 0, 1.0, 0.0, "Constant", 6912812), (1, 0, 0, 2.2, 0.7, "Constant", 23747227), (3, 0, 0, 2.2, 0.7, "Constant", 7063824), (1, 3, 3, 0.0, 0.0, "Reflect", 25551559), (3, 3, 3, 0.0, 0.0, "Reflect", 8419771), (1, 5, 5, 0.0, 0.0, "Reflect", 25469862), (3, 5, 5, 0.0, 0.0, "Reflect", 8392909), (1, 7, 7, 0.0, 0.0, "Reflect", 25456846), (3, 7, 7, 0.0, 0.0, "Reflect", 8382690), (1, 9, 9, 0.0, 0.0, "Reflect", 25447311), (3, 9, 9, 0.0, 0.0, "Reflect", 8372252), (1, 11, 11, 0.0, 0.0, "Reflect", 25437359), (3, 11, 11, 0.0, 0.0, "Reflect", 8363219), (1, 5, 5, 1.5, 0.0, "Reflect", 25462617), (3, 5, 5, 1.5, 0.0, "Reflect", 8385869), (1, 7, 7, 2.0, 2.0, "Reflect", 25450456), (3, 7, 7, 2.0, 2.0, "Reflect", 8373618), (1, 13, 13, 3.3, 0.0, "Reflect", 25391726), (3, 13, 13, 3.3, 0.0, "Reflect", 8341616), (1, 31, 31, 0.0, 0.0, "Reflect", 25319399), (3, 31, 31, 0.0, 0.0, "Reflect", 8333908), (1, 3, 5, 1.5, 0.0, "Reflect", 25469363), (3, 3, 5, 1.5, 0.0, "Reflect", 8384445), (1, 7, 3, 0.8, 2.5, "Reflect", 25481024), (3, 7, 3, 0.8, 2.5, "Reflect", 8395862), (1, 0, 0, 1.0, 0.0, "Reflect", 25465030), (3, 0, 0, 1.0, 0.0, "Reflect", 8392582), (1, 0, 0, 2.2, 0.7, "Reflect", 25472000), (3, 0, 0, 2.2, 0.7, "Reflect", 8399519)];
+}
+// ---------------------------------------------------------------------------------------
+// imgproc_threshold.py (#235): threshold on rows of 80 elements, as [returned thresh,
+// sum((i + 1) * (v - type min)) mod 2^32], plus two full outputs.
+// ---------------------------------------------------------------------------------------
+
+mod ocv_threshold {
+    use purecv::imgproc::ThresholdTypes::{self, *};
+
+    /// `fixed`: (depth, type, thresh, maxval, returned thresh, checksum).
+    #[rustfmt::skip]
+    pub const FIXED: &[(&str, ThresholdTypes, f64, f64, f64, u32)] = &[("u8", THRESH_BINARY, 127.5, 200.0, 127.0, 5274600), ("u8", THRESH_BINARY_INV, 127.5, 200.0, 127.0, 4997400), ("u8", THRESH_TRUNC, 127.5, 200.0, 127.0, 4845737), ("u8", THRESH_TOZERO, 127.5, 200.0, 127.0, 5057890), ("u8", THRESH_TOZERO_INV, 127.5, 200.0, 127.0, 1496366), ("u8", THRESH_BINARY, -1.0, 200.0, -1.0, 10272000), ("u8", THRESH_BINARY_INV, -1.0, 200.0, -1.0, 0), ("u8", THRESH_TRUNC, -1.0, 200.0, -1.0, 0), ("u8", THRESH_TOZERO, -1.0, 200.0, -1.0, 6554256), ("u8", THRESH_TOZERO_INV, -1.0, 200.0, -1.0, 0), ("u8", THRESH_BINARY, -0.5, 254.6, -1.0, 13096800), ("u8", THRESH_BINARY_INV, -0.5, 254.6, -1.0, 0), ("u8", THRESH_TRUNC, -0.5, 254.6, -1.0, 0), ("u8", THRESH_TOZERO, -0.5, 254.6, -1.0, 6554256), ("u8", THRESH_TOZERO_INV, -0.5, 254.6, -1.0, 0), ("u8", THRESH_BINARY, 254.9, 1.5, 254.0, 258), ("u8", THRESH_BINARY_INV, 254.9, 1.5, 254.0, 102462), ("u8", THRESH_TRUNC, 254.9, 1.5, 254.0, 6554127), ("u8", THRESH_TOZERO, 254.9, 1.5, 254.0, 32895), ("u8", THRESH_TOZERO_INV, 254.9, 1.5, 254.0, 6521361), ("u8", THRESH_BINARY, 255.0, 300.0, 255.0, 0), ("u8", THRESH_BINARY_INV, 255.0, 300.0, 255.0, 13096800), ("u8", THRESH_TRUNC, 255.0, 300.0, 255.0, 6554256), ("u8", THRESH_TOZERO, 255.0, 300.0, 255.0, 0), ("u8", THRESH_TOZERO_INV, 255.0, 300.0, 255.0, 6554256), ("u8", THRESH_BINARY, 0.0, 2.5, 0.0, 102390), ("u8", THRESH_BINARY_INV, 0.0, 2.5, 0.0, 330), ("u8", THRESH_TRUNC, 0.0, 2.5, 0.0, 0), ("u8", THRESH_TOZERO, 0.0, 2.5, 0.0, 6554256), ("u8", THRESH_TOZERO_INV, 0.0, 2.5, 0.0, 0), ("u8", THRESH_BINARY, 100.7, 3.5, 100.0, 125088), ("u8", THRESH_BINARY_INV, 100.7, 3.5, 100.0, 80352), ("u8", THRESH_TRUNC, 100.7, 3.5, 100.0, 4055129), ("u8", THRESH_TOZERO, 100.7, 3.5, 100.0, 5626327), ("u8", THRESH_TOZERO_INV, 100.7, 3.5, 100.0, 927929), ("u8", THRESH_BINARY, 300.0, -7.0, 300.0, 0), ("u8", THRESH_BINARY_INV, 300.0, -7.0, 300.0, 0), ("u8", THRESH_TRUNC, 300.0, -7.0, 300.0, 6554256), ("u8", THRESH_TOZERO, 300.0, -7.0, 300.0, 0), ("u8", THRESH_TOZERO_INV, 300.0, -7.0, 300.0, 6554256), ("i16", THRESH_BINARY, 20.5, 90.6, 20.0, 1685378437), ("i16", THRESH_BINARY_INV, 20.5, 90.6, 20.0, 1685224283), ("i16", THRESH_TRUNC, 20.5, 90.6, 20.0, 1473721636), ("i16", THRESH_TOZERO, 20.5, 90.6, 20.0, 1903368376), ("i16", THRESH_TOZERO_INV, 20.5, 90.6, 20.0, 1473191096), ("i16", THRESH_BINARY, -40000.0, 5.5, -40000.0, 1683272640), ("i16", THRESH_BINARY_INV, -40000.0, 5.5, -40000.0, 1682964480), ("i16", THRESH_TRUNC, -40000.0, 5.5, -40000.0, 1682964480), ("i16", THRESH_TOZERO, -40000.0, 5.5, -40000.0, 1693594992), ("i16", THRESH_TOZERO_INV, -40000.0, 5.5, -40000.0, 1682964480), ("i16", THRESH_BINARY, 32767.0, 100.0, 32767.0, 1682964480), ("i16", THRESH_BINARY_INV, 32767.0, 100.0, 32767.0, 1688100480), ("i16", THRESH_TRUNC, 32767.0, 100.0, 32767.0, 1693594992), ("i16", THRESH_TOZERO, 32767.0, 100.0, 32767.0, 1682964480), ("i16", THRESH_TOZERO_INV, 32767.0, 100.0, 32767.0, 1693594992), ("i16", THRESH_BINARY, 1000.2, 40000.0, 1000.0, 2514558173), ("i16", THRESH_BINARY_INV, 1000.2, 40000.0, 1000.0, 2534283907), ("i16", THRESH_TRUNC, 1000.2, 40000.0, 1000.0, 1499265812), ("i16", THRESH_TOZERO, 1000.2, 40000.0, 1000.0, 1902672660), ("i16", THRESH_TOZERO_INV, 1000.2, 40000.0, 1000.0, 1473886812), ("u16", THRESH_BINARY, 30000.5, 1000.5, 30000.0, 29013000), ("u16", THRESH_BINARY_INV, 30000.5, 1000.5, 30000.0, 22347000), ("u16", THRESH_TRUNC, 30000.5, 1000.5, 30000.0, 1172509177), ("u16", THRESH_TOZERO, 30000.5, 1000.5, 30000.0, 1382324615), ("u16", THRESH_TOZERO_INV, 30000.5, 1000.5, 30000.0, 302119177), ("u16", THRESH_BINARY, -3.0, 7.0, -3.0, 359520), ("u16", THRESH_BINARY_INV, -3.0, 7.0, -3.0, 0), ("u16", THRESH_TRUNC, -3.0, 7.0, -3.0, 0), ("u16", THRESH_TOZERO, -3.0, 7.0, -3.0, 1684443792), ("u16", THRESH_TOZERO_INV, -3.0, 7.0, -3.0, 0), ("u16", THRESH_BINARY, 65535.0, 70000.0, 65535.0, 0), ("u16", THRESH_BINARY_INV, 65535.0, 70000.0, 65535.0, 3365877600), ("u16", THRESH_TRUNC, 65535.0, 70000.0, 65535.0, 1684443792), ("u16", THRESH_TOZERO, 65535.0, 70000.0, 65535.0, 0), ("u16", THRESH_TOZERO_INV, 65535.0, 70000.0, 65535.0, 1684443792)];
+    /// `auto`: (image, method, type, maxval, returned thresh, checksum).
+    #[rustfmt::skip]
+    pub const AUTO: &[(&str, &str, ThresholdTypes, f64, f64, u32)] = &[("u8", "otsu", THRESH_BINARY, 255.0, 123.0, 6980370), ("skew", "otsu", THRESH_BINARY, 200.0, 117.0, 8214400), ("u16", "otsu", THRESH_BINARY, 60000.0, 31611.0, 1642440000), ("u8", "triangle", THRESH_BINARY, 255.0, 151.0, 5569965), ("skew", "triangle", THRESH_BINARY, 200.0, 198.0, 8214400), ("u8", "otsu", THRESH_BINARY_INV, 255.0, 123.0, 6116430), ("skew", "otsu", THRESH_BINARY_INV, 200.0, 117.0, 2057600), ("u16", "otsu", THRESH_BINARY_INV, 60000.0, 31611.0, 1439160000), ("u8", "triangle", THRESH_BINARY_INV, 255.0, 151.0, 7526835), ("skew", "triangle", THRESH_BINARY_INV, 200.0, 198.0, 2057600), ("u8", "otsu", THRESH_TRUNC, 255.0, 123.0, 4737772), ("skew", "otsu", THRESH_TRUNC, 200.0, 117.0, 5436736), ("u16", "otsu", THRESH_TRUNC, 60000.0, 31611.0, 1217607404), ("u8", "triangle", THRESH_TRUNC, 255.0, 151.0, 5433058), ("skew", "triangle", THRESH_TRUNC, 200.0, 198.0, 8763568), ("u8", "otsu", THRESH_TOZERO, 255.0, 123.0, 5183486), ("skew", "otsu", THRESH_TOZERO, 200.0, 117.0, 9030256), ("u16", "otsu", THRESH_TOZERO, 60000.0, 31611.0, 1332155902), ("u8", "triangle", THRESH_TOZERO, 255.0, 151.0, 4419491), ("skew", "triangle", THRESH_TOZERO, 200.0, 198.0, 9030256), ("u8", "otsu", THRESH_TOZERO_INV, 255.0, 123.0, 1370770), ("skew", "otsu", THRESH_TOZERO_INV, 200.0, 117.0, 631312), ("u16", "otsu", THRESH_TOZERO_INV, 60000.0, 31611.0, 352287890), ("u8", "triangle", THRESH_TOZERO_INV, 255.0, 151.0, 2134765), ("skew", "triangle", THRESH_TOZERO_INV, 200.0, 198.0, 631312)];
+    /// `full_u8_binary_t-1_m200`: returned thresh -1.0.
+    #[rustfmt::skip]
+    pub const FULL_U8_BINARY_T_1_M200: [u8; 320] = [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200];
+    pub const FULL_U8_BINARY_T_1_M200_RET: f64 = -1.0;
+    /// `full_skew_triangle_binary`: returned thresh 198.0.
+    #[rustfmt::skip]
+    pub const FULL_SKEW_TRIANGLE_BINARY: [u8; 320] = [0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 255];
+    pub const FULL_SKEW_TRIANGLE_BINARY_RET: f64 = 198.0;
 }
