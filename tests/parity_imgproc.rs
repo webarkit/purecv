@@ -1892,6 +1892,30 @@ fn hough_circles_matches_opencv() {
     );
 }
 
+/// `imgproc_hough_circles_args.py`: OpenCV raises `StsOutOfRange` (-211) when `dp`,
+/// `minDist`, `param1` or `param2` is not positive. purecv returned circles or panicked
+/// (`dp = 0`); it now returns an error. The algorithm itself is still #248.
+#[test]
+fn hough_circles_rejects_non_positive_arguments() {
+    let img = ring();
+    for (dp, min_dist, p1, p2, what) in [
+        (0.0, 10.0, 100.0, 10.0, "dp0"),
+        (-1.0, 10.0, 100.0, 10.0, "dp_negative"),
+        (1.0, 0.0, 100.0, 10.0, "min_dist0"),
+        (1.0, 10.0, 0.0, 10.0, "param1_0"),
+        (1.0, 10.0, 100.0, 0.0, "param2_0"),
+    ] {
+        assert!(
+            hough_circles(&img, dp, min_dist, p1, p2, 0, 0).is_err(),
+            "{what}"
+        );
+    }
+    assert!(
+        hough_circles(&img, 0.5, 10.0, 100.0, 10.0, 0, 0).is_ok(),
+        "dp0_5"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // OpenCV 4.10.0 outputs, generated from the JSON the scripts print (one constant per
 // script key: OCV_<SECTION>_<KEY>). Kept on one line each, outside rustfmt. The values are
