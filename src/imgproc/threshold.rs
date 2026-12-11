@@ -87,9 +87,9 @@ pub enum AutoThreshold {
     Triangle,
 }
 
-/// The element depths OpenCV's `threshold` accepts.
+/// The element depths OpenCV accepts in `threshold`, `median_blur` and `bilateral_filter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Depth {
+pub(crate) enum Depth {
     U8,
     I16,
     U16,
@@ -97,7 +97,7 @@ enum Depth {
     F64,
 }
 
-fn depth_of<T: 'static>() -> Option<Depth> {
+pub(crate) fn depth_of<T: 'static>() -> Option<Depth> {
     let id = TypeId::of::<T>();
     if id == TypeId::of::<u8>() {
         Some(Depth::U8)

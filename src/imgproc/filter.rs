@@ -609,17 +609,56 @@ where
     Ok(dst)
 }
 
-/// Blurs an image using the median filter.
+/// Blurs an image using the median filter, as OpenCV's `medianBlur`.
+///
+/// Each output element is the median of the `ksize` x `ksize` window around it, channel by
+/// channel. Pixels outside the image repeat the nearest edge pixel (OpenCV's
+/// `BORDER_REPLICATE`; the border is not configurable, as in OpenCV).
 ///
 /// * `src` - Input matrix.
-/// * `ksize` - Aperture linear size; it must be odd and greater than 1, for example: 3, 5, 7.
+/// * `ksize` - Aperture linear size; it must be odd and positive, for example 1, 3, 5, 7.
+///   `ksize == 1` returns a copy of `src`.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` where OpenCV raises an error: an empty `src`, an even or
+/// non-positive `ksize`, `ksize` 3 or 5 on elements other than `u8`, `u16`, `i16` and `f32`,
+/// and `ksize >= 7` on anything but `u8` with 1, 3 or 4 channels.
+///
+/// Reference: <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/median_blur.dispatch.cpp#L279-L310>
 pub fn median_blur<T>(src: &Matrix<T>, ksize: i32) -> Result<Matrix<T>>
 where
-    T: Default + Clone + PartialOrd + Send + Sync + Copy + ToPrimitive,
+    T: Default + Clone + PartialOrd + Send + Sync + Copy + ToPrimitive + 'static,
 {
-    if ksize % 2 == 0 || ksize <= 1 {
-        return Err(crate::core::error::PureCvError::InvalidInput(
-            "Kernel size must be odd and > 1".to_string(),
+    use super::threshold::{depth_of, Depth};
+
+    if src.data.is_empty() {
+        return Err(PureCvError::InvalidInput(
+            "median_blur needs a non-empty source".to_string(),
+        ));
+    }
+    if ksize < 1 || ksize % 2 == 0 {
+        return Err(PureCvError::InvalidInput(
+            "median_blur needs an odd, positive kernel size".to_string(),
+        ));
+    }
+    if ksize == 1 {
+        return Ok(src.clone());
+    }
+    let depth = depth_of::<T>();
+    let supported = if ksize <= 5 {
+        matches!(
+            depth,
+            Some(Depth::U8 | Depth::U16 | Depth::I16 | Depth::F32)
+        )
+    } else {
+        depth == Some(Depth::U8) && matches!(src.channels, 1 | 3 | 4)
+    };
+    if !supported {
+        return Err(PureCvError::InvalidInput(
+            "median_blur supports u8, u16, i16 and f32 for ksize 3 and 5, and only u8 with \
+             1, 3 or 4 channels for larger sizes"
+                .to_string(),
         ));
     }
 
@@ -645,27 +684,19 @@ where
                     neighbors.clear();
                     for ky in 0..ksize {
                         for kx in 0..ksize {
-                            let src_y = border_interpolate(
-                                y_i32 + ky - radius,
-                                rows_i32,
-                                BorderTypes::Reflect101,
-                            );
-                            let src_x = border_interpolate(
-                                x_i32 + kx - radius,
-                                cols_i32,
-                                BorderTypes::Reflect101,
-                            );
+                            let src_y = (y_i32 + ky - radius).clamp(0, rows_i32 - 1);
+                            let src_x = (x_i32 + kx - radius).clamp(0, cols_i32 - 1);
 
                             if let Some(&val) = src.at(src_y, src_x, c) {
                                 neighbors.push(val);
                             }
                         }
                     }
-                    // Sort to find median
-                    neighbors
-                        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-                    let median = neighbors[neighbors.len() / 2];
-                    *comp = median;
+                    let mid = neighbors.len() / 2;
+                    let (_, median, _) = neighbors.select_nth_unstable_by(mid, |a, b| {
+                        a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
+                    });
+                    *comp = *median;
                 }
             }
         });
