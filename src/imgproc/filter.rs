@@ -39,6 +39,7 @@ use alloc::{format, string::ToString, vec, vec::Vec};
 use num_traits::Float;
 
 use crate::core::error::Result;
+use crate::core::saturate::{round_half_even, SaturateCast};
 use crate::core::types::BorderTypes;
 use crate::core::utils::border_interpolate;
 use crate::core::{Matrix, Point2i, PureCvError, Size2i};
@@ -164,46 +165,335 @@ where
     Ok(dst)
 }
 
-/// Returns Gaussian filter coefficients.
+/// Returns Gaussian filter coefficients, as OpenCV's `getGaussianKernel(n, sigma, CV_64F)`.
 ///
-/// * `n` - Kernel size.
-/// * `sigma` - Gaussian standard deviation.
+/// * `n` - Kernel size. Even sizes are accepted: the two middle taps take the peak value.
+/// * `sigma` - Gaussian standard deviation. When `sigma <= 0` it is derived from `n` as
+///   `0.3 * ((n - 1) * 0.5 - 1) + 0.8`, except for `n` = 1, 3, 5, 7 and 9, which return
+///   OpenCV's fixed binomial tables (`[0.25, 0.5, 0.25]`, ..., `[4, 13, 30, 51, 60, ...] / 256`).
+///
+/// Returns an empty vector for `n <= 0`.
+///
+/// Port of `getGaussianKernelBitExact`:
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L81-L198>
 pub fn get_gaussian_kernel(n: i32, sigma: f64) -> Vec<f64> {
     if n <= 0 {
         return vec![];
     }
-    let mut kernel = vec![0.0; n as usize];
+    let n = n as usize;
 
-    // If sigma is <= 0, compute it from n as in OpenCV
-    let sigma_x = if sigma <= 0.0 {
-        0.3 * ((n as f64 - 1.0) * 0.5 - 1.0) + 0.8
-    } else {
-        sigma
-    };
-
-    let mut sum = 0.0;
-    for i in 0..n {
-        let x = i as f64 - (n as f64 - 1.0) * 0.5;
-        kernel[i as usize] = (-x * x / (2.0 * sigma_x * sigma_x)).exp();
-        sum += kernel[i as usize];
-    }
-
-    if sum > 0.0 {
-        for i in 0..n {
-            kernel[i as usize] /= sum;
+    if sigma <= 0.0 {
+        let table: Option<&[f64]> = match n {
+            1 => Some(&[1.0]),
+            3 => Some(&[0.25, 0.5, 0.25]),
+            5 => Some(&[0.0625, 0.25, 0.375, 0.25, 0.0625]),
+            7 => Some(&[
+                0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125,
+            ]),
+            9 => Some(&[
+                4.0 / 256.0,
+                13.0 / 256.0,
+                30.0 / 256.0,
+                51.0 / 256.0,
+                60.0 / 256.0,
+                51.0 / 256.0,
+                30.0 / 256.0,
+                13.0 / 256.0,
+                4.0 / 256.0,
+            ]),
+            _ => None,
+        };
+        if let Some(t) = table {
+            return t.to_vec();
         }
     }
 
+    // OpenCV evaluates these steps in softdouble (IEEE-754 binary64, round to nearest),
+    // so the same sequence of f64 operations gives the same bits. `n * 0.15 + 0.35` is a
+    // fused multiply-add (`mulAdd`), i.e. `((n - 1) * 0.5 - 1) * 0.3 + 0.8`.
+    let sigma_x = if sigma > 0.0 {
+        sigma
+    } else {
+        Float::mul_add(n as f64, 0.15, 0.35)
+    };
+    let scale2x = -0.125 / (sigma_x * sigma_x);
+
+    // Taps at x = 1 - n, 3 - n, ... (twice the distance from the centre).
+    let half = (n - 1) / 2;
+    let mut values = Vec::with_capacity(half);
+    let mut sum = 0.0_f64;
+    for i in 0..half {
+        let x = 1 - n as i64 + 2 * i as i64;
+        let t = soft_exp((x * x) as f64 * scale2x);
+        values.push(t);
+        sum += t;
+    }
+    sum *= 2.0;
+    sum += 1.0; // the centre tap, exp(0)
+    if n.is_multiple_of(2) {
+        sum += 1.0; // the second centre tap of an even kernel
+    }
+
+    let mul1 = 1.0 / sum;
+    let mut kernel = vec![0.0; n];
+    for (i, v) in values.iter().enumerate() {
+        let t = v * mul1;
+        kernel[i] = t;
+        kernel[n - 1 - i] = t;
+    }
+    kernel[half] = mul1;
+    if n.is_multiple_of(2) {
+        kernel[half + 1] = mul1;
+    }
     kernel
+}
+
+/// `2^(i / 64)` for `i` in `0..64`, as OpenCV's `expTab` (raw binary64 bits).
+const SOFT_EXP_TAB: [u64; 64] = [
+    0x3ff0000000000000,
+    0x3ff02c9a3e778061,
+    0x3ff059b0d3158574,
+    0x3ff0874518759bc8,
+    0x3ff0b5586cf9890f,
+    0x3ff0e3ec32d3d1a2,
+    0x3ff11301d0125b51,
+    0x3ff1429aaea92de0,
+    0x3ff172b83c7d517b,
+    0x3ff1a35beb6fcb75,
+    0x3ff1d4873168b9aa,
+    0x3ff2063b88628cd6,
+    0x3ff2387a6e756238,
+    0x3ff26b4565e27cdd,
+    0x3ff29e9df51fdee1,
+    0x3ff2d285a6e4030b,
+    0x3ff306fe0a31b715,
+    0x3ff33c08b26416ff,
+    0x3ff371a7373aa9cb,
+    0x3ff3a7db34e59ff7,
+    0x3ff3dea64c123422,
+    0x3ff4160a21f72e2a,
+    0x3ff44e086061892d,
+    0x3ff486a2b5c13cd0,
+    0x3ff4bfdad5362a27,
+    0x3ff4f9b2769d2ca7,
+    0x3ff5342b569d4f82,
+    0x3ff56f4736b527da,
+    0x3ff5ab07dd485429,
+    0x3ff5e76f15ad2148,
+    0x3ff6247eb03a5585,
+    0x3ff6623882552225,
+    0x3ff6a09e667f3bcd,
+    0x3ff6dfb23c651a2f,
+    0x3ff71f75e8ec5f74,
+    0x3ff75feb564267c9,
+    0x3ff7a11473eb0187,
+    0x3ff7e2f336cf4e62,
+    0x3ff82589994cce13,
+    0x3ff868d99b4492ed,
+    0x3ff8ace5422aa0db,
+    0x3ff8f1ae99157736,
+    0x3ff93737b0cdc5e5,
+    0x3ff97d829fde4e50,
+    0x3ff9c49182a3f090,
+    0x3ffa0c667b5de565,
+    0x3ffa5503b23e255d,
+    0x3ffa9e6b5579fdbf,
+    0x3ffae89f995ad3ad,
+    0x3ffb33a2b84f15fb,
+    0x3ffb7f76f2fb5e47,
+    0x3ffbcc1e904bc1d2,
+    0x3ffc199bdd85529c,
+    0x3ffc67f12e57d14b,
+    0x3ffcb720dcef9069,
+    0x3ffd072d4a07897c,
+    0x3ffd5818dcfba487,
+    0x3ffda9e603db3285,
+    0x3ffdfc97337b9b5f,
+    0x3ffe502ee78b3ff6,
+    0x3ffea4afa2a490da,
+    0x3ffefa1bee615a27,
+    0x3fff50765b6e4540,
+    0x3fffa7c1819e90d8,
+];
+
+/// `exp` as OpenCV's `softdouble` computes it (`f64_exp`): a 64-entry table of `2^(i/64)`
+/// and a degree-5 polynomial, every step one IEEE-754 binary64 operation. It is not
+/// correctly rounded, and differs from libm's `exp` by up to a few hundred ulps, so the
+/// bit-exact Gaussian kernel needs this port instead of `f64::exp`.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/softfloat.cpp#L3535-L3566>
+fn soft_exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { x } else { 0.0 };
+    }
+    // EXPPOLY_32F_A0 and the polynomial coefficients, divided by it as OpenCV does.
+    let a0c = f64::from_bits(0x3f83ce0f3e46f431);
+    let p5 = 1.0 / a0c;
+    let p4 = f64::from_bits(0x3fe62e42fefa39f1) / a0c;
+    let p3 = f64::from_bits(0x3fcebfbdff82a45a) / a0c;
+    let p2 = f64::from_bits(0x3fac6b08d81fec75) / a0c;
+    let p1 = f64::from_bits(0x3f83b2a72b4f3cd3) / a0c;
+    let p0 = f64::from_bits(0x3f55e7aa1566c2a4) / a0c;
+    let prescale = f64::from_bits(0x3ff71547652b82fe) * 64.0; // 64 / ln 2
+    let postscale = 1.0 / 64.0;
+    let max_val = 3000.0 * 64.0;
+
+    let biased_exp = (x.to_bits() >> 52) & 0x7ff;
+    let mut x0 = if biased_exp > 1023 + 10 {
+        if x.is_sign_negative() {
+            -max_val
+        } else {
+            max_val
+        }
+    } else {
+        x * prescale
+    };
+    let r = round_half_even(x0);
+    let val0 = r as i32;
+    let t = ((val0 >> 6) + 1023).clamp(0, 2047) as u64;
+    let buf = f64::from_bits(t << 52);
+    x0 = (x0 - r) * postscale;
+    let poly = ((((p0 * x0 + p1) * x0 + p2) * x0 + p3) * x0 + p4) * x0 + p5;
+    buf * a0c * f64::from_bits(SOFT_EXP_TAB[(val0 & 63) as usize]) * poly
+}
+
+/// The `ufixedpoint16` taps (8 fractional bits) OpenCV uses for 8-bit Gaussian blur:
+/// `getGaussianKernelFixedPoint_ED`, an error-diffusion rounding of the bit-exact kernel whose
+/// taps sum to exactly 256. `kernel` must have an odd length.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L200-L235>
+fn gaussian_kernel_fixed_u8(kernel: &[f64]) -> Vec<u32> {
+    const ONE: i64 = 1 << 8;
+    let n = kernel.len();
+    let half = n / 2;
+    let mut fixed = vec![0_i64; n];
+    let mut err = 0.0_f64;
+    let mut sum = 0_i64;
+    for i in 0..half {
+        let adj = kernel[i] * ONE as f64 + err;
+        // cvRound(softdouble): round half to even.
+        let v = round_half_even(adj) as i64;
+        err = adj - v as f64;
+        fixed[i] = v;
+        fixed[n - 1 - i] = v;
+        sum += v;
+    }
+    fixed[half] = ONE - 2 * sum;
+    // The raw value is stored in a uint16_t; for valid kernels every tap is in 0..=256.
+    fixed.into_iter().map(|v| v as u16 as u32).collect()
+}
+
+/// `createGaussianKernels`: sigma2 = sigma1 when `sigma2 <= 0`; a non-positive size is
+/// derived from its sigma (`cvRound(sigma * (u8 ? 3 : 4) * 2 + 1) | 1`); both sizes must
+/// then be positive and odd.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L280-L304>
+fn gaussian_kernel_sizes(
+    ksize: Size2i,
+    sigma1: f64,
+    sigma2: f64,
+    is_u8: bool,
+) -> Result<(Size2i, f64, f64)> {
+    let sigma2 = if sigma2 <= 0.0 { sigma1 } else { sigma2 };
+    let factor = if is_u8 { 3.0 } else { 4.0 };
+    let auto = |s: f64| -> i32 { i32::saturate_from_f64(s * factor * 2.0 + 1.0) | 1 };
+    let mut ksize = ksize;
+    if ksize.width <= 0 && sigma1 > 0.0 {
+        ksize.width = auto(sigma1);
+    }
+    if ksize.height <= 0 && sigma2 > 0.0 {
+        ksize.height = auto(sigma2);
+    }
+    if ksize.width <= 0 || ksize.width % 2 != 1 || ksize.height <= 0 || ksize.height % 2 != 1 {
+        return Err(PureCvError::InvalidInput(format!(
+            "gaussian_blur: kernel size {}x{} must be positive and odd",
+            ksize.width, ksize.height
+        )));
+    }
+    Ok((ksize, sigma1.max(0.0), sigma2.max(0.0)))
+}
+
+/// 8-bit Gaussian blur through OpenCV's bit-exact fixed-point path
+/// (`GaussianBlurFixedPoint`): the horizontal pass accumulates `u8 * ufixedpoint16` taps
+/// exactly, the vertical pass multiplies by the second kernel (16 fractional bits) and the
+/// result is rounded half up (`(v + 2^15) >> 16`).
+fn gaussian_blur_u8_fixed(
+    src: &[u8],
+    rows: usize,
+    cols: usize,
+    channels: usize,
+    kx: &[u32],
+    ky: &[u32],
+    border_type: BorderTypes,
+) -> Vec<u8> {
+    let rows_i32 = rows as i32;
+    let cols_i32 = cols as i32;
+    let row_stride = cols * channels;
+    let rx = (kx.len() / 2) as i32;
+    let ry = (ky.len() / 2) as i32;
+
+    // Source column of each horizontal tap, per output column (-1: constant zero).
+    let col_map: Vec<i32> = (0..cols_i32)
+        .flat_map(|x| (0..kx.len() as i32).map(move |k| x + k - rx))
+        .map(|sx| border_interpolate(sx, cols_i32, border_type))
+        .collect();
+
+    let mut tmp = vec![0_u32; rows * row_stride];
+    tmp.par_chunks_mut(row_stride)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let src_row = &src[y * row_stride..(y + 1) * row_stride];
+            for (x, px) in out.chunks_exact_mut(channels).enumerate() {
+                let taps = &col_map[x * kx.len()..(x + 1) * kx.len()];
+                for (c, acc) in px.iter_mut().enumerate() {
+                    let mut s = 0_u32;
+                    for (&sx, &w) in taps.iter().zip(kx) {
+                        if sx >= 0 {
+                            s += w * src_row[sx as usize * channels + c] as u32;
+                        }
+                    }
+                    *acc = s;
+                }
+            }
+        });
+
+    let mut dst = vec![0_u8; rows * row_stride];
+    dst.par_chunks_mut(row_stride)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let src_rows: Vec<i32> = (0..ky.len() as i32)
+                .map(|k| border_interpolate(y as i32 + k - ry, rows_i32, border_type))
+                .collect();
+            for (i, o) in out.iter_mut().enumerate() {
+                let mut s = 0_u32;
+                for (&sy, &w) in src_rows.iter().zip(ky) {
+                    if sy >= 0 {
+                        s += w * tmp[sy as usize * row_stride + i];
+                    }
+                }
+                *o = ((s + (1 << 15)) >> 16).min(255) as u8;
+            }
+        });
+    dst
 }
 
 /// Blurs an image using a Gaussian filter.
 ///
 /// * `src` - Input image.
-/// * `ksize` - Gaussian kernel size. `ksize.width` and `ksize.height` can differ but they both must be positive and odd.
-/// * `sigma1` - Gaussian kernel standard deviation in X direction.
-/// * `sigma2` - Gaussian kernel standard deviation in Y direction.
+/// * `ksize` - Gaussian kernel size. `ksize.width` and `ksize.height` can differ but they both
+///   must be positive and odd, or zero (or negative) to derive them from the sigmas.
+/// * `sigma1` - Gaussian kernel standard deviation in X direction; `<= 0` derives it from the
+///   kernel size (see [`get_gaussian_kernel`]).
+/// * `sigma2` - Gaussian kernel standard deviation in Y direction; `<= 0` means `sigma1`.
 /// * `border_type` - Pixel extrapolation method.
+///
+/// As in OpenCV 4.10.0, `u8` images take the bit-exact fixed-point path (8-bit kernel taps,
+/// rounded result), other types a separable floating-point convolution. With a border other
+/// than `Constant`, a 1-pixel dimension shrinks its kernel to 1, and a 1x1 kernel copies.
+///
+/// # Errors
+/// Returns [`PureCvError::InvalidInput`] when a kernel size is even, or non-positive with a
+/// non-positive sigma.
 pub fn gaussian_blur<T>(
     src: &Matrix<T>,
     ksize: Size2i,
@@ -212,26 +502,48 @@ pub fn gaussian_blur<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync,
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    if ksize.width % 2 == 0 || ksize.height % 2 == 0 {
-        return Err(PureCvError::InvalidInput(
-            "Kernel size must be odd".to_string(),
-        ));
-    }
-
-    let kx = get_gaussian_kernel(ksize.width, sigma1);
-    let ky = if sigma2 <= 0.0 && sigma1 > 0.0 {
-        kx.clone()
-    } else {
-        get_gaussian_kernel(ksize.height, sigma2)
-    };
-
     let rows = src.rows;
     let cols = src.cols;
     let channels = src.channels;
     let rows_i32 = rows as i32;
     let cols_i32 = cols as i32;
+    let is_u8 = TypeId::of::<T>() == TypeId::of::<u8>();
+
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L623-L637
+    let mut ksize = ksize;
+    if border_type != BorderTypes::Constant {
+        if rows == 1 {
+            ksize.height = 1;
+        }
+        if cols == 1 {
+            ksize.width = 1;
+        }
+    }
+    if ksize.width == 1 && ksize.height == 1 {
+        return Ok(src.clone());
+    }
+
+    let (ksize, sigma1, sigma2) = gaussian_kernel_sizes(ksize, sigma1, sigma2, is_u8)?;
+    let kx = get_gaussian_kernel(ksize.width, sigma1);
+    let ky = if ksize.height == ksize.width && (sigma1 - sigma2).abs() < f64::EPSILON {
+        kx.clone()
+    } else {
+        get_gaussian_kernel(ksize.height, sigma2)
+    };
+
+    if is_u8 {
+        let fkx = gaussian_kernel_fixed_u8(&kx);
+        let fky = gaussian_kernel_fixed_u8(&ky);
+        let data: Vec<u8> = src.data.iter().map(|v| v.to_u8().unwrap_or(0)).collect();
+        let out = gaussian_blur_u8_fixed(&data, rows, cols, channels, &fkx, &fky, border_type);
+        let data = out
+            .into_iter()
+            .map(|v| T::from_u8(v).unwrap_or_default())
+            .collect();
+        return Ok(Matrix::from_vec(rows, cols, channels, data));
+    }
 
     // Horizontal pass
     let mut temp = Matrix::<f64>::new(rows, cols, channels);
