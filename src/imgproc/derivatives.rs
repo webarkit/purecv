@@ -85,7 +85,8 @@ pub fn get_sobel_kernels(ksize: i32, dx: i32, dy: i32) -> (Vec<f64>, Vec<f64>) {
 }
 
 fn get_scharr_kernels(dx: i32, dy: i32, normalize: bool) -> Result<(Vec<f64>, Vec<f64>)> {
-    if dx < 0 || dy < 0 || dx + dy != 1 {
+    // Matched against the two valid pairs, so that `dx + dy` cannot overflow.
+    if !matches!((dx, dy), (1, 0) | (0, 1)) {
         return Err(PureCvError::InvalidInput(
             "Scharr kernels need dx >= 0, dy >= 0 and dx + dy == 1".to_string(),
         ));
@@ -112,7 +113,8 @@ fn get_sobel_kernels_checked(
             "The kernel size must be odd and not larger than 31".to_string(),
         ));
     }
-    if dx < 0 || dy < 0 || dx + dy == 0 {
+    // `dx == 0 && dy == 0` rather than `dx + dy == 0`, which could overflow.
+    if dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
         return Err(PureCvError::InvalidInput(
             "Sobel kernels need dx >= 0, dy >= 0 and dx + dy > 0".to_string(),
         ));
@@ -270,26 +272,45 @@ where
         let kernel = vec![0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0];
         filter_2d(src, &kernel, 3, 3, scale, delta, border_type)
     } else {
-        // L = d2I/dx2 + d2I/dy2. Float images add the two terms in their own type (OpenCV's
-        // 32F/64F work buffer), which keeps sobel's SIMD f32 path.
+        // L = d2I/dx2 + d2I/dy2. As OpenCV does for ksize >= 5, both terms are computed with
+        // scale 1 and delta 0, added, and `scale` and `delta` are applied once to the sum, in
+        // the final conversion. OpenCV's `convertTo` does that step in f32 (`fma(sum,
+        // (float)scale, (float)delta)`) for every work depth except f64, which uses doubles.
+        // For ksize 3 OpenCV runs filter2D with the kernel times (float) scale instead; the
+        // two agree except at rounding ties (an integer output can differ by 1):
+        // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L787-L874
+        // https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/convert_scale.simd.hpp#L231-L288
         let id = core::any::TypeId::of::<T>();
-        if id == core::any::TypeId::of::<f32>() || id == core::any::TypeId::of::<f64>() {
-            let lx = sobel(src, 2, 0, ksize, scale, 0.0, border_type)?;
-            let ly = sobel(src, 0, 2, ksize, scale, delta, border_type)?;
-            let mut dst = Matrix::<T>::new(src.rows, src.cols, src.channels);
+        let is_f64 = id == core::any::TypeId::of::<f64>();
+        let (scale32, delta32) = (scale as f32 as f64, delta as f32 as f64);
+        let finish = |sum: f64| -> T {
+            if is_f64 {
+                T::saturate_from_f64(sum * scale + delta)
+            } else {
+                let sum = sum as f32 as f64;
+                T::saturate_from_f64((sum * scale32 + delta32) as f32 as f64)
+            }
+        };
+        let mut dst = Matrix::<T>::new(src.rows, src.cols, src.channels);
+        // Float images compute the terms in their own type (OpenCV's 32F/64F work buffer),
+        // which keeps sobel's SIMD f32 path.
+        if is_f64 || id == core::any::TypeId::of::<f32>() {
+            let lx = sobel(src, 2, 0, ksize, 1.0, 0.0, border_type)?;
+            let ly = sobel(src, 0, 2, ksize, 1.0, 0.0, border_type)?;
             dst.data
                 .par_iter_mut()
                 .zip(lx.data.par_iter())
                 .zip(ly.data.par_iter())
                 .for_each(|((d, x), y)| {
-                    let sum = ToPrimitive::to_f64(x).unwrap_or(0.0)
-                        + ToPrimitive::to_f64(y).unwrap_or(0.0);
-                    *d = T::saturate_from_f64(sum);
+                    *d = finish(
+                        ToPrimitive::to_f64(x).unwrap_or(0.0)
+                            + ToPrimitive::to_f64(y).unwrap_or(0.0),
+                    );
                 });
             return Ok(dst);
         }
-        // Integer images: both terms in f64 and converted once (OpenCV keeps them in a 16S
-        // work buffer and saturates the sum).
+        // Integer images: both terms in f64, exact for integer inputs like OpenCV's 16S or
+        // 32F work buffer, then converted once.
         let src64 = Matrix::from_vec(
             src.rows,
             src.cols,
@@ -299,16 +320,14 @@ where
                 .map(|v| ToPrimitive::to_f64(v).unwrap_or(0.0))
                 .collect(),
         );
-        let lx = sobel(&src64, 2, 0, ksize, scale, 0.0, border_type)?;
-        let ly = sobel(&src64, 0, 2, ksize, scale, delta, border_type)?;
-
-        let mut dst = Matrix::<T>::new(src.rows, src.cols, src.channels);
+        let lx = sobel(&src64, 2, 0, ksize, 1.0, 0.0, border_type)?;
+        let ly = sobel(&src64, 0, 2, ksize, 1.0, 0.0, border_type)?;
         dst.data
             .par_iter_mut()
             .zip(lx.data.par_iter())
             .zip(ly.data.par_iter())
             .for_each(|((d, x), y)| {
-                *d = T::saturate_from_f64(x + y);
+                *d = finish(x + y);
             });
 
         Ok(dst)

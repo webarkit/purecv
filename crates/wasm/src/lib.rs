@@ -1007,7 +1007,7 @@ fn border_type_from_i32(bt: i32) -> Result<BorderTypes, JsError> {
 /// Canny edge detection.  Input must be single-channel f32.
 /// Returns a u8 edge map.
 ///
-/// * `aperture_size` – Sobel kernel size (default: 3).
+/// * `aperture_size` – Sobel kernel size: 3 (default), 5, 7, or -1 for Scharr.
 /// * `l2_gradient`   – Use L₂ norm (true) or L₁ norm (false).
 #[wasm_bindgen(js_name = "canny")]
 pub fn canny(

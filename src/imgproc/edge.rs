@@ -55,7 +55,8 @@ use rayon::prelude::*;
 /// * `src` - Input 8-bit single-channel image.
 /// * `threshold1` - First threshold for the hysteresis procedure.
 /// * `threshold2` - Second threshold for the hysteresis procedure.
-/// * `aperture_size` - Aperture size for the Sobel operator (e.g., 3).
+/// * `aperture_size` - Aperture size for the Sobel operator: 3, 5, 7, or -1 for Scharr, as
+///   in OpenCV. Any other value returns `InvalidInput`.
 /// * `l2_gradient` - A flag, indicating whether a more accurate L2 norm should be used.
 pub fn canny<T>(
     src: &Matrix<T>,
@@ -70,6 +71,13 @@ where
     if src.channels != 1 {
         return Err(PureCvError::InvalidInput(
             "Canny only supports single-channel images".into(),
+        ));
+    }
+    // OpenCV's own check, narrower than what `sobel` accepts:
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L846-L847
+    if aperture_size != -1 && !matches!(aperture_size, 3 | 5 | 7) {
+        return Err(PureCvError::InvalidInput(
+            "Aperture size should be odd between 3 and 7, or -1 for Scharr".into(),
         ));
     }
 
