@@ -46,51 +46,129 @@ use crate::core::utils::ParIterFallback;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Returns derivative filter coefficients.
+/// Returns the separable Sobel or Scharr kernels `(kx, ky)`, as OpenCV's `getDerivKernels`.
 ///
-/// * `n` - Kernel size (3, 5, 7, ...).
-/// * `dx` - Derivative order (0, 1, 2).
-/// * `normalize` - Whether to normalize the kernel.
-pub fn get_sobel_kernels(ksize: i32, dx: i32, dy: i32) -> (Vec<f64>, Vec<f64>) {
-    let kx = get_deriv_kernel(ksize, dx);
-    let ky = get_deriv_kernel(ksize, dy);
-    (kx, ky)
+/// * `dx`, `dy` - Derivative orders along x and y.
+/// * `ksize` - Kernel size: 1 or an odd size up to 31 for Sobel; `ksize <= 0` gives the 3x3
+///   Scharr kernels. With `ksize == 1` an axis of non-zero order gets the 3-tap derivative
+///   kernel and an axis of order 0 the 1-tap kernel `[1]`.
+/// * `normalize` - Scale the kernels so that, applied to an image of floats, they give
+///   derivatives on the scale of the input (Sobel: `1 / 2^(size - order - 1)` per axis;
+///   Scharr: `1 / 32` for the smoothing axis).
+///
+/// # Errors
+///
+/// Returns `InvalidInput`, as OpenCV raises an error, when `ksize` is even or larger than 31,
+/// when an order is negative, when `dx + dy == 0`, when an axis's kernel is not larger than
+/// its order, or, for Scharr, when `dx + dy != 1`.
+///
+/// Reference: <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L56-L173>
+pub fn get_deriv_kernels(
+    dx: i32,
+    dy: i32,
+    ksize: i32,
+    normalize: bool,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    if ksize <= 0 {
+        get_scharr_kernels(dx, dy, normalize)
+    } else {
+        get_sobel_kernels_checked(dx, dy, ksize, normalize)
+    }
 }
 
-fn get_deriv_kernel(n: i32, d: i32) -> Vec<f64> {
-    if d < 0 {
-        return vec![];
+/// Returns the unnormalized derivative kernels `(kx, ky)` used by [`sobel`].
+///
+/// `ksize == -1` (or any `ksize <= 0`) gives the Scharr kernels. Arguments OpenCV rejects
+/// give two empty vectors; [`get_deriv_kernels`] reports them as an error instead.
+pub fn get_sobel_kernels(ksize: i32, dx: i32, dy: i32) -> (Vec<f64>, Vec<f64>) {
+    get_deriv_kernels(dx, dy, ksize, false).unwrap_or_default()
+}
+
+fn get_scharr_kernels(dx: i32, dy: i32, normalize: bool) -> Result<(Vec<f64>, Vec<f64>)> {
+    if dx < 0 || dy < 0 || dx + dy != 1 {
+        return Err(PureCvError::InvalidInput(
+            "Scharr kernels need dx >= 0, dy >= 0 and dx + dy == 1".to_string(),
+        ));
     }
-
-    // Simple implementation for ksize=3, ksize=-1 (Scharr), etc.
-    // For Sobel ksize=3:
-    // d=0: [1, 2, 1]
-    // d=1: [-1, 0, 1]
-    // d=2: [1, -2, 1]
-
-    match n {
-        -1 => {
-            // Scharr
-            match d {
-                0 => vec![3.0, 10.0, 3.0],
-                1 => vec![-1.0, 0.0, 1.0],
-                _ => vec![],
-            }
+    let axis = |order: i32| -> Vec<f64> {
+        if order == 0 {
+            let scale = if normalize { 1.0 / 32.0 } else { 1.0 };
+            vec![3.0 * scale, 10.0 * scale, 3.0 * scale]
+        } else {
+            vec![-1.0, 0.0, 1.0]
         }
-        3 => match d {
-            0 => vec![1.0, 2.0, 1.0],
-            1 => vec![-1.0, 0.0, 1.0],
-            2 => vec![1.0, -2.0, 1.0],
-            _ => vec![],
-        },
-        5 => match d {
-            0 => vec![1.0, 4.0, 6.0, 4.0, 1.0],
-            1 => vec![-1.0, -2.0, 0.0, 2.0, 1.0],
-            2 => vec![1.0, 0.0, -2.0, 0.0, 1.0],
-            _ => vec![],
-        },
-        _ => vec![], // TODO: Implement general case if needed
+    };
+    Ok((axis(dx), axis(dy)))
+}
+
+fn get_sobel_kernels_checked(
+    dx: i32,
+    dy: i32,
+    ksize: i32,
+    normalize: bool,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    if ksize % 2 == 0 || ksize > 31 {
+        return Err(PureCvError::InvalidInput(
+            "The kernel size must be odd and not larger than 31".to_string(),
+        ));
     }
+    if dx < 0 || dy < 0 || dx + dy == 0 {
+        return Err(PureCvError::InvalidInput(
+            "Sobel kernels need dx >= 0, dy >= 0 and dx + dy > 0".to_string(),
+        ));
+    }
+    Ok((
+        sobel_axis_kernel(ksize, dx, normalize)?,
+        sobel_axis_kernel(ksize, dy, normalize)?,
+    ))
+}
+
+/// One axis of OpenCV's `getSobelKernels`: binomial smoothing `size - order - 1` times, then
+/// `order` finite differences, all in exact integers.
+fn sobel_axis_kernel(ksize: i32, order: i32, normalize: bool) -> Result<Vec<f64>> {
+    let size = if ksize == 1 && order > 0 { 3 } else { ksize };
+    if size <= order {
+        return Err(PureCvError::InvalidInput(
+            "The kernel size must be larger than the derivative order".to_string(),
+        ));
+    }
+    let n = size as usize;
+    let ker: Vec<i64> = match size {
+        1 => vec![1],
+        3 => match order {
+            0 => vec![1, 2, 1],
+            1 => vec![-1, 0, 1],
+            _ => vec![1, -2, 1],
+        },
+        _ => {
+            let mut k = vec![0i64; n + 1];
+            k[0] = 1;
+            for _ in 0..(size - order - 1) {
+                let mut old = k[0];
+                for j in 1..=n {
+                    let new = k[j] + k[j - 1];
+                    k[j - 1] = old;
+                    old = new;
+                }
+            }
+            for _ in 0..order {
+                let mut old = -k[0];
+                for j in 1..=n {
+                    let new = k[j - 1] - k[j];
+                    k[j - 1] = old;
+                    old = new;
+                }
+            }
+            k.truncate(n);
+            k
+        }
+    };
+    let scale = if normalize {
+        1.0 / (1u64 << (size - order - 1)) as f64
+    } else {
+        1.0
+    };
+    Ok(ker.into_iter().map(|v| v as f64 * scale).collect())
 }
 
 /// Calculates the first, second, third, or mixed image derivatives using an extended Sobel operator.
@@ -122,18 +200,7 @@ where
         + Sync
         + 'static,
 {
-    if ksize != -1 && ksize % 2 == 0 {
-        return Err(PureCvError::InvalidInput(
-            "Kernel size must be odd or -1 (Scharr)".to_string(),
-        ));
-    }
-
-    let (kx, ky) = get_sobel_kernels(ksize, dx, dy);
-    if kx.is_empty() || ky.is_empty() {
-        return Err(PureCvError::InvalidInput(
-            "Invalid derivative order or kernel size".to_string(),
-        ));
-    }
+    let (kx, ky) = get_deriv_kernels(dx, dy, ksize, false)?;
 
     if kx.len() == 3 && ky.len() == 3 {
         let mut kx_arr = [0.0; 3];
