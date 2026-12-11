@@ -84,7 +84,7 @@ pub mod prelude {
         good_features_to_track, pre_corner_detect,
     };
     pub use crate::imgproc::filter::{bilateral_filter, box_filter, gaussian_blur};
-    pub use crate::imgproc::threshold::{threshold, ThresholdTypes};
+    pub use crate::imgproc::threshold::{threshold, threshold_with, AutoThreshold, ThresholdTypes};
     pub use crate::imgproc::{
         cvt_color, remap, warp_perspective, ColorConversionCode, InterpolationFlags,
     };

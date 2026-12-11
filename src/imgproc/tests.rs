@@ -70,10 +70,78 @@ mod imgproc_tests {
         let m = Matrix::from_vec(5, 5, 1, vec![100u8; 25]);
         let ksize = Size2i::new(3, 3);
         let res = gaussian_blur(&m, ksize, 1.0, 1.0, BorderTypes::Reflect101).unwrap();
-        // Since all pixels are 100, the result should be 100 (normalized)
-        for val in res.data {
-            assert!((99..=101).contains(&val)); // Allow small deviation for rounding
+        // A flat image stays flat: the kernel sums to one and the result is rounded.
+        assert!(res.data.iter().all(|&v| v == 100));
+    }
+
+    /// #157: flat u8 images pass through `blur` and `gaussian_blur` unchanged at every level
+    /// (truncation turned a flat 255 into 254), and the 7x7 sizes match ORB's.
+    #[test]
+    fn test_flat_u8_images_survive_blur() {
+        // Every level natively; a sample under Miri, which interprets each pixel.
+        let step = if cfg!(miri) { 51 } else { 1 };
+        for level in (0..=255_u8).step_by(step) {
+            let m = Matrix::from_vec(9, 9, 1, vec![level; 81]);
+            for k in [3, 5, 7] {
+                let ks = Size2i::new(k, k);
+                let b = blur(&m, ks, Point2i::new(-1, -1), BorderTypes::Reflect101).unwrap();
+                assert!(b.data.iter().all(|&v| v == level), "blur {k} level {level}");
+            }
+            for (k, s) in [(3, 0.0), (5, 1.5), (7, 2.0)] {
+                let ks = Size2i::new(k, k);
+                let g = gaussian_blur(&m, ks, s, s, BorderTypes::Reflect101).unwrap();
+                assert!(
+                    g.data.iter().all(|&v| v == level),
+                    "gauss {k} level {level}"
+                );
+            }
+            // #157 names no size for bilateral_filter: 9x9, 1 channel, d = 5, sigmas 10.
+            let bf = bilateral_filter(&m, 5, 10.0, 10.0, BorderTypes::Reflect101).unwrap();
+            assert!(
+                bf.data.iter().all(|&v| v == level),
+                "bilateral level {level}"
+            );
         }
+    }
+
+    /// #157: integer outputs saturate instead of wrapping to 0. On a 0|255 step edge the
+    /// 3x3 Sobel dx is 4 * 255 = 1020, which saturates to 255 (u8) and stays exact in i16;
+    /// an unnormalised 3x3 box sum of 255 saturates to 255.
+    #[test]
+    fn test_integer_derivatives_and_box_sum_saturate() {
+        let mut data = vec![0_u8; 36];
+        for y in 0..6 {
+            for x in 3..6 {
+                data[y * 6 + x] = 255;
+            }
+        }
+        let step = Matrix::from_vec(6, 6, 1, data);
+        let s = sobel(&step, 1, 0, 3, 1.0, 0.0, BorderTypes::Replicate).unwrap();
+        assert_eq!(*s.at(2, 2, 0).unwrap(), 255);
+        assert_eq!(*s.at(2, 3, 0).unwrap(), 255);
+        assert_eq!(*s.at(2, 0, 0).unwrap(), 0);
+        let s16 = sobel(
+            &step.convert_to::<i16>().unwrap(),
+            1,
+            0,
+            3,
+            1.0,
+            0.0,
+            BorderTypes::Replicate,
+        )
+        .unwrap();
+        assert_eq!(*s16.at(2, 2, 0).unwrap(), 1020);
+
+        let flat = Matrix::from_vec(4, 4, 1, vec![255_u8; 16]);
+        let sum = box_filter(
+            &flat,
+            Size2i::new(3, 3),
+            Point2i::new(-1, -1),
+            false,
+            BorderTypes::Reflect101,
+        )
+        .unwrap();
+        assert!(sum.data.iter().all(|&v| v == 255));
     }
 
     #[test]
@@ -801,6 +869,97 @@ mod imgproc_tests {
         }
     }
 
+    /// f32 bilateral with a constant (zero) border on an image whose values lie in 100..=101:
+    /// the border's colour distance (about 100) is far past the weight table, which OpenCV
+    /// sizes from the image's own range and reads without a clamp (undefined there, so there
+    /// is no OpenCV value to match). purecv evaluates the Gaussian of such distances directly,
+    /// so the zeros get a negligible weight and no pixel is pulled towards 0. Compared to an
+    /// exact f64 bilateral filter (circular window, L1 colour distance, as OpenCV).
+    #[test]
+    fn test_bilateral_f32_constant_border_outside_table() {
+        let (rows, cols) = (6usize, 7usize);
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| 100.0 + ((i * 7) % 5) as f32 * 0.25)
+            .collect();
+        let src = Matrix::from_vec(rows, cols, 1, data.clone());
+        let (d, sigma_color, sigma_space) = (5, 10.0, 10.0);
+        let dst =
+            bilateral_filter(&src, d, sigma_color, sigma_space, BorderTypes::Constant).unwrap();
+
+        let radius = 2i32;
+        let at = |y: i32, x: i32| -> f64 {
+            if y < 0 || x < 0 || y >= rows as i32 || x >= cols as i32 {
+                0.0
+            } else {
+                data[y as usize * cols + x as usize] as f64
+            }
+        };
+        for y in 0..rows as i32 {
+            for x in 0..cols as i32 {
+                let c = at(y, x);
+                let (mut sum, mut wsum) = (0.0f64, 0.0f64);
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let r2 = (dy * dy + dx * dx) as f64;
+                        if r2.sqrt() > radius as f64 {
+                            continue;
+                        }
+                        let v = at(y + dy, x + dx);
+                        let dist = (v - c).abs();
+                        let w = (-r2 / (2.0 * sigma_space * sigma_space)).exp()
+                            * (-dist * dist / (2.0 * sigma_color * sigma_color)).exp();
+                        sum += v * w;
+                        wsum += w;
+                    }
+                }
+                let expected = sum / wsum;
+                let got = dst.data[y as usize * cols + x as usize] as f64;
+                assert!(
+                    (got - expected).abs() < 1e-3,
+                    "({y}, {x}): got {got}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    /// A tall one-column ellipse: `r * r` must not overflow `i32` for `r > 46340` (a panic in
+    /// a debug build). Every row of a one-column ellipse holds its centre column.
+    #[test]
+    #[cfg_attr(miri, ignore)] // 92683 rows; the arithmetic is the same at any size
+    fn test_get_structuring_element_tall_ellipse_does_not_overflow() {
+        let height = 2 * 46341 + 1;
+        let kernel = get_structuring_element(
+            MorphShapes::Ellipse,
+            types::Size::new(1_usize, height),
+            types::Point::new(-1_i32, -1_i32),
+        )
+        .unwrap();
+        assert_eq!((kernel.rows, kernel.cols), (height, 1));
+        assert!(kernel.data.iter().all(|&v| v == 1));
+    }
+
+    /// An empty kernel stands for a `(1 + 2 * iterations)`-square rectangle anchored at
+    /// `iterations`. When that side overflows `usize` or the anchor does not fit in `i32`,
+    /// erode and dilate return `InvalidInput` before allocating anything.
+    #[test]
+    fn test_empty_kernel_iterations_overflow_returns_error() {
+        let src = Matrix::<u8>::new(4, 4, 1);
+        let empty = Matrix::<u8>::new(0, 0, 1);
+        let centre = types::Point::new(-1_i32, -1_i32);
+        for iterations in [usize::MAX, usize::MAX / 2 + 1, i32::MAX as usize + 1] {
+            let e = erode(&src, &empty, centre, iterations, BorderTypes::Constant);
+            assert!(
+                matches!(e, Err(PureCvError::InvalidInput(_))),
+                "erode {iterations}"
+            );
+            let d = dilate(&src, &empty, centre, iterations, BorderTypes::Constant);
+            assert!(
+                matches!(d, Err(PureCvError::InvalidInput(_))),
+                "dilate {iterations}"
+            );
+        }
+    }
+
     #[test]
     fn test_erode_basic() {
         // 5×5 image with a bright 3×3 block in the centre
@@ -832,6 +991,74 @@ mod imgproc_tests {
         // Edge pixels of the block should be eroded to 0
         assert_eq!(*eroded.get(1, 1, 0).unwrap(), 0);
         assert_eq!(*eroded.get(1, 2, 0).unwrap(), 0);
+    }
+
+    /// #234: rectangular kernels take the separable SIMD path under `--features simd`.
+    /// Its horizontal padding was sized in pixels but indexed in elements, so any
+    /// multichannel input panicked. Rows of at least 64 elements reach the SIMD lanes;
+    /// the result must equal a direct min/max over the kernel window.
+    #[test]
+    fn test_morph_rect_multichannel_wide_rows_match_direct_window() {
+        fn direct(
+            src: &Matrix<u8>,
+            kw: usize,
+            kh: usize,
+            border: BorderTypes,
+            is_erode: bool,
+        ) -> Vec<u8> {
+            let (rows, cols, ch) = (src.rows as i32, src.cols as i32, src.channels);
+            let (ax, ay) = ((kw / 2) as i32, (kh / 2) as i32);
+            let mut out = Vec::with_capacity(src.data.len());
+            for y in 0..rows {
+                for x in 0..cols {
+                    for c in 0..ch {
+                        let mut acc = if is_erode { u8::MAX } else { u8::MIN };
+                        for dy in 0..kh as i32 {
+                            for dx in 0..kw as i32 {
+                                let (mut sy, mut sx) = (y + dy - ay, x + dx - ax);
+                                let inside = sy >= 0 && sy < rows && sx >= 0 && sx < cols;
+                                if !inside {
+                                    if border == BorderTypes::Constant {
+                                        continue;
+                                    }
+                                    sy = sy.clamp(0, rows - 1);
+                                    sx = sx.clamp(0, cols - 1);
+                                }
+                                let v = *src.get(sy as usize, sx as usize, c).unwrap();
+                                acc = if is_erode { acc.min(v) } else { acc.max(v) };
+                            }
+                        }
+                        out.push(acc);
+                    }
+                }
+            }
+            out
+        }
+
+        for channels in [3_usize, 4] {
+            // 24 px * 3 ch = 72 and 24 px * 4 ch = 96 elements per row.
+            let (rows, cols) = (5_usize, 24_usize);
+            let data: Vec<u8> = (0..rows * cols * channels)
+                .map(|i| ((i * 37 + (i / 7) * 11) % 256) as u8)
+                .collect();
+            let src = Matrix::from_vec(rows, cols, channels, data);
+            for (kw, kh) in [(3_usize, 3_usize), (5, 3)] {
+                let kernel = get_structuring_element(
+                    MorphShapes::Rect,
+                    types::Size::new(kw, kh),
+                    types::Point::new(-1_i32, -1_i32),
+                )
+                .unwrap();
+                for border in [BorderTypes::Constant, BorderTypes::Replicate] {
+                    let anchor = types::Point::new(-1, -1);
+                    let e = erode(&src, &kernel, anchor, 1, border).unwrap();
+                    let d = dilate(&src, &kernel, anchor, 1, border).unwrap();
+                    let ctx = format!("{channels} ch, {kw}x{kh}, {border:?}");
+                    assert_eq!(e.data, direct(&src, kw, kh, border, true), "erode {ctx}");
+                    assert_eq!(d.data, direct(&src, kw, kh, border, false), "dilate {ctx}");
+                }
+            }
+        }
     }
 
     #[test]
