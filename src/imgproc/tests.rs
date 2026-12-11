@@ -863,6 +863,59 @@ mod imgproc_tests {
         }
     }
 
+    /// f32 bilateral with a constant (zero) border on an image whose values lie in 100..=101:
+    /// the border's colour distance (about 100) is far past the weight table, which OpenCV
+    /// sizes from the image's own range and reads without a clamp (undefined there, so there
+    /// is no OpenCV value to match). purecv evaluates the Gaussian of such distances directly,
+    /// so the zeros get a negligible weight and no pixel is pulled towards 0. Compared to an
+    /// exact f64 bilateral filter (circular window, L1 colour distance, as OpenCV).
+    #[test]
+    fn test_bilateral_f32_constant_border_outside_table() {
+        let (rows, cols) = (6usize, 7usize);
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| 100.0 + ((i * 7) % 5) as f32 * 0.25)
+            .collect();
+        let src = Matrix::from_vec(rows, cols, 1, data.clone());
+        let (d, sigma_color, sigma_space) = (5, 10.0, 10.0);
+        let dst =
+            bilateral_filter(&src, d, sigma_color, sigma_space, BorderTypes::Constant).unwrap();
+
+        let radius = 2i32;
+        let at = |y: i32, x: i32| -> f64 {
+            if y < 0 || x < 0 || y >= rows as i32 || x >= cols as i32 {
+                0.0
+            } else {
+                data[y as usize * cols + x as usize] as f64
+            }
+        };
+        for y in 0..rows as i32 {
+            for x in 0..cols as i32 {
+                let c = at(y, x);
+                let (mut sum, mut wsum) = (0.0f64, 0.0f64);
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let r2 = (dy * dy + dx * dx) as f64;
+                        if r2.sqrt() > radius as f64 {
+                            continue;
+                        }
+                        let v = at(y + dy, x + dx);
+                        let dist = (v - c).abs();
+                        let w = (-r2 / (2.0 * sigma_space * sigma_space)).exp()
+                            * (-dist * dist / (2.0 * sigma_color * sigma_color)).exp();
+                        sum += v * w;
+                        wsum += w;
+                    }
+                }
+                let expected = sum / wsum;
+                let got = dst.data[y as usize * cols + x as usize] as f64;
+                assert!(
+                    (got - expected).abs() < 1e-3,
+                    "({y}, {x}): got {got}, expected {expected}"
+                );
+            }
+        }
+    }
+
     /// A tall one-column ellipse: `r * r` must not overflow `i32` for `r > 46340` (a panic in
     /// a debug build). Every row of a one-column ellipse holds its centre column.
     #[test]

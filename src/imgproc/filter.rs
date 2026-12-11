@@ -727,6 +727,12 @@ where
 ///   a 4096-bin-per-channel exponential table over the image's value range, and an image
 ///   whose values span less than `f32::EPSILON` is copied.
 ///
+/// One `f32` case has no OpenCV value to match. OpenCV sizes the table from the image before
+/// padding and reads it without a clamp, so a colour distance past the table (a constant
+/// border far from the image's values, for instance) reads past its end. purecv evaluates
+/// the Gaussian of such a distance directly instead. Every distance inside the table uses
+/// OpenCV's interpolation.
+///
 /// Weights and sums are accumulated in `f32` in OpenCV's order (its scalar path). OpenCV's
 /// SIMD paths fuse multiply-adds, so a `u8` result can differ by 1 where the mean falls
 /// within an `f32` rounding error of a half.
@@ -803,6 +809,8 @@ where
     // f32: the exponential table over the value range, or a copy for a flat image.
     let mut exp_lut = Vec::new();
     let mut scale_index = 0.0f32;
+    // The largest index whose interpolation stays inside the table (`idx + 1 <= bins + 1`).
+    let mut max_idx = 0.0f32;
     if !is_u8 {
         let (min, max) = values.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &v| {
             let v = v as f64;
@@ -815,6 +823,7 @@ where
         let len = (max - min) as f32 * cn as f32;
         scale_index = bins as f32 / len;
         exp_lut = vec![0.0f32; bins + 2];
+        max_idx = bins as f32;
         let mut last = 1.0f32;
         for (i, e) in exp_lut.iter_mut().enumerate() {
             if last > 0.0 {
@@ -904,13 +913,22 @@ where
                         let mut alpha = dist * scale_index;
                         let idx = Float::floor(alpha);
                         alpha -= idx;
-                        let idx = (idx as usize).min(exp_lut.len() - 2);
-                        let w = sw
-                            * if center_nan {
-                                1.0
-                            } else {
-                                exp_lut[idx] + alpha * (exp_lut[idx + 1] - exp_lut[idx])
-                            };
+                        let color_w = if center_nan {
+                            1.0
+                        } else if idx <= max_idx {
+                            // Inside the table: OpenCV's interpolation, unchanged.
+                            let idx = idx as usize;
+                            exp_lut[idx] + alpha * (exp_lut[idx + 1] - exp_lut[idx])
+                        } else {
+                            // Past the table (a constant border far from the image's range):
+                            // OpenCV reads past its table there, so evaluate the Gaussian of
+                            // the distance directly, in f64.
+                            let dist: f64 = (0..cn)
+                                .map(|c| Float::abs(v[c] as f64 - center[c] as f64))
+                                .sum();
+                            Float::exp(dist * dist * color_coeff) as f32
+                        };
+                        let w = sw * color_w;
                         wsum += w;
                         for c in 0..cn {
                             sum[c] += v[c] * w;
