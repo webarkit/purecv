@@ -270,8 +270,26 @@ where
         let kernel = vec![0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0];
         filter_2d(src, &kernel, 3, 3, scale, delta, border_type)
     } else {
-        // L = d2I/dx2 + d2I/dy2, both terms in f64 and converted once (OpenCV keeps them in
-        // a 16S/32F/64F work buffer and saturates the sum).
+        // L = d2I/dx2 + d2I/dy2. Float images add the two terms in their own type (OpenCV's
+        // 32F/64F work buffer), which keeps sobel's SIMD f32 path.
+        let id = core::any::TypeId::of::<T>();
+        if id == core::any::TypeId::of::<f32>() || id == core::any::TypeId::of::<f64>() {
+            let lx = sobel(src, 2, 0, ksize, scale, 0.0, border_type)?;
+            let ly = sobel(src, 0, 2, ksize, scale, delta, border_type)?;
+            let mut dst = Matrix::<T>::new(src.rows, src.cols, src.channels);
+            dst.data
+                .par_iter_mut()
+                .zip(lx.data.par_iter())
+                .zip(ly.data.par_iter())
+                .for_each(|((d, x), y)| {
+                    let sum = ToPrimitive::to_f64(x).unwrap_or(0.0)
+                        + ToPrimitive::to_f64(y).unwrap_or(0.0);
+                    *d = T::saturate_from_f64(sum);
+                });
+            return Ok(dst);
+        }
+        // Integer images: both terms in f64 and converted once (OpenCV keeps them in a 16S
+        // work buffer and saturates the sum).
         let src64 = Matrix::from_vec(
             src.rows,
             src.cols,
