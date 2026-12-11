@@ -355,7 +355,6 @@ fn blur_and_box_filter_f32_match_opencv() {
 /// OpenCV: `saturate_cast<uchar>` (round, then clamp). purecv truncates (1 low) and writes 0
 /// for sums above 255.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #157"]
 fn blur_and_box_filter_u8_round_and_saturate() {
     let src = pattern_u8(8, 8, 1);
     let b = blur(&src, Size2i::new(3, 3), anchor(), B101).unwrap();
@@ -584,7 +583,6 @@ fn sobel_ksize_1_and_7() {
 /// OpenCV: `saturate_cast` to the destination depth (u8 values above 255 become 255; with a
 /// fractional scale the value is rounded).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #157"]
 fn sobel_and_laplacian_integer_outputs_saturate() {
     let src = pattern_u8(8, 8, 1);
     let s = sobel(&src, 1, 0, 3, 1.0, 0.0, B101).unwrap();

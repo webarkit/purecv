@@ -65,7 +65,7 @@ pub fn blur<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync,
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
     box_filter(src, ksize, anchor, true, border_type)
 }
@@ -85,7 +85,7 @@ pub fn box_filter<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync,
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -157,7 +157,7 @@ where
                         }
                     }
                     let final_val = sum * inv_area;
-                    *comp = T::from(final_val).unwrap_or_default();
+                    *comp = T::saturate_from_f64(final_val);
                 }
             }
         });
@@ -502,7 +502,16 @@ pub fn gaussian_blur<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -592,7 +601,7 @@ where
                             }
                         }
                     }
-                    *comp = T::from(sum).unwrap_or_default();
+                    *comp = T::saturate_from_f64(sum);
                 }
             }
         });

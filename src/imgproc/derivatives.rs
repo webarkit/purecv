@@ -38,7 +38,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 
 use crate::core::error::{PureCvError, Result};
 use crate::core::utils::border_interpolate;
-use crate::core::{BorderTypes, Matrix};
+use crate::core::{BorderTypes, Matrix, SaturateCast};
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
@@ -111,7 +111,16 @@ pub fn sobel<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     if ksize != -1 && ksize % 2 == 0 {
         return Err(PureCvError::InvalidInput(
@@ -152,7 +161,16 @@ pub fn scharr<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     sobel(src, dx, dy, -1, scale, delta, border_type)
 }
@@ -166,7 +184,16 @@ pub fn laplacian<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     if ksize == 1 {
         // Discrete Laplacian kernel
@@ -176,23 +203,27 @@ where
         let kernel = vec![0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0];
         filter_2d(src, &kernel, 3, 3, scale, delta, border_type)
     } else {
-        // L = d2I/dx2 + d2I/dy2
-        let lx = sobel(src, 2, 0, ksize, scale, 0.0, border_type)?;
-        let ly = sobel(src, 0, 2, ksize, scale, delta, border_type)?;
+        // L = d2I/dx2 + d2I/dy2, both terms in f64 and converted once (OpenCV keeps them in
+        // a 16S/32F/64F work buffer and saturates the sum).
+        let src64 = Matrix::from_vec(
+            src.rows,
+            src.cols,
+            src.channels,
+            src.data
+                .iter()
+                .map(|v| ToPrimitive::to_f64(v).unwrap_or(0.0))
+                .collect(),
+        );
+        let lx = sobel(&src64, 2, 0, ksize, scale, 0.0, border_type)?;
+        let ly = sobel(&src64, 0, 2, ksize, scale, delta, border_type)?;
 
-        let rows = src.rows;
-        let cols = src.cols;
-        let channels = src.channels;
-        let mut dst = Matrix::<T>::new(rows, cols, channels);
-
+        let mut dst = Matrix::<T>::new(src.rows, src.cols, src.channels);
         dst.data
             .par_iter_mut()
             .zip(lx.data.par_iter())
             .zip(ly.data.par_iter())
             .for_each(|((d, x), y)| {
-                let sum =
-                    ToPrimitive::to_f64(x).unwrap_or(0.0) + ToPrimitive::to_f64(y).unwrap_or(0.0);
-                *d = T::from(sum).unwrap_or_default();
+                *d = T::saturate_from_f64(x + y);
             });
 
         Ok(dst)
@@ -209,7 +240,7 @@ fn sep_filter_2d<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync,
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -300,7 +331,7 @@ where
                     }
 
                     let final_val = sum * scale + delta;
-                    *comp = T::from(final_val).unwrap_or_default();
+                    *comp = T::saturate_from_f64(final_val);
                 }
             }
         });
@@ -317,7 +348,16 @@ fn fast_deriv_3x3<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -512,7 +552,7 @@ where
                     }
 
                     let final_val = sum * scale + delta;
-                    *comp = T::from(final_val).unwrap_or_default();
+                    *comp = T::saturate_from_f64(final_val);
                 }
             }
         });
@@ -531,7 +571,7 @@ fn filter_2d<T>(
     border_type: BorderTypes,
 ) -> Result<Matrix<T>>
 where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync,
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -566,7 +606,7 @@ where
                         }
                     }
                     let final_val = sum * scale + delta;
-                    *comp = T::from(final_val).unwrap_or_default();
+                    *comp = T::saturate_from_f64(final_val);
                 }
             }
         });

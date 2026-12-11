@@ -70,10 +70,72 @@ mod imgproc_tests {
         let m = Matrix::from_vec(5, 5, 1, vec![100u8; 25]);
         let ksize = Size2i::new(3, 3);
         let res = gaussian_blur(&m, ksize, 1.0, 1.0, BorderTypes::Reflect101).unwrap();
-        // Since all pixels are 100, the result should be 100 (normalized)
-        for val in res.data {
-            assert!((99..=101).contains(&val)); // Allow small deviation for rounding
+        // A flat image stays flat: the kernel sums to one and the result is rounded.
+        assert!(res.data.iter().all(|&v| v == 100));
+    }
+
+    /// #157: flat u8 images pass through `blur` and `gaussian_blur` unchanged at every level
+    /// (truncation turned a flat 255 into 254), and the 7x7 sizes match ORB's.
+    #[test]
+    fn test_flat_u8_images_survive_blur() {
+        // Every level natively; a sample under Miri, which interprets each pixel.
+        let step = if cfg!(miri) { 51 } else { 1 };
+        for level in (0..=255_u8).step_by(step) {
+            let m = Matrix::from_vec(9, 9, 1, vec![level; 81]);
+            for k in [3, 5, 7] {
+                let ks = Size2i::new(k, k);
+                let b = blur(&m, ks, Point2i::new(-1, -1), BorderTypes::Reflect101).unwrap();
+                assert!(b.data.iter().all(|&v| v == level), "blur {k} level {level}");
+            }
+            for (k, s) in [(3, 0.0), (5, 1.5), (7, 2.0)] {
+                let ks = Size2i::new(k, k);
+                let g = gaussian_blur(&m, ks, s, s, BorderTypes::Reflect101).unwrap();
+                assert!(
+                    g.data.iter().all(|&v| v == level),
+                    "gauss {k} level {level}"
+                );
+            }
         }
+    }
+
+    /// #157: integer outputs saturate instead of wrapping to 0. On a 0|255 step edge the
+    /// 3x3 Sobel dx is 4 * 255 = 1020, which saturates to 255 (u8) and stays exact in i16;
+    /// an unnormalised 3x3 box sum of 255 saturates to 255.
+    #[test]
+    fn test_integer_derivatives_and_box_sum_saturate() {
+        let mut data = vec![0_u8; 36];
+        for y in 0..6 {
+            for x in 3..6 {
+                data[y * 6 + x] = 255;
+            }
+        }
+        let step = Matrix::from_vec(6, 6, 1, data);
+        let s = sobel(&step, 1, 0, 3, 1.0, 0.0, BorderTypes::Replicate).unwrap();
+        assert_eq!(*s.at(2, 2, 0).unwrap(), 255);
+        assert_eq!(*s.at(2, 3, 0).unwrap(), 255);
+        assert_eq!(*s.at(2, 0, 0).unwrap(), 0);
+        let s16 = sobel(
+            &step.convert_to::<i16>().unwrap(),
+            1,
+            0,
+            3,
+            1.0,
+            0.0,
+            BorderTypes::Replicate,
+        )
+        .unwrap();
+        assert_eq!(*s16.at(2, 2, 0).unwrap(), 1020);
+
+        let flat = Matrix::from_vec(4, 4, 1, vec![255_u8; 16]);
+        let sum = box_filter(
+            &flat,
+            Size2i::new(3, 3),
+            Point2i::new(-1, -1),
+            false,
+            BorderTypes::Reflect101,
+        )
+        .unwrap();
+        assert!(sum.data.iter().all(|&v| v == 255));
     }
 
     #[test]
