@@ -43,7 +43,7 @@ use num_traits::Float;
 
 use crate::core::arithm;
 use crate::core::error::{PureCvError, Result};
-use crate::core::saturate::SaturatingOps;
+use crate::core::saturate::{SaturateCast, SaturatingOps};
 use crate::core::simd::SimdElement;
 use crate::core::types::{BorderTypes, Point, Size};
 use crate::core::utils::border_interpolate;
@@ -179,9 +179,10 @@ pub fn get_structuring_element(
             MorphShapes::Ellipse => {
                 let dy = ii - r;
                 if dy.abs() <= r {
-                    let dx = (c as f64
-                        * ((r as f64 * r as f64 - dy as f64 * dy as f64) * inv_r2).sqrt())
-                        as i32;
+                    // saturate_cast<int>: rounded half to even, as OpenCV.
+                    let dx = i32::saturate_from_f64(
+                        c as f64 * Float::sqrt(((r * r - dy * dy) as f64) * inv_r2),
+                    );
                     let j1 = (c - dx).max(0);
                     let j2 = (c + dx + 1).min(ksize.width as i32);
                     (j1, j2)
@@ -538,6 +539,16 @@ where
 //  Erode & Dilate
 // ---------------------------------------------------------------------------
 
+/// OpenCV's substitute for an empty kernel in `morphOp`: a `(1 + 2 * iterations)`-square
+/// rectangle anchored at `(iterations, iterations)`, applied once.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L960-L965>
+fn empty_kernel_substitute(iterations: usize) -> Result<(Matrix<u8>, Point<i32>)> {
+    let side = 1 + 2 * iterations;
+    let kernel =
+        get_structuring_element(MorphShapes::Rect, Size::new(side, side), Point::new(-1, -1))?;
+    Ok((kernel, Point::new(iterations as i32, iterations as i32)))
+}
+
 /// Erodes an image by using a specific structuring element.
 ///
 /// The function erodes the source image using the specified structuring
@@ -551,8 +562,8 @@ where
 /// * `iterations`  - Number of times erosion is applied.
 /// * `border_type` - Border extrapolation method.
 ///
-/// # Errors
-/// Returns an error if the kernel is empty.
+/// An empty `kernel` means a 3x3 rectangle: as OpenCV, `iterations` passes of it run as
+/// one pass of a `(1 + 2 * iterations)`-square rectangle anchored at its centre.
 pub fn erode<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -563,13 +574,12 @@ pub fn erode<T>(
 where
     T: Default + Clone + Copy + PartialOrd + Send + Sync + Bounded + SimdElement + 'static,
 {
-    if kernel.data.is_empty() {
-        return Err(PureCvError::InvalidInput(
-            "Kernel must not be empty".to_string(),
-        ));
-    }
     if iterations == 0 {
         return Ok(src.clone());
+    }
+    if kernel.data.is_empty() {
+        let (k, a) = empty_kernel_substitute(iterations)?;
+        return morph_op(src, &k, a, border_type, true);
     }
 
     let mut current = morph_op(src, kernel, anchor, border_type, true)?;
@@ -592,8 +602,7 @@ where
 /// * `iterations`  - Number of times dilation is applied.
 /// * `border_type` - Border extrapolation method.
 ///
-/// # Errors
-/// Returns an error if the kernel is empty.
+/// An empty `kernel` means a 3x3 rectangle, as in [`erode`].
 pub fn dilate<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -604,13 +613,12 @@ pub fn dilate<T>(
 where
     T: Default + Clone + Copy + PartialOrd + Send + Sync + Bounded + SimdElement + 'static,
 {
-    if kernel.data.is_empty() {
-        return Err(PureCvError::InvalidInput(
-            "Kernel must not be empty".to_string(),
-        ));
-    }
     if iterations == 0 {
         return Ok(src.clone());
+    }
+    if kernel.data.is_empty() {
+        let (k, a) = empty_kernel_substitute(iterations)?;
+        return morph_op(src, &k, a, border_type, false);
     }
 
     let mut current = morph_op(src, kernel, anchor, border_type, false)?;
