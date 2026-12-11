@@ -95,6 +95,12 @@ mod imgproc_tests {
                     "gauss {k} level {level}"
                 );
             }
+            // #157 names no size for bilateral_filter: 9x9, 1 channel, d = 5, sigmas 10.
+            let bf = bilateral_filter(&m, 5, 10.0, 10.0, BorderTypes::Reflect101).unwrap();
+            assert!(
+                bf.data.iter().all(|&v| v == level),
+                "bilateral level {level}"
+            );
         }
     }
 

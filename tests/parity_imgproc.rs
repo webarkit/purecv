@@ -3006,3 +3006,216 @@ mod ocv_deriv_precision {
     #[rustfmt::skip]
     pub const LAPLACIAN_F32_K3_S0_3_D0_5: [f32; 240] = [362.90002, 55.70001, 62.900013, 70.100006, 77.3, 84.5, 91.700005, 406.1, 106.100006, -193.90001, -186.7, -179.5, -479.50003, 142.1, -157.9, 156.50002, 163.70001, -136.3, -129.10002, 185.3, -114.700005, -107.50001, -407.5, 115.70001, -210.70003, -64.29999, 89.3, -217.90002, -217.90001, 89.3, -217.90001, -217.90001, -217.90002, 89.30001, 396.50003, 396.5, 89.30001, 396.5, -217.89998, 89.3, -64.3, -64.3, -64.3, -217.90001, -64.3, 89.3, -64.3, 298.1, -203.50002, 242.90001, 89.30002, 242.90001, 89.30001, 89.3, 89.3, 396.50003, 89.3, -217.90002, -217.90001, -217.90001, -525.10004, -64.3, -217.89998, -64.29999, 89.30001, 396.5, 242.90001, 89.3, 242.90001, 242.90001, 89.3, -323.49997, 110.90001, 89.30001, -371.5, -217.90001, -217.90001, 89.3, -217.9, -217.90001, -217.9, 89.3, 396.5, 242.90001, 89.30001, 242.90002, 396.50003, 89.30001, -217.90001, -217.90001, -217.9, 89.3, -217.90001, -217.90001, 242.90001, -23.499989, -189.1, -217.90002, 89.30001, 396.50003, 89.30001, 89.299995, 89.3, 396.50003, 89.3, -217.90001, -217.90004, -217.90002, 89.3, -217.90002, -217.9, -371.5, 89.3, 89.299995, 89.3, -217.90001, -64.299995, -64.30001, -64.3, -30.70001, 432.50003, 89.30001, -217.90001, -217.90001, -217.90002, 89.299995, -217.90002, -217.90002, -217.90002, 89.299995, 396.50003, 89.3, 89.3, 89.3, 242.90001, 89.299995, 242.9, -217.90001, 242.90001, 89.299995, 242.90001, 242.90001, 89.3, -345.1, -174.70001, -217.90001, 89.30001, 396.50003, 89.30001, 89.299995, 89.3, 396.5, 89.299995, -217.89998, -217.90001, -217.90001, 89.3, -217.9, -217.90002, 89.3, -64.30001, -217.90001, -64.299995, 89.3, -217.90001, -217.90001, 242.90001, -45.100006, 446.9, 89.3, -217.90001, -217.90002, -217.90002, 89.3, -217.90001, -217.9, -371.50003, 89.30001, 242.90001, 89.299995, -64.30001, -64.299995, -64.299995, -64.3, 89.30001, 396.50003, 89.299995, -64.30001, -64.30001, -64.30001, -217.9, -52.300003, -160.30002, -64.299995, 89.3, 396.50003, 89.3, 89.29999, 89.3, 396.50003, 89.299995, 396.50003, -217.9, -217.9, 89.30001, 396.5, 242.90002, 89.30001, -371.5, -217.9, -371.50003, 89.299995, 242.90001, 242.9, 89.30001, 247.7, -119.5, 122.9, -191.49998, -198.70001, -205.90002, 94.1, -220.3, -227.50003, -541.9, 65.299995, 58.100002, 50.90001, -263.5, -270.70004, -277.90002, 329.30002, 14.900011, 314.9, 0.5000087, 300.50003, -321.10004, -328.30002, -28.300001, -184.3];
 }
+
+// ---------------------------------------------------------------------------------------
+// #157: exact OpenCV 4.10.0 outputs on the 192x192 reference image (FNV-1a 0xf5e2871e, the
+// ORB fixture's image). Fixtures: `scripts/opencv_ref/imgproc_reference_image.py`, which
+// writes each output to `tests/data/imgproc_reference_image/<case>.bin`.
+// ---------------------------------------------------------------------------------------
+
+/// "lowbias32" hash; twin of `hash32()` in `gen_orb_descriptors.js` / `_features2d_common.py`.
+fn ref_hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+/// The 192x192 reference image of #157 (`orb_ref_image()` in `_features2d_common.py`).
+fn reference_image() -> Matrix<u8> {
+    let (w, h) = (192u32, 192u32);
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let coarse = ref_hash32(((y >> 3) * 64 + (x >> 3)) ^ 0x9e37_79b9) & 0xff;
+            let fine = ref_hash32((y * w + x) ^ 0x85eb_ca6b) & 0x3f;
+            let mut v = ((coarse * 3) >> 2) + fine;
+            if (20..84).contains(&x) && (28..92).contains(&y) {
+                v = 255 - v;
+            }
+            if (100..172).contains(&x) && (56..124).contains(&y) {
+                v = (v >> 1) + 96;
+            }
+            if (48..144).contains(&x) && (132..176).contains(&y) {
+                v ^= 0x5a;
+            }
+            data.push((v & 0xff) as u8);
+        }
+    }
+    Matrix::from_vec(h as usize, w as usize, 1, data)
+}
+
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Exact equality with an OpenCV fixture; on a mismatch, names both FNV-1a hashes, the
+/// number of differing pixels and the first one (row, column, purecv, OpenCV).
+fn assert_reference_output(what: &str, got: &Matrix<u8>, expected: &[u8]) {
+    assert_eq!(
+        (got.rows, got.cols, got.channels),
+        (192, 192, 1),
+        "{what}: shape"
+    );
+    if got.data == expected {
+        return;
+    }
+    let differ = got
+        .data
+        .iter()
+        .zip(expected)
+        .filter(|(a, b)| a != b)
+        .count();
+    let i = got
+        .data
+        .iter()
+        .zip(expected)
+        .position(|(a, b)| a != b)
+        .unwrap();
+    panic!(
+        "{what}: FNV-1a 0x{:08x}, OpenCV 0x{:08x}; {differ} pixels differ, the first at \
+         (row {}, col {}): purecv {}, OpenCV {}",
+        fnv1a32(&got.data),
+        fnv1a32(expected),
+        i / 192,
+        i % 192,
+        got.data[i],
+        expected[i]
+    );
+}
+
+mod ocv_reference_image {
+    pub const GAUSSIAN_7X7_S2: &[u8] =
+        include_bytes!("data/imgproc_reference_image/gaussian_7x7_s2.bin");
+    pub const BLUR_3X3: &[u8] = include_bytes!("data/imgproc_reference_image/blur_3x3.bin");
+    pub const BLUR_5X5: &[u8] = include_bytes!("data/imgproc_reference_image/blur_5x5.bin");
+    pub const SOBEL_DX1_K3_S1: &[u8] =
+        include_bytes!("data/imgproc_reference_image/sobel_dx1_k3_s1.bin");
+    pub const SOBEL_DX1_K3_S0_25: &[u8] =
+        include_bytes!("data/imgproc_reference_image/sobel_dx1_k3_s0_25.bin");
+    pub const LAPLACIAN_K3: &[u8] = include_bytes!("data/imgproc_reference_image/laplacian_k3.bin");
+    pub const BOX_FILTER_3X3_UNNORMALIZED: &[u8] =
+        include_bytes!("data/imgproc_reference_image/box_filter_3x3_unnormalized.bin");
+    pub const THRESHOLD_BINARY_127_300: &[u8] =
+        include_bytes!("data/imgproc_reference_image/threshold_binary_127_300.bin");
+    pub const THRESHOLD_BINARY_127_200_6: &[u8] =
+        include_bytes!("data/imgproc_reference_image/threshold_binary_127_200_6.bin");
+    pub const THRESHOLD_BINARY_M1_255: &[u8] =
+        include_bytes!("data/imgproc_reference_image/threshold_binary_m1_255.bin");
+    pub const WARP_PERSPECTIVE_LINEAR_T0_5_0_25_REPLICATE: &[u8] = include_bytes!(
+        "data/imgproc_reference_image/warp_perspective_linear_t0_5_0_25_replicate.bin"
+    );
+}
+
+#[test]
+fn reference_image_is_the_orb_fixture_image() {
+    assert_eq!(fnv1a32(&reference_image().data), 0xf5e2_871e);
+}
+
+/// `gaussian_blur` 7x7, sigma 2, on a whole Mat: OpenCV's bit-exact 8U path (fixture
+/// `gaussian_7x7_s2`, FNV-1a 0xbdd4e952). The ORB-path value 0x14ba8ae3 quoted in #157 is
+/// OpenCV's float `sepFilter2D` path, which a submatrix takes; it belongs to the
+/// features2d step of #268.
+#[test]
+fn reference_image_gaussian_blur_7x7_sigma_2_matches_opencv() {
+    let img = reference_image();
+    let g = gaussian_blur(&img, Size2i::new(7, 7), 2.0, 2.0, B101).unwrap();
+    assert_reference_output("gaussian 7x7 s2", &g, ocv_reference_image::GAUSSIAN_7X7_S2);
+}
+
+#[test]
+fn reference_image_blur_matches_opencv() {
+    let img = reference_image();
+    let c = Point2i::new(-1, -1);
+    let b3 = blur(&img, Size2i::new(3, 3), c, B101).unwrap();
+    assert_reference_output("blur 3x3", &b3, ocv_reference_image::BLUR_3X3);
+    let b5 = blur(&img, Size2i::new(5, 5), c, B101).unwrap();
+    assert_reference_output("blur 5x5", &b5, ocv_reference_image::BLUR_5X5);
+}
+
+#[test]
+fn reference_image_u8_sobel_and_laplacian_match_opencv() {
+    let img = reference_image();
+    let s1 = sobel(&img, 1, 0, 3, 1.0, 0.0, B101).unwrap();
+    assert_reference_output(
+        "sobel dx k3 scale 1",
+        &s1,
+        ocv_reference_image::SOBEL_DX1_K3_S1,
+    );
+    let s025 = sobel(&img, 1, 0, 3, 0.25, 0.0, B101).unwrap();
+    assert_reference_output(
+        "sobel dx k3 scale 0.25",
+        &s025,
+        ocv_reference_image::SOBEL_DX1_K3_S0_25,
+    );
+    let l = laplacian(&img, 3, 1.0, 0.0, B101).unwrap();
+    assert_reference_output("laplacian k3", &l, ocv_reference_image::LAPLACIAN_K3);
+}
+
+#[test]
+fn reference_image_box_filter_unnormalized_matches_opencv() {
+    let img = reference_image();
+    let b = box_filter(&img, Size2i::new(3, 3), Point2i::new(-1, -1), false, B101).unwrap();
+    assert_reference_output(
+        "box filter 3x3 unnormalized",
+        &b,
+        ocv_reference_image::BOX_FILTER_3X3_UNNORMALIZED,
+    );
+}
+
+#[test]
+fn reference_image_threshold_matches_opencv() {
+    let img = reference_image();
+    let bin = ThresholdTypes::THRESH_BINARY;
+    let (_, t300) = threshold(&img, 127.0, 300.0, bin).unwrap();
+    assert_reference_output(
+        "threshold 127 maxval 300",
+        &t300,
+        ocv_reference_image::THRESHOLD_BINARY_127_300,
+    );
+    let (_, t2006) = threshold(&img, 127.0, 200.6, bin).unwrap();
+    assert_reference_output(
+        "threshold 127 maxval 200.6",
+        &t2006,
+        ocv_reference_image::THRESHOLD_BINARY_127_200_6,
+    );
+    let (_, tm1) = threshold(&img, -1.0, 255.0, bin).unwrap();
+    assert_reference_output(
+        "threshold -1 maxval 255",
+        &tm1,
+        ocv_reference_image::THRESHOLD_BINARY_M1_255,
+    );
+}
+
+/// The simd build already matches. Without simd, purecv's u8 linear warp is not OpenCV's
+/// fixed-point one (#237, PR 2 of #268), so the test is ignored only there: a plain
+/// `#[ignore]` would make `parity_xfail.py --features simd` report it as passing.
+#[test]
+#[cfg_attr(
+    not(feature = "simd"),
+    ignore = "diverges from OpenCV 4.10.0, see #237"
+)]
+fn reference_image_warp_perspective_translation_matches_opencv() {
+    let img = reference_image();
+    let m = m3([1.0, 0.0, 0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0]);
+    let w = warp_perspective(
+        &img,
+        &m,
+        Size2i::new(192, 192),
+        InterpolationFlags::Linear,
+        BorderTypes::Replicate,
+        Scalar::all(0u8),
+    )
+    .unwrap();
+    assert_reference_output(
+        "warp_perspective linear (0.5, 0.25) replicate",
+        &w,
+        ocv_reference_image::WARP_PERSPECTIVE_LINEAR_T0_5_0_25_REPLICATE,
+    );
+}
