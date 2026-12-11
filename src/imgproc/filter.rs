@@ -704,13 +704,34 @@ where
     Ok(dst)
 }
 
-/// Applies the bilateral filter to an image.
+/// Applies the bilateral filter to an image, as OpenCV's `bilateralFilter`.
 ///
-/// * `src` - Source 8-bit or floating-point, 1-channel or 3-channel image.
-/// * `d` - Diameter of each pixel neighborhood that is used during filtering. If it is non-positive, it is computed from sigmaSpace.
+/// Each output pixel is a weighted mean of the pixels within `radius` of it (a circular
+/// window), weighted by a Gaussian of the spatial distance and a Gaussian of the colour
+/// distance, the sum of the absolute channel differences. As in OpenCV:
+///
+/// * `sigma_color` or `sigma_space` <= 0 is taken as 1;
+/// * the radius is `d / 2`, or `round(sigma_space * 1.5)` when `d <= 0`, and at least 1;
+/// * `u8` images use a colour-weight table and round the result; `f32` images interpolate
+///   a 4096-bin-per-channel exponential table over the image's value range, and an image
+///   whose values span less than `f32::EPSILON` is copied.
+///
+/// Weights and sums are accumulated in `f32` in OpenCV's order (its scalar path). OpenCV's
+/// SIMD paths fuse multiply-adds, so a `u8` result can differ by 1 where the mean falls
+/// within an `f32` rounding error of a half.
+///
+/// * `src` - Source `u8` or `f32` image with 1 or 3 channels.
+/// * `d` - Diameter of each pixel neighborhood; if non-positive, it is computed from `sigma_space`.
 /// * `sigma_color` - Filter sigma in the color space.
 /// * `sigma_space` - Filter sigma in the coordinate space.
 /// * `border_type` - Border mode used to extrapolate pixels outside of the image.
+///
+/// # Errors
+///
+/// Returns `InvalidInput`, where OpenCV raises an error, for an empty `src`, an element
+/// type other than `u8` and `f32`, or a channel count other than 1 and 3.
+///
+/// Reference: <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/bilateral_filter.dispatch.cpp#L155-L430>
 pub fn bilateral_filter<T>(
     src: &Matrix<T>,
     d: i32,
@@ -730,122 +751,181 @@ where
         + Sum
         + 'static,
 {
-    let rows = src.rows;
-    let cols = src.cols;
-    let channels = src.channels;
-    let rows_i32 = rows as i32;
-    let cols_i32 = cols as i32;
+    use super::threshold::{depth_of, Depth};
 
-    if channels > 16 {
+    if src.data.is_empty() {
+        return Err(PureCvError::InvalidInput(
+            "bilateral_filter needs a non-empty source".to_string(),
+        ));
+    }
+    let is_u8 = match depth_of::<T>() {
+        Some(Depth::U8) => true,
+        Some(Depth::F32) => false,
+        _ => {
+            return Err(PureCvError::InvalidInput(
+                "bilateral_filter is only implemented for u8 and f32 images".to_string(),
+            ))
+        }
+    };
+    let cn = src.channels;
+    if cn != 1 && cn != 3 {
         return Err(PureCvError::InvalidInput(format!(
-            "bilateral_filter only supports up to 16 channels, got {}",
-            channels
+            "bilateral_filter needs 1 or 3 channels, got {cn}"
         )));
     }
 
+    let rows = src.rows;
+    let cols = src.cols;
+    let values: Vec<f32> = src.data.iter().map(|v| v.to_f32().unwrap_or(0.0)).collect();
+
+    let sigma_color = if sigma_color <= 0.0 { 1.0 } else { sigma_color };
+    let sigma_space = if sigma_space <= 0.0 { 1.0 } else { sigma_space };
+    let color_coeff = -0.5 / (sigma_color * sigma_color);
+    let space_coeff = -0.5 / (sigma_space * sigma_space);
     let radius = if d <= 0 {
-        (sigma_space * 1.5).round() as i32
+        i32::saturate_from_f64(sigma_space * 1.5)
     } else {
         d / 2
+    }
+    .max(1);
+
+    // f32: the exponential table over the value range, or a copy for a flat image.
+    let mut exp_lut = Vec::new();
+    let mut scale_index = 0.0f32;
+    if !is_u8 {
+        let (min, max) = values.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &v| {
+            let v = v as f64;
+            (if v < lo { v } else { lo }, if v > hi { v } else { hi })
+        });
+        if (min - max).abs() < f32::EPSILON as f64 {
+            return Ok(src.clone());
+        }
+        let bins = (1usize << 12) * cn;
+        let len = (max - min) as f32 * cn as f32;
+        scale_index = bins as f32 / len;
+        exp_lut = vec![0.0f32; bins + 2];
+        let mut last = 1.0f32;
+        for (i, e) in exp_lut.iter_mut().enumerate() {
+            if last > 0.0 {
+                let val = (i as f32 / scale_index) as f64;
+                *e = Float::exp(val * val * color_coeff) as f32;
+                last = *e;
+            }
+        }
+    }
+    // u8: the colour weight of each L1 distance 0..=255*cn.
+    let color_lut: Vec<f32> = if is_u8 {
+        (0..256 * cn)
+            .map(|i| Float::exp(((i * i) as f64) * color_coeff) as f32)
+            .collect()
+    } else {
+        Vec::new()
     };
 
-    let mut dst = Matrix::<T>::new(rows, cols, channels);
-
-    let color_coeff = -1.0 / (2.0 * sigma_color * sigma_color);
-    let space_coeff = -1.0 / (2.0 * sigma_space * sigma_space);
-
-    // Precompute space weights
-    let ksize = (radius * 2 + 1) as usize;
-    let mut space_weight = vec![0.0f32; ksize * ksize];
-    for ky in -radius..=radius {
-        for kx in -radius..=radius {
-            let rs = (ky * ky + kx * kx) as f64;
-            space_weight[((ky + radius) * (radius * 2 + 1) + (kx + radius)) as usize] =
-                (rs * space_coeff).exp() as f32;
+    // The circular window, row by row; f32 leaves the centre to the final division.
+    let mut window: Vec<(i32, i32, f32)> = Vec::new();
+    for i in -radius..=radius {
+        for j in -radius..=radius {
+            let r = Float::sqrt((i * i + j * j) as f64);
+            if r > radius as f64 || (!is_u8 && i == 0 && j == 0) {
+                continue;
+            }
+            window.push((i, j, Float::exp(r * r * space_coeff) as f32));
         }
     }
 
-    // Check if T is u8 for LUT optimization
-    let is_u8 = TypeId::of::<T>() == TypeId::of::<u8>();
-    let color_weight_lut = if is_u8 {
-        let mut lut = vec![0.0f32; 256];
-        for (i, val) in lut.iter_mut().enumerate() {
-            *val = ((i * i) as f64 * color_coeff).exp() as f32;
+    // OpenCV filters a copy padded with copyMakeBorder (zeros for a constant border).
+    let pad = radius as usize;
+    let pcols = cols + 2 * pad;
+    let prows = rows + 2 * pad;
+    let mut padded = vec![0.0f32; prows * pcols * cn];
+    for py in 0..prows {
+        let sy = border_interpolate(py as i32 - radius, rows as i32, border_type);
+        if sy < 0 {
+            continue;
         }
-        Some(lut)
-    } else {
-        None
-    };
+        for px in 0..pcols {
+            let sx = border_interpolate(px as i32 - radius, cols as i32, border_type);
+            if sx < 0 {
+                continue;
+            }
+            let s = (sy as usize * cols + sx as usize) * cn;
+            let t = (py * pcols + px) * cn;
+            padded[t..t + cn].copy_from_slice(&values[s..s + cn]);
+        }
+    }
 
+    let mut dst = Matrix::<T>::new(rows, cols, cn);
     dst.data
-        .par_chunks_mut(cols * channels)
+        .par_chunks_mut(cols * cn)
         .enumerate()
         .for_each(|(y, row_data)| {
-            let y_i32 = y as i32;
-            let mut center_vals = [0.0f64; 16];
-            let mut neighbor_vals = [0.0f64; 16];
-            let mut sums = [0.0f64; 16];
-
-            for (x, pixel) in row_data.chunks_exact_mut(channels).enumerate() {
-                let x_i32 = x as i32;
-
-                for c in 0..channels {
-                    center_vals[c] = src
-                        .at(y_i32, x_i32, c)
-                        .and_then(|&v| v.to_f64())
-                        .unwrap_or(0.0);
-                    sums[c] = 0.0;
-                }
-
-                let mut w_sum = 0.0f64;
-
-                for ky in -radius..=radius {
-                    let src_y = border_interpolate(y_i32 + ky, rows_i32, border_type);
-                    for kx in -radius..=radius {
-                        let src_x = border_interpolate(x_i32 + kx, cols_i32, border_type);
-
-                        let mut weight = space_weight
-                            [((ky + radius) * (radius * 2 + 1) + (kx + radius)) as usize]
-                            as f64;
-
-                        if let Some(ref lut) = color_weight_lut {
-                            for c in 0..channels {
-                                let val = src
-                                    .at(src_y, src_x, c)
-                                    .and_then(|&v| v.to_f32())
-                                    .unwrap_or(0.0) as u8;
-                                let center = center_vals[c] as u8;
-                                let diff = val.abs_diff(center);
-                                weight *= lut[diff as usize] as f64;
-                                neighbor_vals[c] = val as f64;
-                            }
-                        } else {
-                            let mut color_dist_sq = 0.0f64;
-                            for c in 0..channels {
-                                let val = src
-                                    .at(src_y, src_x, c)
-                                    .and_then(|&v| v.to_f64())
-                                    .unwrap_or(0.0);
-                                neighbor_vals[c] = val;
-                                let diff = val - center_vals[c];
-                                color_dist_sq += diff * diff;
-                            }
-                            weight *= (color_dist_sq * color_coeff).exp();
+            let at = |dy: i32, x: usize, dx: i32| -> &[f32] {
+                let py = (y as i32 + radius + dy) as usize;
+                let px = (x as i32 + radius + dx) as usize;
+                let o = (py * pcols + px) * cn;
+                &padded[o..o + cn]
+            };
+            for (x, pixel) in row_data.chunks_exact_mut(cn).enumerate() {
+                let center = at(0, x, 0);
+                let mut sum = [0.0f32; 3];
+                let mut wsum = 0.0f32;
+                for &(dy, dx, sw) in &window {
+                    let v = at(dy, x, dx);
+                    if is_u8 {
+                        let dist: usize = (0..cn)
+                            .map(|c| (v[c] as i32 - center[c] as i32).unsigned_abs() as usize)
+                            .sum();
+                        let w = sw * color_lut[dist];
+                        wsum += w;
+                        for c in 0..cn {
+                            sum[c] += v[c] * w;
                         }
-
-                        for c in 0..channels {
-                            sums[c] += neighbor_vals[c] * weight;
-                        }
-                        w_sum += weight;
-                    }
-                }
-
-                for (c, comp) in pixel.iter_mut().enumerate() {
-                    if w_sum > 0.0 {
-                        *comp = T::from_f64(sums[c] / w_sum).unwrap_or_default();
                     } else {
-                        *comp = T::from_f64(center_vals[c]).unwrap_or_default();
+                        if v.iter().any(|a| a.is_nan()) {
+                            continue;
+                        }
+                        let center_nan = center.iter().any(|a| a.is_nan());
+                        let mut dist = 0.0f32;
+                        for c in 0..cn {
+                            dist += (v[c] - center[c]).abs();
+                        }
+                        let mut alpha = dist * scale_index;
+                        let idx = Float::floor(alpha);
+                        alpha -= idx;
+                        let idx = (idx as usize).min(exp_lut.len() - 2);
+                        let w = sw
+                            * if center_nan {
+                                1.0
+                            } else {
+                                exp_lut[idx] + alpha * (exp_lut[idx + 1] - exp_lut[idx])
+                            };
+                        wsum += w;
+                        for c in 0..cn {
+                            sum[c] += v[c] * w;
+                        }
                     }
+                }
+                for (c, comp) in pixel.iter_mut().enumerate() {
+                    let out = if is_u8 {
+                        let q = if cn == 1 {
+                            sum[0] / wsum
+                        } else {
+                            sum[c] * (1.0 / wsum)
+                        };
+                        round_half_even(q as f64) as f32
+                    } else if center.iter().any(|a| a.is_nan()) {
+                        if cn == 1 {
+                            sum[0] / wsum
+                        } else {
+                            sum[c] * (1.0 / wsum)
+                        }
+                    } else if cn == 1 {
+                        (sum[0] + center[0]) / (wsum + 1.0)
+                    } else {
+                        (sum[c] + center[c]) * (1.0 / (wsum + 1.0))
+                    };
+                    *comp = T::from_f32(out).unwrap_or_default();
                 }
             }
         });
