@@ -36,12 +36,12 @@
 
 use alloc::string::ToString;
 use alloc::vec;
-use core::any::TypeId;
 
 use crate::core::error::{PureCvError, Result};
 use crate::core::saturate::SaturateCast;
 use crate::core::simd::SimdElement;
 use crate::core::Matrix;
+use crate::imgproc::depth::{depth_of, Depth};
 use num_traits::{Float, FromPrimitive, NumCast, ToPrimitive};
 
 #[cfg(feature = "parallel")]
@@ -85,33 +85,6 @@ pub enum AutoThreshold {
     Otsu,
     /// The triangle method (`THRESH_TRIANGLE`): single-channel `u8` images.
     Triangle,
-}
-
-/// The element depths OpenCV accepts in `threshold`, `median_blur` and `bilateral_filter`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Depth {
-    U8,
-    I16,
-    U16,
-    F32,
-    F64,
-}
-
-pub(crate) fn depth_of<T: 'static>() -> Option<Depth> {
-    let id = TypeId::of::<T>();
-    if id == TypeId::of::<u8>() {
-        Some(Depth::U8)
-    } else if id == TypeId::of::<i16>() {
-        Some(Depth::I16)
-    } else if id == TypeId::of::<u16>() {
-        Some(Depth::U16)
-    } else if id == TypeId::of::<f32>() {
-        Some(Depth::F32)
-    } else if id == TypeId::of::<f64>() {
-        Some(Depth::F64)
-    } else {
-        None
-    }
 }
 
 /// Applies a fixed-level threshold to each array element.
@@ -221,11 +194,13 @@ where
                 .to_string(),
         ));
     }
-    let depth = depth_of::<T>().ok_or_else(|| {
-        PureCvError::InvalidInput(
-            "threshold: supported element types are u8, i16, u16, f32 and f64".to_string(),
-        )
-    })?;
+    let depth = depth_of::<T>()
+        .filter(|d| !matches!(d, Depth::I8 | Depth::I32))
+        .ok_or_else(|| {
+            PureCvError::InvalidInput(
+                "threshold: supported element types are u8, i16, u16, f32 and f64".to_string(),
+            )
+        })?;
 
     // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/thresh.cpp#L1551-L1569
     let mut thresh = thresh;
@@ -256,6 +231,8 @@ where
         Depth::I16 => Some((i16::MIN as i32, i16::MAX as i32)),
         Depth::U16 => Some((0, u16::MAX as i32)),
         Depth::F32 | Depth::F64 => None,
+        // Rejected above.
+        Depth::I8 | Depth::I32 => None,
     };
     // Integer depths: https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/thresh.cpp#L1571-L1652
     if let Some((lo, hi)) = integer_range {

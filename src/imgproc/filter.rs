@@ -641,7 +641,7 @@ pub fn median_blur<T>(src: &Matrix<T>, ksize: i32) -> Result<Matrix<T>>
 where
     T: Default + Clone + PartialOrd + Send + Sync + Copy + ToPrimitive + 'static,
 {
-    use super::threshold::{depth_of, Depth};
+    use super::depth::{depth_of, Depth};
 
     if src.data.is_empty() {
         return Err(PureCvError::InvalidInput(
@@ -768,7 +768,7 @@ where
         + Sum
         + 'static,
 {
-    use super::threshold::{depth_of, Depth};
+    use super::depth::{depth_of, Depth};
 
     if src.data.is_empty() {
         return Err(PureCvError::InvalidInput(

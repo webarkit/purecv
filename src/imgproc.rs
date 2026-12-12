@@ -52,6 +52,7 @@
 //! [`Matrix`]: crate::core::Matrix
 
 pub mod color;
+pub(crate) mod depth;
 pub mod derivatives;
 pub mod edge;
 pub mod feature;
