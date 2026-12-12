@@ -1584,7 +1584,9 @@ pub fn wasm_morphology_ex(
 /// Output size is `((cols+1)/2, (rows+1)/2)`.
 ///
 /// * `src`         – Input image (u8 depth).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer): replicate (1), reflect (2), wrap (3) or
+///   reflect-101 (4). Constant (0), transparent (5) and isolated (16) are rejected, as in
+///   OpenCV's `pyrDown`.
 #[wasm_bindgen(js_name = "pyrDown")]
 pub fn wasm_pyr_down(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "pyrDown")?;
@@ -1602,7 +1604,8 @@ pub fn wasm_pyr_down(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
 /// Output size is `(cols*2, rows*2)`.
 ///
 /// * `src`         – Input image (u8 depth).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer): only reflect-101 (4), OpenCV's
+///   `BORDER_DEFAULT`, is accepted, as in OpenCV's `pyrUp`; any other value is an error.
 #[wasm_bindgen(js_name = "pyrUp")]
 pub fn wasm_pyr_up(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "pyrUp")?;
@@ -1619,7 +1622,8 @@ pub fn wasm_pyr_up(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
 ///
 /// * `src`         – Input image (u8 depth).
 /// * `max_level`   – Maximum level (0-based).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer), as for `pyrDown`: constant (0) is
+///   rejected even when `max_level` is 0, as in OpenCV's `buildPyramid`.
 ///
 /// Returns an array of Mats.
 #[wasm_bindgen(js_name = "buildPyramid")]
