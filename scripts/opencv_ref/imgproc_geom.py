@@ -70,6 +70,48 @@ def main() -> None:
     r["u8_fx0.6_fy0.6_dsize"] = list(cv2.resize(img8, None, fx=0.6, fy=0.6).shape)
     r["u8_8x8_to_8x8_identity"] = tolist(cv2.resize(img8, (8, 8)))
     r["u8_to_0x0"] = attempt(lambda: cv2.resize(img8, (0, 0)))
+    # fx/fy: the size is saturate_cast<int>(src * f) (half to even) and the sampling uses 1/f
+    r["u8_fx0.6_fy0.6"] = tolist(cv2.resize(img8, None, fx=0.6, fy=0.6))
+    r["u8_fx0.3125_fy0.4375"] = tolist(cv2.resize(img8, None, fx=0.3125, fy=0.4375))  # 2.5 -> 2, 3.5 -> 4
+    r["u8_fx0.3125_fy0.4375_dsize"] = list(cv2.resize(img8, None, fx=0.3125, fy=0.4375).shape)
+    r["u8_5x5_fx0.5_fy0.5"] = tolist(cv2.resize(img5, None, fx=0.5, fy=0.5))  # 2.5 -> 2, exact 2x: INTER_AREA
+    r["u8_fx1.75_fy1.25_nearest"] = tolist(cv2.resize(img8, None, fx=1.75, fy=1.25, interpolation=cv2.INTER_NEAREST))
+    r["u8_dsize_with_fx_ignored"] = tolist(cv2.resize(img8, (5, 5), fx=3.0, fy=3.0))
+    r["u8_fx0_dsize0"] = attempt(lambda: cv2.resize(img8, None, fx=0.0, fy=0.5))
+    r["u8_8x8_to_11x13_nearest"] = tolist(cv2.resize(img8, (11, 13), interpolation=cv2.INTER_NEAREST))
+    img16s = img8.astype(np.int16) * 129 - 16000
+    img16u = img8.astype(np.uint16) * 257
+    r["src_i16"] = tolist(img16s)
+    r["src_u16"] = tolist(img16u)
+    r["i16_8x8_to_5x5_linear"] = tolist(cv2.resize(img16s, (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["u16_8x8_to_5x5_linear"] = tolist(cv2.resize(img16u, (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["f64_8x8_to_5x5_linear"] = tolist(cv2.resize(img8.astype(np.float64), (5, 5), interpolation=cv2.INTER_LINEAR))
+    # depths without an INTER_LINEAR entry in hal::resize (8S, 32S); nearest works for them
+    r["i8_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int8), (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["i32_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int32), (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["i8_nearest"] = attempt(lambda: cv2.resize((img8.astype(np.int16) - 128).astype(np.int8), (5, 5), interpolation=cv2.INTER_NEAREST))
+    r["i32_nearest"] = attempt(lambda: cv2.resize(img8.astype(np.int32) * 1000, (5, 5), interpolation=cv2.INTER_NEAREST))
+    # the exact 2x INTER_AREA switch: partial windows (7 * 0.5 = 3.5 -> 4), 2 channels (no
+    # (sum + 2) >> 2 fast mode: saturate_cast of sum * 0.25f), and a signed depth
+    img7 = pattern_u8(7, 7)
+    r["src_u8_7x7"] = tolist(img7)
+    r["u8_7x7_fx0.5_fy0.5"] = tolist(cv2.resize(img7, None, fx=0.5, fy=0.5))
+    r["u8c2_8x8_to_4x4_linear_is_area"] = tolist(cv2.resize(pattern_u8(8, 8, 2), (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["i16_8x8_to_4x4_linear_is_area"] = tolist(cv2.resize(img16s, (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["i8_8x8_to_4x4_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int8), (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["u8_fx0.0625_fy1_empty"] = attempt(lambda: cv2.resize(img8, None, fx=0.0625, fy=1.0))  # 0.5 -> 0
+    r["u8_fy_negative"] = attempt(lambda: cv2.resize(img8, None, fx=0.5, fy=-1.0))
+    r["u8_fx_nan"] = attempt(lambda: cv2.resize(img8, None, fx=float("nan"), fy=0.5))
+    r["u8_fx_inf"] = attempt(lambda: cv2.resize(img8, None, fx=float("inf"), fy=1.0))
+    r["u8_empty_src"] = attempt(lambda: cv2.resize(np.zeros((0, 0), np.uint8), (4, 4)))
+    r["u8_dsize5x0_fx0.5_fy0.5"] = tolist(cv2.resize(img8, (5, 0), fx=0.5, fy=0.5))
+    # f32 exact 2x: ResizeAreaFastVec_SIMD_32f sums (a + b) + (c + d) on whole 4-lane chunks
+    # (cn 1: dx < w / 4 * 4; cn 4: every column), the scalar tail ((a + b) + c) + d.
+    # Values pattern / 7 are not exact in f32, so the two orders differ on some pixels.
+    f32_div7_c1 = pattern_u8(8, 18).astype(np.float32) / np.float32(7)
+    f32_div7_c4 = pattern_u8(6, 10, 4).astype(np.float32) / np.float32(7)
+    r["f32_div7_8x18_to_9x4_is_area"] = tolist(cv2.resize(f32_div7_c1, (9, 4), interpolation=cv2.INTER_LINEAR))
+    r["f32c4_div7_6x10_to_5x3_is_area"] = tolist(cv2.resize(f32_div7_c4, (5, 3), interpolation=cv2.INTER_LINEAR))
     results["resize"] = r
 
     # --- remap

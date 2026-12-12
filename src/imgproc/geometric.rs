@@ -34,7 +34,7 @@
  *
  */
 
-use alloc::{string::ToString, vec};
+use alloc::{format, string::ToString, vec};
 #[allow(unused_imports)]
 use num_traits::Float;
 
@@ -49,11 +49,59 @@ use num_traits::{FromPrimitive, ToPrimitive};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Interpolation methods.
+/// Interpolation methods (OpenCV's `InterpolationFlags`).
+///
+/// The enum is `#[non_exhaustive]`: OpenCV has more modes (`INTER_CUBIC`, `INTER_AREA`,
+/// `INTER_LANCZOS4`, ...) that may be added later, so a `match` outside purecv needs a
+/// wildcard arm. A function given a mode it does not support returns
+/// [`PureCvError::InvalidInput`].
+///
+/// An exhaustive `match` without a wildcard does not compile outside purecv:
+///
+/// ```compile_fail,E0004
+/// use purecv::imgproc::InterpolationFlags;
+///
+/// fn name(flag: InterpolationFlags) -> &'static str {
+///     match flag {
+///         InterpolationFlags::Nearest => "nearest",
+///         InterpolationFlags::Linear => "linear",
+///     }
+/// }
+/// ```
+///
+/// With a wildcard arm it does:
+///
+/// ```
+/// use purecv::imgproc::InterpolationFlags;
+///
+/// fn name(flag: InterpolationFlags) -> &'static str {
+///     match flag {
+///         InterpolationFlags::Nearest => "nearest",
+///         InterpolationFlags::Linear => "linear",
+///         _ => "other",
+///     }
+/// }
+/// assert_eq!(name(InterpolationFlags::Linear), "linear");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InterpolationFlags {
+    /// Nearest neighbour (`INTER_NEAREST`).
     Nearest = 0,
+    /// Bilinear (`INTER_LINEAR`).
     Linear = 1,
+}
+
+/// Rejects the interpolation modes `remap` and `warp_perspective` do not support.
+fn check_remap_interpolation(name: &str, interpolation: InterpolationFlags) -> Result<()> {
+    match interpolation {
+        InterpolationFlags::Nearest | InterpolationFlags::Linear => Ok(()),
+        // A mode added to the `#[non_exhaustive]` enum later is rejected until supported.
+        #[allow(unreachable_patterns)]
+        _ => Err(PureCvError::InvalidInput(format!(
+            "{name}: unsupported interpolation {interpolation:?}"
+        ))),
+    }
 }
 
 /// Applies a generic geometrical transformation to an image.
@@ -110,6 +158,7 @@ pub fn remap<T>(
 where
     T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
 {
+    check_remap_interpolation("remap", interpolation)?;
     if map1.rows != map2.rows || map1.cols != map2.cols {
         return Err(PureCvError::InvalidInput(
             "map1 and map2 must have the same dimensions".to_string(),
@@ -283,6 +332,7 @@ pub fn warp_perspective<T>(
 where
     T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
 {
+    check_remap_interpolation("warp_perspective", flags)?;
     if m.rows != 3 || m.cols != 3 || m.channels != 1 {
         return Err(PureCvError::InvalidDimensions(
             "Homography matrix must be 3x3 single-channel".to_string(),

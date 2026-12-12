@@ -45,7 +45,7 @@
 //! - [`threshold`](mod@threshold) — fixed and adaptive thresholding.
 //! - [`morph`] — morphological operations (erode, dilate, `morphology_ex`).
 //! - [`geometric`] — geometric transforms ([`resize`](resize::resize),
-//!   [`warp_perspective`], `remap`).
+//!   [`resize_with`](resize::resize_with), [`warp_perspective`], `remap`).
 //! - [`pyramid`] — image pyramids (`pyr_down`, `pyr_up`).
 //! - [`hough`] and [`feature`] — shape/feature detection.
 //!
@@ -88,5 +88,5 @@ pub use histogram::{
 pub use hough::*;
 pub use morph::{dilate, erode, get_structuring_element, morphology_ex, MorphShapes, MorphTypes};
 pub use pyramid::{build_pyramid, pyr_down, pyr_up};
-pub use resize::resize;
+pub use resize::{resize, resize_with};
 pub use threshold::*;

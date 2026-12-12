@@ -41,7 +41,8 @@ use crate::core::error::{PureCvError, Result};
 use crate::core::types::{BorderTypes, Size, Size2i};
 use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
-use crate::imgproc::{gaussian_blur, resize};
+use crate::imgproc::gaussian_blur;
+use num_traits::{FromPrimitive, ToPrimitive};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -655,11 +656,89 @@ pub fn build_orb_pyramid(
         }
 
         let prev = &pyramid[level - 1];
-        let next = resize(prev, Size::new(cols_level, rows_level))?;
+        let next = resize_bilinear_legacy(prev, Size::new(cols_level, rows_level))?;
         pyramid.push(next);
     }
 
     Ok(pyramid)
+}
+
+/// Bilinear resize with the arithmetic `imgproc::resize` had before #236: pixel-centre
+/// sampling with both neighbours clamped to the image, an `f64` blend, then `f64::round`.
+///
+/// ORB's pyramid keeps it until #193, which ports OpenCV's ORB pyramid: OpenCV builds the levels
+/// with `INTER_LINEAR_EXACT`, not with the `INTER_LINEAR` fixed-point path `imgproc::resize`
+/// now follows. This helper goes away with #193.
+pub(super) fn resize_bilinear_legacy<T>(src: &Matrix<T>, dst_size: Size<usize>) -> Result<Matrix<T>>
+where
+    T: Default + Clone + Copy + Send + Sync + ToPrimitive + FromPrimitive + 'static,
+{
+    if dst_size.width == 0 || dst_size.height == 0 {
+        return Err(PureCvError::InvalidInput(
+            "Destination size must be greater than 0".to_string(),
+        ));
+    }
+
+    let mut dst = Matrix::<T>::new(dst_size.height, dst_size.width, src.channels);
+    let scale_x = src.cols as f64 / dst_size.width as f64;
+    let scale_y = src.rows as f64 / dst_size.height as f64;
+    let channels = src.channels;
+    let src_cols = src.cols;
+    let src_rows = src.rows;
+    let src_data = &src.data;
+
+    let fill_row = |y: usize, row_dst: &mut [T]| {
+        let src_y = (y as f64 + 0.5) * scale_y - 0.5;
+        let src_y_floor = src_y.floor() as i32;
+        let y0 = src_y_floor.clamp(0, src_rows as i32 - 1) as usize;
+        let y1 = (src_y_floor + 1).clamp(0, src_rows as i32 - 1) as usize;
+        let dy = src_y - src_y_floor as f64;
+
+        for x in 0..dst_size.width {
+            let src_x = (x as f64 + 0.5) * scale_x - 0.5;
+            let src_x_floor = src_x.floor() as i32;
+            let x0 = src_x_floor.clamp(0, src_cols as i32 - 1) as usize;
+            let x1 = (src_x_floor + 1).clamp(0, src_cols as i32 - 1) as usize;
+            let dx = src_x - src_x_floor as f64;
+
+            for c in 0..channels {
+                let val00 = src_data[y0 * src_cols * channels + x0 * channels + c]
+                    .to_f64()
+                    .unwrap_or(0.0);
+                let val10 = src_data[y0 * src_cols * channels + x1 * channels + c]
+                    .to_f64()
+                    .unwrap_or(0.0);
+                let val01 = src_data[y1 * src_cols * channels + x0 * channels + c]
+                    .to_f64()
+                    .unwrap_or(0.0);
+                let val11 = src_data[y1 * src_cols * channels + x1 * channels + c]
+                    .to_f64()
+                    .unwrap_or(0.0);
+
+                let interpolated = (1.0 - dx) * (1.0 - dy) * val00
+                    + dx * (1.0 - dy) * val10
+                    + (1.0 - dx) * dy * val01
+                    + dx * dy * val11;
+
+                row_dst[x * channels + c] =
+                    T::from_f64(interpolated.round()).unwrap_or_else(T::default);
+            }
+        }
+    };
+
+    #[cfg(feature = "parallel")]
+    dst.data
+        .par_chunks_exact_mut(dst_size.width * channels)
+        .enumerate()
+        .for_each(|(y, row_dst)| fill_row(y, row_dst));
+
+    #[cfg(not(feature = "parallel"))]
+    dst.data
+        .chunks_exact_mut(dst_size.width * channels)
+        .enumerate()
+        .for_each(|(y, row_dst)| fill_row(y, row_dst));
+
+    Ok(dst)
 }
 
 /// Computes the Harris corner response at a single pixel.

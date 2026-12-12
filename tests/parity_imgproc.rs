@@ -1495,10 +1495,10 @@ fn resize_u8_matches_opencv_on_exact_cases() {
     );
 }
 
-/// OpenCV's 8U INTER_LINEAR uses 11-bit fixed-point coefficients; purecv's f64 path differs by 1.
+/// OpenCV's 8U INTER_LINEAR uses 11-bit fixed-point coefficients (#236).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #236"]
 fn resize_u8_linear_matches_opencv_fixed_point() {
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_linear, u8_5x5_to_7x7_linear
     let src = pattern_u8(8, 8, 1);
     assert_eq!(
         resize(&src, Size::new(5, 5)).unwrap().data,
@@ -1511,10 +1511,10 @@ fn resize_u8_linear_matches_opencv_fixed_point() {
     );
 }
 
-/// purecv rounds float outputs to integers (`interpolated.round()` for every `T`).
+/// Float outputs are not rounded (#236).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #236"]
 fn resize_f32_keeps_fractions() {
+    // imgproc_geom.py: resize.f32_8x8_to_5x5_linear
     let src = to_f32(&pattern_u8(8, 8, 1));
     let dst = resize(&src, Size::new(5, 5)).unwrap();
     assert_close(
@@ -1523,6 +1523,251 @@ fn resize_f32_keeps_fractions() {
         1e-5,
         "f32 8x8 -> 5x5",
     );
+}
+
+fn map_u8<U>(m: &Matrix<u8>, f: impl Fn(u8) -> U) -> Matrix<U>
+where
+    U: Clone + Copy + Default,
+{
+    Matrix::from_vec(
+        m.rows,
+        m.cols,
+        m.channels,
+        m.data.iter().map(|&v| f(v)).collect(),
+    )
+}
+
+/// More INTER_LINEAR cases: an upscale wider than one 8-lane vector, and f32 bit for bit.
+#[test]
+fn resize_linear_more_cases_match_opencv() {
+    // imgproc_geom.py: resize.u8_8x8_to_11x13_linear
+    let src = pattern_u8(8, 8, 1);
+    assert_eq!(
+        resize(&src, Size::new(11, 13)).unwrap().data,
+        OCV_RESIZE_U8_8X8_TO_11X13_LINEAR.to_vec()
+    );
+    // imgproc_geom.py: resize.f32_8x8_to_5x5_linear, f32_5x5_to_7x7_linear
+    let dst = resize(&to_f32(&src), Size::new(5, 5)).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_F32_8X8_TO_5X5_LINEAR.to_vec());
+    let dst = resize(&to_f32(&pattern_u8(5, 5, 1)), Size::new(7, 7)).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_F32_5X5_TO_7X7_LINEAR.to_vec());
+}
+
+/// `u16` and `i16` blend in `float` and round with `saturate_cast`; `f64` blends in `double`
+/// with `float` coefficients.
+#[test]
+fn resize_16bit_and_f64_linear_match_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    let lin = InterpolationFlags::Linear;
+    // imgproc_geom.py: resize.i16_8x8_to_5x5_linear (src_i16 = img8 * 129 - 16000)
+    let i16src = map_u8(&img8, |v| v as i16 * 129 - 16000);
+    assert_eq!(
+        resize_with(&i16src, Size::new(5, 5), 0.0, 0.0, lin)
+            .unwrap()
+            .data,
+        OCV_RESIZE_I16_8X8_TO_5X5_LINEAR.to_vec()
+    );
+    // imgproc_geom.py: resize.u16_8x8_to_5x5_linear (src_u16 = img8 * 257)
+    let u16src = map_u8(&img8, |v| v as u16 * 257);
+    assert_eq!(
+        resize_with(&u16src, Size::new(5, 5), 0.0, 0.0, lin)
+            .unwrap()
+            .data,
+        OCV_RESIZE_U16_8X8_TO_5X5_LINEAR.to_vec()
+    );
+    // imgproc_geom.py: resize.f64_8x8_to_5x5_linear
+    let f64src = map_u8(&img8, f64::from);
+    assert_eq!(
+        resize_with(&f64src, Size::new(5, 5), 0.0, 0.0, lin)
+            .unwrap()
+            .data,
+        OCV_RESIZE_F64_8X8_TO_5X5_LINEAR.to_vec()
+    );
+}
+
+/// An exact 2x downscale with INTER_LINEAR runs `resizeAreaFast_`: `(sum + 2) >> 2` for 1, 3 and
+/// 4 channels, `saturate_cast(sum * 0.25f)` otherwise, the mean for floats, and partial windows
+/// when `fx = 0.5` rounds an odd side up.
+#[test]
+fn resize_exact_2x_area_switch_matches_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    // imgproc_geom.py: resize.f32_8x8_to_4x4_linear_is_area
+    assert_eq!(
+        resize(&to_f32(&img8), Size::new(4, 4)).unwrap().data,
+        OCV_RESIZE_F32_8X8_TO_4X4_LINEAR_IS_AREA.to_vec()
+    );
+    // imgproc_geom.py: resize.u8c2_8x8_to_4x4_linear_is_area
+    assert_eq!(
+        resize(&pattern_u8(8, 8, 2), Size::new(4, 4)).unwrap().data,
+        OCV_RESIZE_U8C2_8X8_TO_4X4_LINEAR_IS_AREA.to_vec()
+    );
+    // imgproc_geom.py: resize.i16_8x8_to_4x4_linear_is_area
+    let i16src = map_u8(&img8, |v| v as i16 * 129 - 16000);
+    assert_eq!(
+        resize(&i16src, Size::new(4, 4)).unwrap().data,
+        OCV_RESIZE_I16_8X8_TO_4X4_LINEAR_IS_AREA.to_vec()
+    );
+    // imgproc_geom.py: resize.u8_7x7_fx0.5_fy0.5 (3.5 -> 4: the last row and column average
+    // the pixels the window still covers)
+    let dst = resize_with(
+        &pattern_u8(7, 7, 1),
+        Size::new(0, 0),
+        0.5,
+        0.5,
+        InterpolationFlags::Linear,
+    )
+    .unwrap();
+    assert_eq!((dst.rows, dst.cols), (4, 4));
+    assert_eq!(dst.data, OCV_RESIZE_U8_7X7_FX0_5_FY0_5.to_vec());
+}
+
+/// f32 exact 2x: `ResizeAreaFastVec_SIMD_32f` sums `(a + b) + (c + d)` on whole 4-lane chunks
+/// (1 channel: the first `w / 4 * 4` columns; 4 channels: every column), the scalar tail
+/// `((a + b) + c) + d`. Inputs `pattern / 7` are not exact in `f32`, so the orders differ.
+#[test]
+fn resize_f32_exact_2x_follows_opencv_simd_order() {
+    let div7 = |m: &Matrix<u8>| map_u8(m, |v| v as f32 / 7.0f32);
+    // imgproc_geom.py: resize.f32_div7_8x18_to_9x4_is_area (8 SIMD columns, 1 tail column)
+    let dst = resize(&div7(&pattern_u8(8, 18, 1)), Size::new(9, 4)).unwrap();
+    assert_eq!(
+        dst.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        OCV_RESIZE_F32_DIV7_8X18_TO_9X4_IS_AREA
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    // imgproc_geom.py: resize.f32c4_div7_6x10_to_5x3_is_area
+    let dst = resize(&div7(&pattern_u8(6, 10, 4)), Size::new(5, 3)).unwrap();
+    assert_eq!(
+        dst.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        OCV_RESIZE_F32C4_DIV7_6X10_TO_5X3_IS_AREA
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `cv::resize(src, Size(), fx, fy)`: the size is `saturate_cast<int>(src * f)` (half to even)
+/// and the sampling uses `1/f`; an explicit `dsize` ignores `fx`/`fy`.
+#[test]
+fn resize_with_fx_fy_matches_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    let lin = InterpolationFlags::Linear;
+    let zero = Size::new(0, 0);
+    // imgproc_geom.py: resize.u8_fx0.5_fy0.5
+    let dst = resize_with(&img8, zero, 0.5, 0.5, lin).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_FX0_5_FY0_5.to_vec());
+    // imgproc_geom.py: resize.u8_fx0.6_fy0.6, u8_fx0.6_fy0.6_dsize
+    let dst = resize_with(&img8, zero, 0.6, 0.6, lin).unwrap();
+    assert_eq!([dst.rows, dst.cols], OCV_RESIZE_U8_FX0_6_FY0_6_DSIZE);
+    assert_eq!(dst.data, OCV_RESIZE_U8_FX0_6_FY0_6.to_vec());
+    // imgproc_geom.py: resize.u8_fx0.3125_fy0.4375, u8_fx0.3125_fy0.4375_dsize
+    let dst = resize_with(&img8, zero, 0.3125, 0.4375, lin).unwrap();
+    assert_eq!([dst.rows, dst.cols], OCV_RESIZE_U8_FX0_3125_FY0_4375_DSIZE);
+    assert_eq!(dst.data, OCV_RESIZE_U8_FX0_3125_FY0_4375.to_vec());
+    // imgproc_geom.py: resize.u8_5x5_fx0.5_fy0.5 (2.5 -> 2, then the 2x INTER_AREA switch)
+    let dst = resize_with(&pattern_u8(5, 5, 1), zero, 0.5, 0.5, lin).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_5X5_FX0_5_FY0_5.to_vec());
+    // imgproc_geom.py: resize.u8_dsize5x0_fx0.5_fy0.5 (a zero on one side is enough for
+    // fx/fy to decide both)
+    let dst = resize_with(&img8, Size::new(5, 0), 0.5, 0.5, lin).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_DSIZE5X0_FX0_5_FY0_5.to_vec());
+    // imgproc_geom.py: resize.u8_dsize_with_fx_ignored
+    let dst = resize_with(&img8, Size::new(5, 5), 3.0, 3.0, lin).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_DSIZE_WITH_FX_IGNORED.to_vec());
+}
+
+/// `fx`/`fy` must be positive when `dsize` has a zero side, and the result must not be empty.
+#[test]
+fn resize_with_rejects_like_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    let lin = InterpolationFlags::Linear;
+    let zero = Size::new(0, 0);
+    // imgproc_geom.py: resize.u8_fx0_dsize0 ("cv2.error: -215 inv_scale_x > 0")
+    assert!(resize_with(&img8, zero, 0.0, 0.5, lin).is_err());
+    // imgproc_geom.py: resize.u8_fy_negative ("cv2.error: -215 inv_scale_y > 0")
+    assert!(resize_with(&img8, zero, 0.5, -1.0, lin).is_err());
+    // imgproc_geom.py: resize.u8_fx0.0625_fy1_empty ("cv2.error: -215 !dsize.empty()",
+    // 8 * 0.0625 = 0.5 rounds to 0)
+    assert!(resize_with(&img8, zero, 0.0625, 1.0, lin).is_err());
+    // imgproc_geom.py: resize.u8_fx_nan ("cv2.error: -215 inv_scale_x > 0")
+    assert!(resize_with(&img8, zero, f64::NAN, 0.5, lin).is_err());
+    // imgproc_geom.py: resize.u8_fx_inf ("cv2.error: -215 !dsize.empty()")
+    assert!(resize_with(&img8, zero, f64::INFINITY, 1.0, lin).is_err());
+    // imgproc_geom.py: resize.u8_empty_src ("cv2.error: -215 !ssize.empty()")
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    assert!(resize_with(&empty, Size::new(4, 4), 0.0, 0.0, lin).is_err());
+}
+
+/// Passes before and after #236: `resize(src, 0x0)` is `fx = fy = 0`, which OpenCV rejects.
+#[test]
+fn resize_to_zero_size_is_err() {
+    // imgproc_geom.py: resize.u8_to_0x0 ("cv2.error: -215 inv_scale_x > 0")
+    let img8 = pattern_u8(8, 8, 1);
+    assert!(resize(&img8, Size::new(0, 0)).is_err());
+}
+
+/// INTER_NEAREST is `resizeNN`: `sx = min(floor(x / inv_scale_x), cols - 1)`.
+#[test]
+fn resize_with_nearest_matches_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    let nn = InterpolationFlags::Nearest;
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_nearest
+    let dst = resize_with(&img8, Size::new(5, 5), 0.0, 0.0, nn).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_NEAREST.to_vec());
+    // imgproc_geom.py: resize.u8_8x8_to_11x13_nearest
+    let dst = resize_with(&img8, Size::new(11, 13), 0.0, 0.0, nn).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_11X13_NEAREST.to_vec());
+    // imgproc_geom.py: resize.u8_fx1.75_fy1.25_nearest (8 * 1.75 = 14, 8 * 1.25 = 10)
+    let dst = resize_with(&img8, Size::new(0, 0), 1.75, 1.25, nn).unwrap();
+    assert_eq!((dst.rows, dst.cols), (10, 14));
+    assert_eq!(dst.data, OCV_RESIZE_U8_FX1_75_FY1_25_NEAREST.to_vec());
+}
+
+/// `i8` and `i32` have no INTER_LINEAR entry in `hal::resize` but INTER_NEAREST copies any
+/// depth. `u32`, `i64` and `u64` have no OpenCV depth.
+#[test]
+fn resize_depths_match_opencv() {
+    let img8 = pattern_u8(8, 8, 1);
+    let (lin, nn) = (InterpolationFlags::Linear, InterpolationFlags::Nearest);
+    let s5 = Size::new(5, 5);
+    // imgproc_geom.py: resize.i8_nearest (src = (img8 - 128) as i8)
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    assert_eq!(
+        resize_with(&i8src, s5, 0.0, 0.0, nn).unwrap().data,
+        OCV_RESIZE_I8_NEAREST.to_vec()
+    );
+    // imgproc_geom.py: resize.i32_nearest (src = img8 * 1000)
+    let i32src = map_u8(&img8, |v| v as i32 * 1000);
+    assert_eq!(
+        resize_with(&i32src, s5, 0.0, 0.0, nn).unwrap().data,
+        OCV_RESIZE_I32_NEAREST.to_vec()
+    );
+    // imgproc_geom.py: resize.i8_linear, i32_linear ("cv2.error: -215 func != 0")
+    assert!(resize_with(&i8src, s5, 0.0, 0.0, lin).is_err());
+    assert!(resize_with(&i32src, s5, 0.0, 0.0, lin).is_err());
+    // imgproc_geom.py: resize.i8_8x8_to_4x4_linear ("cv2.error: -215 func != 0", no 8S
+    // entry in the INTER_AREA table the exact 2x switch uses either)
+    assert!(resize(&map_u8(&img8, |v| v as i8), Size::new(4, 4)).is_err());
+    for mode in [lin, nn] {
+        assert!(resize_with(&map_u8(&img8, u32::from), s5, 0.0, 0.0, mode).is_err());
+        assert!(resize_with(&map_u8(&img8, i64::from), s5, 0.0, 0.0, mode).is_err());
+        assert!(resize_with(&map_u8(&img8, u64::from), s5, 0.0, 0.0, mode).is_err());
+    }
+}
+
+/// `InterpolationFlags` is `#[non_exhaustive]`: code outside purecv needs a wildcard arm.
+#[test]
+fn interpolation_flags_match_needs_a_wildcard_arm() {
+    fn name(flag: InterpolationFlags) -> &'static str {
+        match flag {
+            InterpolationFlags::Nearest => "nearest",
+            InterpolationFlags::Linear => "linear",
+            _ => "other",
+        }
+    }
+    assert_eq!(name(InterpolationFlags::Nearest), "nearest");
+    assert_eq!(name(InterpolationFlags::Linear), "linear");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3199,19 +3444,67 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_NEAREST_OUT_REPLICATE: [u8; 64] = [6, 6, 6, 231, 200, 169, 138, 107, 9, 9, 9, 234, 203, 172, 141, 110, 12, 12, 12, 237, 206, 175, 144, 113, 15, 15, 15, 240, 209, 178, 147, 116, 18, 18, 18, 243, 212, 181, 150, 119, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122];
     #[rustfmt::skip]
+    pub const OCV_RESIZE_F32C4_DIV7_6X10_TO_5X3_IS_AREA: [f32; 60] = [16.285713, 5.0, 12.0, 19.0, 25.714285, 32.714287, 3.142857, 10.142858, 16.857143, 23.857143, 30.857143, 19.571428, 8.0, 15.0, 22.0, 29.0, 17.428572, 6.142857, 13.142858, 20.142857, 17.142857, 5.8571424, 12.857142, 19.857143, 26.571428, 33.571426, 4.0, 11.0, 17.714287, 24.714285, 31.714285, 11.285714, 8.857142, 15.857143, 22.857143, 29.857143, 18.285713, 7.0, 14.0, 21.0, 18.0, 6.714286, 13.714286, 20.714285, 27.428572, 25.285713, 4.8571424, 11.857142, 18.571428, 25.571428, 32.571426, 3.0, 9.714286, 16.714287, 23.714285, 30.714285, 19.142857, 7.8571424, 14.857143, 21.857143];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_F32_5X5_TO_7X7_LINEAR: [f32; 49] = [0.0, 128.57144, 216.14287, 194.0, 171.85715, 149.7143, 132.0, 1.7142859, 130.28574, 217.85715, 195.7143, 173.57144, 151.42857, 133.7143, 3.8571427, 132.42859, 220.0, 197.85715, 175.7143, 153.57144, 135.85715, 6.0, 134.57143, 222.14285, 200.0, 177.85715, 155.7143, 138.0, 8.142857, 136.7143, 224.28572, 202.14285, 180.0, 157.85715, 140.14285, 10.285714, 138.85715, 226.42857, 204.2857, 182.14285, 160.0, 142.28572, 12.0, 140.57143, 228.14285, 206.0, 183.85715, 161.71428, 144.0];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_F32_8X8_TO_4X4_LINEAR_IS_AREA: [f32; 16] = [114.0, 180.0, 118.0, 56.0, 120.0, 186.0, 124.0, 62.0, 126.0, 192.0, 130.0, 68.0, 132.0, 198.0, 136.0, 74.0];
+    #[rustfmt::skip]
     pub const OCV_RESIZE_F32_8X8_TO_5X5_LINEAR: [f32; 25] = [68.4, 197.99998, 148.4, 98.8, 49.200005, 73.200005, 202.8, 153.2, 103.600006, 54.000008, 78.00001, 207.6, 158.0, 108.4, 58.800003, 82.8, 212.4, 162.8, 113.200005, 63.600002, 87.6, 217.20001, 167.6, 118.0, 68.4];
     #[rustfmt::skip]
+    pub const OCV_RESIZE_F32_DIV7_8X18_TO_9X4_IS_AREA: [f32; 36] = [16.285713, 25.714285, 16.857143, 8.0, 17.428572, 26.857143, 18.0, 9.142857, 18.571428, 17.142857, 26.571428, 17.714287, 8.857142, 18.285713, 27.714285, 18.857143, 10.0, 19.428572, 18.0, 27.428572, 18.571428, 9.714286, 19.142857, 28.571428, 19.714285, 10.857142, 11.142857, 18.857143, 28.285715, 19.428572, 10.571428, 20.0, 29.428572, 20.571428, 11.714286, 2.8571427];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_F64_8X8_TO_5X5_LINEAR: [f64; 25] = [68.4000027179718, 198.00000077486038, 148.4000000357628, 98.80000299215317, 49.20000594854355, 73.20000261068344, 202.80000066757202, 153.19999992847443, 103.60000288486481, 54.00000584125519, 78.00000268220901, 207.6000007390976, 158.0, 108.40000295639038, 58.80000591278076, 82.80000239610672, 212.4000004529953, 162.7999997138977, 113.20000267028809, 63.60000562667847, 87.60000211000443, 217.200000166893, 167.5999994277954, 118.00000238418579, 68.40000534057617];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_I16_8X8_TO_4X4_LINEAR_IS_AREA: [i16; 16] = [-1294, 7220, -778, -8776, -520, 7994, -4, -8002, 254, 8768, 770, -7228, 1028, 9542, 1544, -6454];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_I16_8X8_TO_5X5_LINEAR: [i16; 25] = [-7176, 9542, 3144, -3255, -9653, -6557, 10161, 3763, -2636, -9034, -5938, 10780, 4382, -2016, -8415, -5319, 11400, 5001, -1397, -7796, -4700, 12019, 5620, -778, -7176];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_I32_NEAREST: [i32; 25] = [0, 225000, 163000, 132000, 70000, 3000, 228000, 166000, 135000, 73000, 9000, 234000, 172000, 141000, 79000, 12000, 237000, 175000, 144000, 82000, 18000, 243000, 181000, 150000, 88000];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_I8_NEAREST: [i8; 25] = [-128, 97, 35, 4, -58, -125, 100, 38, 7, -55, -119, 106, 44, 13, -49, -116, 109, 47, 16, -46, -110, 115, 53, 22, -40];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U16_8X8_TO_5X5_LINEAR: [u16; 25] = [17579, 50886, 38139, 25392, 12644, 18812, 52120, 39372, 26625, 13878, 20046, 53353, 40606, 27859, 15112, 21280, 54587, 41840, 29092, 16345, 22513, 55820, 43073, 30326, 17579];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8C2_8X8_TO_4X4_LINEAR_IS_AREA: [u8; 32] = [114, 35, 180, 229, 118, 167, 56, 105, 120, 41, 186, 235, 124, 173, 62, 111, 126, 47, 192, 177, 130, 179, 68, 117, 132, 53, 198, 119, 136, 185, 74, 123];
+    #[rustfmt::skip]
     pub const OCV_RESIZE_U8C3_TO_4X3_LINEAR: [u8; 36] = [86, 39, 88, 192, 241, 34, 137, 186, 203, 83, 132, 181, 92, 45, 94, 198, 247, 40, 143, 192, 209, 89, 138, 187, 98, 51, 100, 204, 141, 46, 149, 198, 215, 95, 144, 193];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_5X5_FX0_5_FY0_5: [u8; 4] = [114, 180, 120, 186];
     #[rustfmt::skip]
     pub const OCV_RESIZE_U8_5X5_TO_3X3_LINEAR: [u8; 9] = [76, 195, 143, 81, 200, 148, 86, 205, 153];
     #[rustfmt::skip]
     pub const OCV_RESIZE_U8_5X5_TO_7X7_LINEAR: [u8; 49] = [0, 128, 216, 194, 172, 150, 132, 2, 130, 218, 196, 173, 151, 134, 4, 132, 220, 198, 176, 153, 136, 6, 135, 222, 200, 178, 156, 138, 8, 137, 224, 202, 180, 158, 140, 10, 139, 226, 204, 182, 160, 142, 12, 140, 228, 206, 184, 162, 144];
     #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_7X7_FX0_5_FY0_5: [u8; 16] = [114, 180, 118, 72, 120, 186, 124, 78, 126, 192, 130, 84, 130, 196, 134, 88];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_11X13_LINEAR: [u8; 143] = [0, 133, 215, 193, 170, 147, 125, 102, 80, 57, 39, 1, 134, 216, 194, 171, 149, 126, 104, 81, 59, 40, 3, 136, 218, 196, 173, 150, 128, 105, 83, 60, 42, 5, 138, 220, 197, 175, 152, 130, 107, 85, 62, 44, 7, 140, 222, 199, 177, 154, 132, 109, 87, 64, 46, 8, 142, 224, 201, 179, 156, 134, 111, 88, 66, 47, 11, 143, 226, 203, 181, 158, 135, 113, 90, 68, 50, 12, 145, 227, 205, 182, 160, 137, 115, 92, 70, 51, 14, 147, 229, 207, 184, 162, 139, 117, 94, 71, 53, 16, 149, 231, 208, 186, 163, 141, 118, 96, 73, 55, 18, 151, 233, 210, 188, 165, 143, 120, 98, 75, 57, 20, 153, 235, 212, 190, 167, 144, 122, 99, 77, 59, 21, 154, 236, 213, 191, 168, 146, 123, 101, 78, 60];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_11X13_NEAREST: [u8; 143] = [0, 0, 225, 194, 194, 163, 132, 101, 101, 70, 39, 0, 0, 225, 194, 194, 163, 132, 101, 101, 70, 39, 3, 3, 228, 197, 197, 166, 135, 104, 104, 73, 42, 3, 3, 228, 197, 197, 166, 135, 104, 104, 73, 42, 6, 6, 231, 200, 200, 169, 138, 107, 107, 76, 45, 9, 9, 234, 203, 203, 172, 141, 110, 110, 79, 48, 9, 9, 234, 203, 203, 172, 141, 110, 110, 79, 48, 12, 12, 237, 206, 206, 175, 144, 113, 113, 82, 51, 12, 12, 237, 206, 206, 175, 144, 113, 113, 82, 51, 15, 15, 240, 209, 209, 178, 147, 116, 116, 85, 54, 18, 18, 243, 212, 212, 181, 150, 119, 119, 88, 57, 18, 18, 243, 212, 212, 181, 150, 119, 119, 88, 57, 21, 21, 246, 215, 215, 184, 153, 122, 122, 91, 60];
+    #[rustfmt::skip]
     pub const OCV_RESIZE_U8_8X8_TO_4X4_LINEAR_IS_AREA: [u8; 16] = [114, 180, 118, 56, 120, 186, 124, 62, 126, 192, 130, 68, 132, 198, 136, 74];
     #[rustfmt::skip]
     pub const OCV_RESIZE_U8_8X8_TO_5X5_LINEAR: [u8; 25] = [68, 198, 148, 99, 49, 73, 203, 153, 103, 54, 78, 208, 158, 108, 59, 83, 212, 163, 113, 63, 87, 217, 167, 118, 68];
     #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_NEAREST: [u8; 25] = [0, 225, 163, 132, 70, 3, 228, 166, 135, 73, 9, 234, 172, 141, 79, 12, 237, 175, 144, 82, 18, 243, 181, 150, 88];
+    #[rustfmt::skip]
     pub const OCV_RESIZE_U8_8X8_TO_8X8_IDENTITY: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_DSIZE5X0_FX0_5_FY0_5: [u8; 16] = [114, 180, 118, 56, 120, 186, 124, 62, 126, 192, 130, 68, 132, 198, 136, 74];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_DSIZE_WITH_FX_IGNORED: [u8; 25] = [68, 198, 148, 99, 49, 73, 203, 153, 103, 54, 78, 208, 158, 108, 59, 83, 212, 163, 113, 63, 87, 217, 167, 118, 68];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX0_3125_FY0_4375: [u8; 8] = [224, 125, 230, 131, 237, 138, 243, 144];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX0_3125_FY0_4375_DSIZE: [usize; 2] = [4, 2];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX0_5_FY0_5: [u8; 16] = [114, 180, 118, 56, 120, 186, 124, 62, 126, 192, 130, 68, 132, 198, 136, 74];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX0_6_FY0_6: [u8; 25] = [76, 195, 143, 91, 40, 81, 200, 148, 97, 45, 86, 205, 153, 101, 50, 91, 210, 158, 106, 55, 96, 215, 163, 112, 60];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX0_6_FY0_6_DSIZE: [usize; 2] = [5, 5];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_FX1_75_FY1_25_NEAREST: [u8; 140] = [0, 0, 225, 225, 194, 194, 163, 132, 132, 101, 101, 70, 70, 39, 0, 0, 225, 225, 194, 194, 163, 132, 132, 101, 101, 70, 70, 39, 3, 3, 228, 228, 197, 197, 166, 135, 135, 104, 104, 73, 73, 42, 6, 6, 231, 231, 200, 200, 169, 138, 138, 107, 107, 76, 76, 45, 9, 9, 234, 234, 203, 203, 172, 141, 141, 110, 110, 79, 79, 48, 12, 12, 237, 237, 206, 206, 175, 144, 144, 113, 113, 82, 82, 51, 12, 12, 237, 237, 206, 206, 175, 144, 144, 113, 113, 82, 82, 51, 15, 15, 240, 240, 209, 209, 178, 147, 147, 116, 116, 85, 85, 54, 18, 18, 243, 243, 212, 212, 181, 150, 150, 119, 119, 88, 88, 57, 21, 21, 246, 246, 215, 215, 184, 153, 153, 122, 122, 91, 91, 60];
     #[rustfmt::skip]
     pub const OCV_THRESHOLD_F32_BINARY_INV_T127_5_M200_1: [f32; 64] = [2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02, 2e+02, 0.0, 0.0, 0.0, 0.0, 2e+02, 2e+02, 2e+02];
     #[rustfmt::skip]
