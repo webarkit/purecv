@@ -363,6 +363,10 @@ pub fn hough_lines_p(
 
 /// Finds circles in a grayscale image using the Hough transform.
 /// Uses the gradient method (similar to HOUGH_GRADIENT).
+///
+/// # Errors
+/// Returns [`PureCvError::InvalidInput`] for a multi-channel image, or when `dp`, `min_dist`,
+/// `param1` or `param2` is not positive (OpenCV raises `StsOutOfRange`).
 pub fn hough_circles(
     image: &Matrix<u8>,
     dp: f64,
@@ -375,6 +379,18 @@ pub fn hough_circles(
     if image.channels != 1 {
         return Err(PureCvError::InvalidInput(
             "Image must be single-channel".into(),
+        ));
+    }
+    // OpenCV raises StsOutOfRange for these before choosing the method:
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L2271-L2283
+    if dp <= 0.0 || min_dist <= 0.0 || param1 <= 0.0 {
+        return Err(PureCvError::InvalidInput(
+            "hough_circles: dp, min_dist and param1 must all be positive".into(),
+        ));
+    }
+    if param2 <= 0.0 {
+        return Err(PureCvError::InvalidInput(
+            "hough_circles: param2 (the accumulator threshold) must be positive".into(),
         ));
     }
 

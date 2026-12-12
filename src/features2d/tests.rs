@@ -855,14 +855,18 @@ fn keypoints_fnv(kps: &[KeyPoint]) -> u32 {
 /// `--no-default-features --features std`, and `--features simd,parallel` configurations.
 const ORB_GOLDEN_COUNT: usize = 500;
 const ORB_GOLDEN_KEYPOINTS_FNV: u32 = 0x6d03_920c;
-const ORB_GOLDEN_DESCRIPTORS_FNV: u32 = 0xf88b_0f8e;
+/// The descriptor hash was re-measured (Windows: default, `--no-default-features --features std`,
+/// `--features simd,parallel`) when `gaussian_blur` on `u8` moved to OpenCV's bit-exact
+/// fixed-point path (#229); the keypoints did not change.
+const ORB_GOLDEN_DESCRIPTORS_FNV: u32 = 0x0977_518d;
 
 /// Golden values for `Orb::new(300, 1.5, 4, 20, 0, 2, ScoreType::Fast, 31, 15)` on
 /// `lcg_textured(240, 320, 11)`. Measured on Windows and WSL Linux, in the default,
 /// `--no-default-features --features std`, and `--features simd,parallel` configurations.
 const ORB_GOLDEN_COUNT_FAST_PARAMS: usize = 300;
 const ORB_GOLDEN_KEYPOINTS_FNV_FAST_PARAMS: u32 = 0x47a5_4378;
-const ORB_GOLDEN_DESCRIPTORS_FNV_FAST_PARAMS: u32 = 0xabcf_9ade;
+/// Re-measured with the descriptor hash above (#229).
+const ORB_GOLDEN_DESCRIPTORS_FNV_FAST_PARAMS: u32 = 0x44ec_0bd1;
 
 // miri: full ORB detect_and_compute on a 640x480 image is far heavier than
 // test_orb_full_pipeline (100x100, ~806s under interpretation). No `unsafe` on this path.

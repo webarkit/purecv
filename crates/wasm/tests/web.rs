@@ -1,9 +1,9 @@
 #![cfg(target_arch = "wasm32")]
 
 use purecv_wasm::{
-    calc_back_project_uniform, calc_hist_uniform, compare_hist, equalize_hist,
-    find_homography_wasm, hist_cmp_correl, rodrigues_wasm, solve_pnp_wasm, Mat, MatVector,
-    Point2fVector, Point3fVector, WasmClahe,
+    bilateral_filter, calc_back_project_uniform, calc_hist_uniform, compare_hist, equalize_hist,
+    find_homography_wasm, hist_cmp_correl, median_blur, rodrigues_wasm, solve_pnp_wasm, Mat,
+    MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
 use wasm_bindgen_test::*;
 
@@ -209,4 +209,50 @@ fn test_calc_hist_multichannel_mask_error() {
 
     let mask = Mat::from_u8_data(2, 2, 3, &[1u8; 12]).unwrap();
     assert!(calc_hist_uniform(&mv, &[0], Some(mask), &[4], &[0.0, 4.0], false, None).is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_median_blur_u8_takes_large_kernels() {
+    let src = Mat::from_u8_data(9, 9, 1, &[42u8; 81]).unwrap();
+    let dst = median_blur(&src, 7).unwrap();
+    assert_eq!(dst.data_u8().unwrap(), vec![42u8; 81]);
+    let rgb = Mat::from_u8_data(9, 9, 3, &[7u8; 243]).unwrap();
+    assert_eq!(
+        median_blur(&rgb, 9).unwrap().data_u8().unwrap(),
+        vec![7u8; 243]
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_median_blur_ksize_1_copies_and_f32_limits() {
+    let data: Vec<u8> = (0..20).collect();
+    let src = Mat::from_u8_data(4, 5, 1, &data).unwrap();
+    assert_eq!(median_blur(&src, 1).unwrap().data_u8().unwrap(), data);
+    let f = Mat::from_f32_data(4, 5, 1, &[1.5f32; 20]).unwrap();
+    assert_eq!(
+        median_blur(&f, 5).unwrap().data_f32().unwrap(),
+        vec![1.5f32; 20]
+    );
+    assert!(median_blur(&f, 7).is_err());
+    let d = Mat::from_f64_data(4, 5, 1, &[0.0; 20]).unwrap();
+    assert!(median_blur(&d, 3).is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_bilateral_filter_u8_and_channel_limits() {
+    let src = Mat::from_u8_data(6, 7, 3, &[90u8; 126]).unwrap();
+    let dst = bilateral_filter(&src, 5, 30.0, 30.0, 4).unwrap();
+    assert_eq!(dst.data_u8().unwrap(), vec![90u8; 126]);
+    let rgba = Mat::from_u8_data(6, 7, 4, &[90u8; 168]).unwrap();
+    assert!(bilateral_filter(&rgba, 5, 30.0, 30.0, 4).is_err());
+    let f = Mat::from_f32_data(6, 7, 1, &[2.0f32; 42]).unwrap();
+    assert_eq!(
+        bilateral_filter(&f, 5, 30.0, 30.0, 4)
+            .unwrap()
+            .data_f32()
+            .unwrap(),
+        vec![2.0f32; 42]
+    );
+    let d = Mat::from_f64_data(6, 7, 1, &[0.0; 42]).unwrap();
+    assert!(bilateral_filter(&d, 5, 30.0, 30.0, 4).is_err());
 }

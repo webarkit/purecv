@@ -110,6 +110,14 @@ pub struct Mat {
     inner: DynamicMatrix,
 }
 
+/// Internal helper: the error for an op that takes only `u8` and `f32` Mats.
+fn unsupported_depth(mat: &Mat, op_name: &str) -> JsError {
+    JsError::new(&format!(
+        "{op_name} requires u8 or f32 depth, but Mat has depth '{}'",
+        mat.inner.depth_name()
+    ))
+}
+
 /// Internal helper: require f32 depth, return `&Matrix<f32>` or a JsError.
 fn require_f32<'a>(mat: &'a Mat, op_name: &str) -> Result<&'a Matrix<f32>, JsError> {
     mat.inner.as_matrix_f32().ok_or_else(|| {
@@ -999,7 +1007,7 @@ fn border_type_from_i32(bt: i32) -> Result<BorderTypes, JsError> {
 /// Canny edge detection.  Input must be single-channel f32.
 /// Returns a u8 edge map.
 ///
-/// * `aperture_size` – Sobel kernel size (default: 3).
+/// * `aperture_size` – Sobel kernel size: 3 (default), 5, 7, or -1 for Scharr.
 /// * `l2_gradient`   – Use L₂ norm (true) or L₁ norm (false).
 #[wasm_bindgen(js_name = "canny")]
 pub fn canny(
@@ -1266,25 +1274,33 @@ pub fn gaussian_blur(
     })
 }
 
-/// Median blur.
+/// Median blur, as OpenCV's `medianBlur` (replicated border).
 ///
-/// * `ksize` – Aperture size (must be odd and > 1).
+/// Accepts `u8` and `f32` Mats; other depths are rejected.
+///
+/// * `ksize` – Aperture size: odd and positive. `1` returns a copy of `src`. `u8` takes 3, 5
+///   and any larger odd size with 1, 3 or 4 channels; `f32` takes only 3 and 5 (and 1).
 #[wasm_bindgen(js_name = "medianBlur")]
 pub fn median_blur(src: &Mat, ksize: i32) -> Result<Mat, JsError> {
-    let m = require_f32(src, "medianBlur")?;
-    let result = filter::median_blur(m, ksize).map_err(|e| JsError::new(&format!("{e}")))?;
+    let err = |e: purecv::core::error::PureCvError| JsError::new(&format!("{e}"));
+    let data = match &src.inner.data {
+        DynamicData::U8(m) => DynamicData::U8(filter::median_blur(m, ksize).map_err(err)?),
+        DynamicData::F32(m) => DynamicData::F32(filter::median_blur(m, ksize).map_err(err)?),
+        _ => return Err(unsupported_depth(src, "medianBlur")),
+    };
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(result),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
-/// Bilateral filter.
+/// Bilateral filter, as OpenCV's `bilateralFilter`.
 ///
-/// * `d`           – Diameter of pixel neighbourhood (-1 = auto from sigma_space).
-/// * `sigma_color` – Filter sigma in the colour space.
-/// * `sigma_space` – Filter sigma in the coordinate space.
+/// Accepts `u8` and `f32` Mats with 1 or 3 channels; other depths and channel counts are
+/// rejected.
+///
+/// * `d`           – Diameter of pixel neighbourhood (<= 0: computed from sigma_space).
+/// * `sigma_color` – Filter sigma in the colour space (<= 0 is taken as 1).
+/// * `sigma_space` – Filter sigma in the coordinate space (<= 0 is taken as 1).
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "bilateralFilter")]
 pub fn bilateral_filter(
@@ -1294,14 +1310,19 @@ pub fn bilateral_filter(
     sigma_space: f64,
     border_type: i32,
 ) -> Result<Mat, JsError> {
-    let m = require_f32(src, "bilateralFilter")?;
     let bt = border_type_from_i32(border_type)?;
-    let result = filter::bilateral_filter(m, d, sigma_color, sigma_space, bt)
-        .map_err(|e| JsError::new(&format!("{e}")))?;
+    let err = |e: purecv::core::error::PureCvError| JsError::new(&format!("{e}"));
+    let data = match &src.inner.data {
+        DynamicData::U8(m) => DynamicData::U8(
+            filter::bilateral_filter(m, d, sigma_color, sigma_space, bt).map_err(err)?,
+        ),
+        DynamicData::F32(m) => DynamicData::F32(
+            filter::bilateral_filter(m, d, sigma_color, sigma_space, bt).map_err(err)?,
+        ),
+        _ => return Err(unsupported_depth(src, "bilateralFilter")),
+    };
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(result),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
