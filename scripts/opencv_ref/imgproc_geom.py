@@ -143,6 +143,38 @@ def main() -> None:
     rm["u8_linear_quant_map_x"] = tolist(quant_x)
     rm["u8_linear_quant"] = tolist(cv2.remap(img8, quant_x, quant_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     rm["u8_nearest_quant"] = tolist(cv2.remap(img8, quant_x, quant_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # BORDER_TRANSPARENT into a zero-filled dst (purecv returns a fresh T::default() matrix).
+    # The map crosses the source on both sides; points on the last row/column are computed
+    # with renormalised weights, points outside [0, w-1] x [0, h-1] are left untouched.
+    lin = np.linspace(-1.5, 8.5, 8, dtype=np.float32)
+    mapx_tr = np.tile(lin, (8, 1))
+    mapy_tr = mapx_tr.T.copy()
+    rm["transparent_map_x"] = tolist(mapx_tr)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        dst0 = np.zeros((8, 8), np.uint8)
+        rm[f"u8_{interp_name}_transparent_dst_zeros"] = tolist(cv2.remap(img8, mapx_tr, mapy_tr, interp, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    dst0 = np.zeros((8, 8), np.float32)
+    rm["f32_linear_transparent_dst_zeros"] = tolist(cv2.remap(img8.astype(np.float32) / 3, mapx_tr, mapy_tr, cv2.INTER_LINEAR, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    dst0 = np.zeros((6, 7, 3), np.uint8)
+    rm["u8c3_linear_transparent_dst_zeros"] = tolist(cv2.remap(img8c3, mapx_tr[:6, :7].copy(), mapy_tr[:6, :7].copy(), cv2.INTER_LINEAR, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    # other depths, linear: 16U/16S/32F/64F blend with float weights from the 1/32 table
+    img16s = img8.astype(np.int16) * 129 - 16000
+    img16u = img8.astype(np.uint16) * 257
+    rm["src_i16"] = tolist(img16s)
+    rm["src_u16"] = tolist(img16u)
+    rm["u16_linear_frac_constant"] = tolist(cv2.remap(img16u, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    rm["i16_linear_frac_constant"] = tolist(cv2.remap(img16s, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=-9))
+    rm["i16_linear_out_replicate"] = tolist(cv2.remap(img16s, mapx_out, mapy_out, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+    rm["f64_linear_frac_constant"] = tolist(cv2.remap(img8.astype(np.float64) / 3, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # depths without an INTER_LINEAR entry in remap's linear_tab (8S, 32S)
+    rm["i8_linear"] = attempt(lambda: cv2.remap(img8.astype(np.int8), mapx_frac, mapy_frac, cv2.INTER_LINEAR))
+    rm["i32_linear"] = attempt(lambda: cv2.remap(img8.astype(np.int32), mapx_frac, mapy_frac, cv2.INTER_LINEAR))
+    # remap asserts every side < SHRT_MAX (the fixed-point coordinates are 16-bit) and a non-empty map
+    one = np.zeros((1, 1), np.float32)
+    rm["u8_src_cols_32766"] = attempt(lambda: cv2.remap(np.zeros((1, 32766), np.uint8), one, one, cv2.INTER_LINEAR))
+    rm["u8_src_cols_32767"] = attempt(lambda: cv2.remap(np.zeros((1, 32767), np.uint8), one, one, cv2.INTER_LINEAR))
+    rm["u8_map_cols_32767"] = attempt(lambda: cv2.remap(img8, np.zeros((1, 32767), np.float32), np.zeros((1, 32767), np.float32), cv2.INTER_NEAREST))
+    rm["u8_empty_map"] = attempt(lambda: cv2.remap(img8, np.zeros((0, 0), np.float32), np.zeros((0, 0), np.float32), cv2.INTER_NEAREST))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -162,6 +194,23 @@ def main() -> None:
     wp["u8_w0_linear_constant"] = tolist(cv2.warpPerspective(img8, persp_inv_w0, (8, 8), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     wp["u8_singular_m"] = attempt(lambda: cv2.warpPerspective(img8, np.zeros((3, 3)), (8, 8)))
     wp["u8_shift_cubic_constant"] = tolist(cv2.warpPerspective(img8, shift, (8, 8), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    wp["u8_singular_m_replicate"] = attempt(lambda: cv2.warpPerspective(img8, np.zeros((3, 3)), (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+    wp["u8_singular_m_constant_9"] = attempt(lambda: cv2.warpPerspective(img8, np.ones((3, 3)), (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # BORDER_TRANSPARENT into a zero-filled dst; the zoom maps part of dst outside the source
+    zoom = np.array([[0.8, 0.0, 1.5], [0.0, 0.8, -0.5], [0.0, 0.0, 1.0]], np.float64)
+    wp["zoom_m"] = tolist(zoom)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        dst0 = np.zeros((8, 8), np.uint8)
+        wp[f"u8_zoom_{interp_name}_transparent_dst_zeros"] = tolist(cv2.warpPerspective(img8, zoom, (8, 8), dst=dst0, flags=interp, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+        dst0 = np.zeros((8, 8), np.uint8)
+        wp[f"u8_persp_{interp_name}_transparent_dst_zeros"] = tolist(cv2.warpPerspective(img8, persp, (8, 8), dst=dst0, flags=interp, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    wp["i8_linear"] = attempt(lambda: cv2.warpPerspective(img8.astype(np.int8), persp, (8, 8), flags=cv2.INTER_LINEAR))
+    wp["i32_linear"] = attempt(lambda: cv2.warpPerspective(img8.astype(np.int32), persp, (8, 8), flags=cv2.INTER_LINEAR))
+    wp["i16_persp_linear_constant"] = tolist(cv2.warpPerspective(img8.astype(np.int16) * 129 - 16000, persp, (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=-9))
+    # the source side limit comes from the inner remap; dst is warped in blocks of at most 1024 columns
+    wp["u8_src_cols_32767"] = attempt(lambda: cv2.warpPerspective(np.zeros((1, 32767), np.uint8), ident, (1, 1), flags=cv2.INTER_LINEAR))
+    wp["u8_dsize_40000x1_sum"] = attempt(lambda: int(cv2.warpPerspective(np.full((1, 1), 7, np.uint8), ident, (40000, 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).sum()))
+    wp["u8_empty_src"] = attempt(lambda: cv2.warpPerspective(np.zeros((0, 0), np.uint8), ident, (2, 2), flags=cv2.INTER_NEAREST))
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

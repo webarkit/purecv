@@ -250,7 +250,11 @@ fn scaled_side(n: usize, f: f64) -> Result<usize> {
 }
 
 /// Runs `f(row_index, row)` over the rows of `buf`, in parallel when `parallel` is on.
-fn for_each_row<W: Send>(buf: &mut [W], row_len: usize, f: impl Fn(usize, &mut [W]) + Sync + Send) {
+pub(crate) fn for_each_row<W: Send>(
+    buf: &mut [W],
+    row_len: usize,
+    f: impl Fn(usize, &mut [W]) + Sync + Send,
+) {
     #[cfg(feature = "parallel")]
     buf.par_chunks_exact_mut(row_len)
         .enumerate()

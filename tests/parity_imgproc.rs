@@ -1860,9 +1860,8 @@ fn remap_nearest_rounds_half_to_even() {
 }
 
 /// OpenCV quantises map coordinates to 1/32 pixel (INTER_BITS = 5) and, for 8U, blends with
-/// 15-bit fixed-point weights. purecv uses the exact fraction (and truncates on the scalar path).
+/// 15-bit fixed-point weights; f32 keeps the unrounded blend of the 1/32 weights.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #237"]
 fn remap_linear_quantises_coordinates() {
     let src = pattern_u8(8, 8, 1);
     let mx = map8(|x, _| x * 0.9 + 0.3);
@@ -1932,7 +1931,6 @@ fn warp_perspective_identity_and_nearest_match_opencv() {
 /// Same 1/32 quantisation and fixed-point blend as `remap` (OpenCV computes the coordinates
 /// in fixed point, `INTER_TAB_SIZE / W`).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #237"]
 fn warp_perspective_linear_matches_opencv() {
     let src = pattern_u8(8, 8, 1);
     let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
@@ -1970,6 +1968,587 @@ fn warp_perspective_nearest_rounds_half_to_even() {
         dst.data,
         OCV_WARP_PERSPECTIVE_U8_SHIFT_NEAREST_CONSTANT.to_vec()
     );
+}
+
+/// The scripts' `img8.astype(np.int16) * 129 - 16000` and `img8.astype(np.uint16) * 257`.
+fn pattern_i16_u16() -> (Matrix<i16>, Matrix<u16>) {
+    let src = pattern_u8(8, 8, 1);
+    let i16s = src.data.iter().map(|&v| v as i16 * 129 - 16000).collect();
+    let u16s = src.data.iter().map(|&v| v as u16 * 257).collect();
+    (
+        Matrix::from_vec(8, 8, 1, i16s),
+        Matrix::from_vec(8, 8, 1, u16s),
+    )
+}
+
+/// The fractional maps `x * 0.9 + 0.3`, `y * 0.8 + 0.1` (`mapx_frac`, `mapy_frac`).
+fn frac_maps() -> (Matrix<f32>, Matrix<f32>) {
+    (map8(|x, _| x * 0.9 + 0.3), map8(|_, y| y * 0.8 + 0.1))
+}
+
+/// The top-left `rows x cols` corner of a single-channel matrix.
+fn corner<T: Copy + Default>(m: &Matrix<T>, rows: usize, cols: usize) -> Matrix<T> {
+    let mut data = Vec::with_capacity(rows * cols);
+    for y in 0..rows {
+        data.extend_from_slice(&m.data[y * m.cols..y * m.cols + cols]);
+    }
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// `mapx_tr` (`np.linspace(-1.5, 8.5, 8)` on every row) and its transpose `mapy_tr`.
+fn transparent_maps() -> (Matrix<f32>, Matrix<f32>) {
+    let mx = Matrix::from_vec(8, 8, 1, OCV_REMAP_TRANSPARENT_MAP_X.to_vec());
+    let mut my = Matrix::<f32>::new(8, 8, 1);
+    for y in 0..8 {
+        for x in 0..8 {
+            my.data[y * 8 + x] = mx.data[x * 8 + y];
+        }
+    }
+    (mx, my)
+}
+
+/// u8 INTER_LINEAR in every border with fractional maps, half-pixel maps and the 1/32
+/// quantisation step: 15-bit fixed-point weights, `(v + (1 << 14)) >> 15`.
+#[test]
+fn remap_u8_linear_matches_opencv_fixed_point() {
+    let src = pattern_u8(8, 8, 1);
+    let (fx, fy) = frac_maps();
+    let bv = Scalar::all(9u8);
+    let lin = InterpolationFlags::Linear;
+    // imgproc_geom.py: u8_linear_frac_replicate, u8_linear_frac_reflect101
+    assert_eq!(
+        remap(&src, &fx, &fy, lin, BorderTypes::Replicate, bv)
+            .unwrap()
+            .data,
+        OCV_REMAP_U8_LINEAR_FRAC_REPLICATE.to_vec(),
+        "frac replicate"
+    );
+    assert_eq!(
+        remap(&src, &fx, &fy, lin, B101, bv).unwrap().data,
+        OCV_REMAP_U8_LINEAR_FRAC_REFLECT101.to_vec(),
+        "frac reflect101"
+    );
+    // imgproc_geom.py: u8_linear_half_constant
+    let hx = map8(|x, _| x + 0.5);
+    let hy = map8(|_, y| y + 0.5);
+    assert_eq!(
+        remap(&src, &hx, &hy, lin, BorderTypes::Constant, bv)
+            .unwrap()
+            .data,
+        OCV_REMAP_U8_LINEAR_HALF_CONSTANT.to_vec(),
+        "half constant"
+    );
+    // imgproc_geom.py: u8_linear_quant (1.015 -> 1 + 0/32, 1.016 -> 1 + 1/32, ...)
+    let qx = Matrix::from_vec(1, 6, 1, OCV_REMAP_U8_LINEAR_QUANT_MAP_X.to_vec());
+    let qy = Matrix::<f32>::new(1, 6, 1);
+    assert_eq!(
+        remap(&src, &qx, &qy, lin, BorderTypes::Constant, bv)
+            .unwrap()
+            .data,
+        OCV_REMAP_U8_LINEAR_QUANT.to_vec(),
+        "quant"
+    );
+    // imgproc_geom.py: u8_linear_smaller_maps_5x5 (dst takes the maps' size)
+    let dst = remap(
+        &src,
+        &corner(&fx, 5, 5),
+        &corner(&fy, 5, 5),
+        lin,
+        BorderTypes::Constant,
+        bv,
+    )
+    .unwrap();
+    assert_eq!((dst.rows, dst.cols), (5, 5));
+    assert_eq!(
+        dst.data,
+        OCV_REMAP_U8_LINEAR_SMALLER_MAPS_5X5.to_vec(),
+        "5x5 maps"
+    );
+}
+
+/// u16 and i16 blend with the float table and round with `saturate_cast` (half to even);
+/// f64 blends in f64 with the f32 table. Float outputs are not rounded.
+#[test]
+fn remap_16bit_and_f64_linear_match_opencv() {
+    let (i16s, u16s) = pattern_i16_u16();
+    let (fx, fy) = frac_maps();
+    let lin = InterpolationFlags::Linear;
+    // imgproc_geom.py: u16_linear_frac_constant
+    let u = remap(
+        &u16s,
+        &fx,
+        &fy,
+        lin,
+        BorderTypes::Constant,
+        Scalar::all(9u16),
+    )
+    .unwrap();
+    assert_eq!(u.data, OCV_REMAP_U16_LINEAR_FRAC_CONSTANT.to_vec(), "u16");
+    // imgproc_geom.py: i16_linear_frac_constant
+    let i = remap(
+        &i16s,
+        &fx,
+        &fy,
+        lin,
+        BorderTypes::Constant,
+        Scalar::all(-9i16),
+    )
+    .unwrap();
+    assert_eq!(i.data, OCV_REMAP_I16_LINEAR_FRAC_CONSTANT.to_vec(), "i16");
+    // imgproc_geom.py: i16_linear_out_replicate
+    let ox = map8(|x, _| x - 2.0);
+    let oy = map8(|_, y| y + 2.0);
+    let r = remap(
+        &i16s,
+        &ox,
+        &oy,
+        lin,
+        BorderTypes::Replicate,
+        Scalar::all(0i16),
+    )
+    .unwrap();
+    assert_eq!(
+        r.data,
+        OCV_REMAP_I16_LINEAR_OUT_REPLICATE.to_vec(),
+        "i16 out"
+    );
+    // imgproc_geom.py: f64_linear_frac_constant (src = img8 / 3)
+    let src = pattern_u8(8, 8, 1);
+    let f64s = Matrix::from_vec(8, 8, 1, src.data.iter().map(|&v| v as f64 / 3.0).collect());
+    let d = remap(
+        &f64s,
+        &fx,
+        &fy,
+        lin,
+        BorderTypes::Constant,
+        Scalar::all(9.0),
+    )
+    .unwrap();
+    assert_eq!(d.data, OCV_REMAP_F64_LINEAR_FRAC_CONSTANT.to_vec(), "f64");
+}
+
+/// `BORDER_TRANSPARENT`: points outside `[0, w-1] x [0, h-1]` are skipped (the fresh dst
+/// keeps `T::default()`, whatever the border value), linear points on the last row or column
+/// are blended from the neighbours they have with renormalised weights.
+#[test]
+fn remap_transparent_skips_outside_points() {
+    let src = pattern_u8(8, 8, 1);
+    let (mx, my) = transparent_maps();
+    let bv = Scalar::all(9u8);
+    let t = BorderTypes::Transparent;
+    // imgproc_geom.py: u8_linear_transparent_dst_zeros, u8_nearest_transparent_dst_zeros
+    assert_eq!(
+        remap(&src, &mx, &my, InterpolationFlags::Linear, t, bv)
+            .unwrap()
+            .data,
+        OCV_REMAP_U8_LINEAR_TRANSPARENT_DST_ZEROS.to_vec(),
+        "u8 linear"
+    );
+    assert_eq!(
+        remap(&src, &mx, &my, InterpolationFlags::Nearest, t, bv)
+            .unwrap()
+            .data,
+        OCV_REMAP_U8_NEAREST_TRANSPARENT_DST_ZEROS.to_vec(),
+        "u8 nearest"
+    );
+    // imgproc_geom.py: f32_linear_transparent_dst_zeros (src = img8 / 3)
+    let f = Matrix::from_vec(8, 8, 1, src.data.iter().map(|&v| v as f32 / 3.0).collect());
+    let fd = remap(
+        &f,
+        &mx,
+        &my,
+        InterpolationFlags::Linear,
+        t,
+        Scalar::all(9.0),
+    )
+    .unwrap();
+    assert_eq!(
+        fd.data,
+        OCV_REMAP_F32_LINEAR_TRANSPARENT_DST_ZEROS.to_vec(),
+        "f32"
+    );
+    // imgproc_geom.py: u8c3_linear_transparent_dst_zeros (6x7x3 source, maps cut to 6x7)
+    let c3 = pattern_u8(6, 7, 3);
+    let d3 = remap(
+        &c3,
+        &corner(&mx, 6, 7),
+        &corner(&my, 6, 7),
+        InterpolationFlags::Linear,
+        t,
+        bv,
+    )
+    .unwrap();
+    assert_eq!(
+        d3.data,
+        OCV_REMAP_U8C3_LINEAR_TRANSPARENT_DST_ZEROS.to_vec(),
+        "u8c3"
+    );
+}
+
+fn is_invalid_input<T>(r: Result<Matrix<T>, PureCvError>) -> bool {
+    matches!(r, Err(PureCvError::InvalidInput(_)))
+}
+
+/// OpenCV's remap has no INTER_LINEAR for 8S and 32S (`ifunc != 0`), and no depth for u32,
+/// i64 and u64; every side must be below `SHRT_MAX` and the map must not be empty.
+#[test]
+fn remap_rejects_what_opencv_rejects() {
+    let (fx, fy) = frac_maps();
+    let lin = InterpolationFlags::Linear;
+    let nn = InterpolationFlags::Nearest;
+    let c = BorderTypes::Constant;
+    // imgproc_geom.py: i8_linear, i32_linear ("cv2.error: -215 ifunc != 0")
+    let i8s = Matrix::<i8>::new(8, 8, 1);
+    let i32s = Matrix::<i32>::new(8, 8, 1);
+    assert!(is_invalid_input(remap(
+        &i8s,
+        &fx,
+        &fy,
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    assert!(is_invalid_input(remap(
+        &i32s,
+        &fx,
+        &fy,
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    assert!(remap(&i8s, &fx, &fy, nn, c, Scalar::all(0)).is_ok());
+    assert!(remap(&i32s, &fx, &fy, nn, c, Scalar::all(0)).is_ok());
+    for interp in [lin, nn] {
+        let u32s = Matrix::<u32>::new(8, 8, 1);
+        let i64s = Matrix::<i64>::new(8, 8, 1);
+        let u64s = Matrix::<u64>::new(8, 8, 1);
+        assert!(is_invalid_input(remap(
+            &u32s,
+            &fx,
+            &fy,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+        assert!(is_invalid_input(remap(
+            &i64s,
+            &fx,
+            &fy,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+        assert!(is_invalid_input(remap(
+            &u64s,
+            &fx,
+            &fy,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+    }
+    // imgproc_geom.py: u8_src_cols_32766 (ok), u8_src_cols_32767, u8_map_cols_32767
+    // ("-215 dst.cols < SHRT_MAX && ... src.cols < SHRT_MAX ...")
+    let one = Matrix::<f32>::new(1, 1, 1);
+    let wide = |cols| Matrix::<u8>::new(1, cols, 1);
+    assert!(remap(&wide(32766), &one, &one, lin, c, Scalar::all(0)).is_ok());
+    assert!(is_invalid_input(remap(
+        &wide(32767),
+        &one,
+        &one,
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    let long = Matrix::<f32>::new(1, 32767, 1);
+    let src = pattern_u8(8, 8, 1);
+    assert!(is_invalid_input(remap(
+        &src,
+        &long,
+        &long,
+        nn,
+        c,
+        Scalar::all(0)
+    )));
+    // imgproc_geom.py: u8_empty_map ("-215 !_map1.empty()")
+    let empty = Matrix::<f32>::new(0, 0, 1);
+    assert!(is_invalid_input(remap(
+        &src,
+        &empty,
+        &empty,
+        nn,
+        c,
+        Scalar::all(0)
+    )));
+}
+
+/// More INTER_LINEAR warps: a sub-pixel shift, a perspective with replicate, a smaller dsize,
+/// f32 (unrounded) and i16 (float blend, `saturate_cast`).
+#[test]
+fn warp_perspective_linear_more_cases_match_opencv() {
+    let src = pattern_u8(8, 8, 1);
+    let shift = m3([1.0, 0.0, 0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0]);
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let bv = Scalar::all(9u8);
+    let sz = Size2i::new(8, 8);
+    let lin = InterpolationFlags::Linear;
+    let c = BorderTypes::Constant;
+    let r = BorderTypes::Replicate;
+    // imgproc_geom.py: u8_shift_linear_constant, u8_shift_linear_replicate,
+    // u8_persp_linear_replicate, u8_persp_linear_dsize_6x5
+    let cases: [(&str, Matrix<u8>, Vec<u8>); 4] = [
+        (
+            "shift constant",
+            warp_perspective(&src, &shift, sz, lin, c, bv).unwrap(),
+            OCV_WARP_PERSPECTIVE_U8_SHIFT_LINEAR_CONSTANT.to_vec(),
+        ),
+        (
+            "shift replicate",
+            warp_perspective(&src, &shift, sz, lin, r, bv).unwrap(),
+            OCV_WARP_PERSPECTIVE_U8_SHIFT_LINEAR_REPLICATE.to_vec(),
+        ),
+        (
+            "persp replicate",
+            warp_perspective(&src, &persp, sz, lin, r, bv).unwrap(),
+            OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_REPLICATE.to_vec(),
+        ),
+        (
+            "persp dsize 6x5",
+            warp_perspective(&src, &persp, Size2i::new(6, 5), lin, c, bv).unwrap(),
+            OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_DSIZE_6X5.to_vec(),
+        ),
+    ];
+    for (what, dst, expected) in cases {
+        assert_eq!(dst.data, expected, "{what}");
+    }
+    // imgproc_geom.py: f32_persp_linear_constant
+    let f = warp_perspective(&to_f32(&src), &persp, sz, lin, c, Scalar::all(9.0)).unwrap();
+    assert_eq!(
+        f.data,
+        OCV_WARP_PERSPECTIVE_F32_PERSP_LINEAR_CONSTANT.to_vec(),
+        "f32"
+    );
+    // imgproc_geom.py: i16_persp_linear_constant
+    let (i16s, _) = pattern_i16_u16();
+    let i = warp_perspective(&i16s, &persp, sz, lin, c, Scalar::all(-9i16)).unwrap();
+    assert_eq!(
+        i.data,
+        OCV_WARP_PERSPECTIVE_I16_PERSP_LINEAR_CONSTANT.to_vec(),
+        "i16"
+    );
+}
+
+/// A singular M inverts to all zeros, as OpenCV's `invert`: W = 0, so every point maps to
+/// (0, 0) (no error). `src(0, 0)` is 0, so only the ones matrix with border value 9 tells
+/// this apart from a constant border.
+#[test]
+fn warp_perspective_singular_m_maps_to_origin() {
+    let src = pattern_u8(8, 8, 1);
+    let sz = Size2i::new(8, 8);
+    let lin = InterpolationFlags::Linear;
+    let zeros = m3([0.0; 9]);
+    // imgproc_geom.py: u8_singular_m (INTER_LINEAR, BORDER_CONSTANT, 0), u8_singular_m_replicate
+    let a = warp_perspective(&src, &zeros, sz, lin, BorderTypes::Constant, Scalar::all(0)).unwrap();
+    assert_eq!(a.data, OCV_WARP_PERSPECTIVE_U8_SINGULAR_M.to_vec(), "zeros");
+    let b = warp_perspective(
+        &src,
+        &zeros,
+        sz,
+        lin,
+        BorderTypes::Replicate,
+        Scalar::all(0),
+    )
+    .unwrap();
+    assert_eq!(
+        b.data,
+        OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_REPLICATE.to_vec(),
+        "zeros replicate"
+    );
+    // imgproc_geom.py: u8_singular_m_constant_9
+    let ones = m3([1.0; 9]);
+    let c = warp_perspective(&src, &ones, sz, lin, BorderTypes::Constant, Scalar::all(9)).unwrap();
+    assert_eq!(
+        c.data,
+        OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_CONSTANT_9.to_vec(),
+        "ones constant 9"
+    );
+}
+
+/// `WARP_INVERSE_MAP`: M is the dst -> src map and is not inverted. `WarpFlags` is
+/// `#[non_exhaustive]`, so code outside purecv builds it from `default()`.
+#[test]
+fn warp_perspective_with_inverse_map_matches_opencv() {
+    let flags = WarpFlags::default().with_inverse_map(true);
+    assert!(flags.inverse_map());
+    assert!(!WarpFlags::default().inverse_map());
+    let src = pattern_u8(8, 8, 1);
+    let sz = Size2i::new(8, 8);
+    let lin = InterpolationFlags::Linear;
+    let c = BorderTypes::Constant;
+    let bv = Scalar::all(9u8);
+    // imgproc_geom.py: u8_persp_linear_inverse_map
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let a = warp_perspective_with(&src, &persp, sz, lin, flags, c, bv).unwrap();
+    assert_eq!(
+        a.data,
+        OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_INVERSE_MAP.to_vec(),
+        "inverse map"
+    );
+    // imgproc_geom.py: u8_w0_linear_constant (W = 0.5 * x is 0 on column 0: that column
+    // maps to (0, 0))
+    let w0 = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0]);
+    let b = warp_perspective_with(&src, &w0, sz, lin, flags, c, bv).unwrap();
+    assert_eq!(
+        b.data,
+        OCV_WARP_PERSPECTIVE_U8_W0_LINEAR_CONSTANT.to_vec(),
+        "W = 0"
+    );
+    // Without the flag, warp_perspective_with is warp_perspective.
+    assert_eq!(
+        warp_perspective_with(&src, &persp, sz, lin, WarpFlags::default(), c, bv)
+            .unwrap()
+            .data,
+        OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_CONSTANT.to_vec(),
+        "default flags"
+    );
+}
+
+/// `BORDER_TRANSPARENT` in warp_perspective: the same skip rule as remap, for linear and
+/// nearest (the nearest coordinates themselves are #190's).
+#[test]
+fn warp_perspective_transparent_skips_outside_points() {
+    let src = pattern_u8(8, 8, 1);
+    let sz = Size2i::new(8, 8);
+    let t = BorderTypes::Transparent;
+    let bv = Scalar::all(9u8);
+    let zoom = Matrix::from_vec(3, 3, 1, OCV_WARP_PERSPECTIVE_ZOOM_M.to_vec());
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    // imgproc_geom.py: u8_{zoom,persp}_{linear,nearest}_transparent_dst_zeros
+    let cases: [(&str, &Matrix<f64>, InterpolationFlags, &[u8]); 4] = [
+        (
+            "zoom linear",
+            &zoom,
+            InterpolationFlags::Linear,
+            &OCV_WARP_PERSPECTIVE_U8_ZOOM_LINEAR_TRANSPARENT_DST_ZEROS,
+        ),
+        (
+            "persp linear",
+            &persp,
+            InterpolationFlags::Linear,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_TRANSPARENT_DST_ZEROS,
+        ),
+        (
+            "zoom nearest",
+            &zoom,
+            InterpolationFlags::Nearest,
+            &OCV_WARP_PERSPECTIVE_U8_ZOOM_NEAREST_TRANSPARENT_DST_ZEROS,
+        ),
+        (
+            "persp nearest",
+            &persp,
+            InterpolationFlags::Nearest,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_TRANSPARENT_DST_ZEROS,
+        ),
+    ];
+    for (what, m, interp, expected) in cases {
+        let dst = warp_perspective(&src, m, sz, interp, t, bv).unwrap();
+        assert_eq!(dst.data, expected.to_vec(), "{what}");
+    }
+}
+
+/// i8 and i32 have no INTER_LINEAR warp (`ifunc != 0`); u32, i64 and u64 have no OpenCV depth;
+/// an empty source and a source side of `SHRT_MAX` are rejected; dst may be wider (it is
+/// warped in blocks).
+#[test]
+fn warp_perspective_rejects_what_opencv_rejects() {
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let ident = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let sz = Size2i::new(8, 8);
+    let lin = InterpolationFlags::Linear;
+    let nn = InterpolationFlags::Nearest;
+    let c = BorderTypes::Constant;
+    // imgproc_geom.py: i8_linear, i32_linear ("cv2.error: -215 ifunc != 0")
+    let i8s = Matrix::<i8>::new(8, 8, 1);
+    let i32s = Matrix::<i32>::new(8, 8, 1);
+    assert!(is_invalid_input(warp_perspective(
+        &i8s,
+        &persp,
+        sz,
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    assert!(is_invalid_input(warp_perspective(
+        &i32s,
+        &persp,
+        sz,
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    assert!(warp_perspective(&i8s, &persp, sz, nn, c, Scalar::all(0)).is_ok());
+    assert!(warp_perspective(&i32s, &persp, sz, nn, c, Scalar::all(0)).is_ok());
+    for interp in [lin, nn] {
+        let u32s = Matrix::<u32>::new(8, 8, 1);
+        let i64s = Matrix::<i64>::new(8, 8, 1);
+        let u64s = Matrix::<u64>::new(8, 8, 1);
+        assert!(is_invalid_input(warp_perspective(
+            &u32s,
+            &persp,
+            sz,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+        assert!(is_invalid_input(warp_perspective(
+            &i64s,
+            &persp,
+            sz,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+        assert!(is_invalid_input(warp_perspective(
+            &u64s,
+            &persp,
+            sz,
+            interp,
+            c,
+            Scalar::all(0)
+        )));
+    }
+    // imgproc_geom.py: u8_empty_src ("-215 _src.total() > 0")
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    assert!(is_invalid_input(warp_perspective(
+        &empty,
+        &ident,
+        Size2i::new(2, 2),
+        nn,
+        c,
+        Scalar::all(0)
+    )));
+    // imgproc_geom.py: u8_src_cols_32767 ("-215 ... src.cols < SHRT_MAX ...")
+    let wide = Matrix::<u8>::new(1, 32767, 1);
+    assert!(is_invalid_input(warp_perspective(
+        &wide,
+        &ident,
+        Size2i::new(1, 1),
+        lin,
+        c,
+        Scalar::all(0)
+    )));
+    // imgproc_geom.py: u8_dsize_40000x1_sum (280000: a 1x1 source of 7, replicated)
+    let seven = Matrix::from_vec(1, 1, 1, vec![7u8]);
+    let long = warp_perspective(
+        &seven,
+        &ident,
+        Size2i::new(40000, 1),
+        lin,
+        BorderTypes::Replicate,
+        Scalar::all(0),
+    )
+    .unwrap();
+    assert_eq!(long.data.iter().map(|&v| u64::from(v)).sum::<u64>(), 280000);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3424,17 +4003,45 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_REMAP_F32_LINEAR_FRAC_CONSTANT: [f32; 64] = [70.59375, 219.46875, 191.375, 163.28125, 135.1875, 107.09375, 79.96875, 51.875, 73.03125, 221.90625, 193.8125, 165.71875, 137.625, 109.53125, 82.40625, 54.3125, 75.375, 224.25, 196.15625, 168.0625, 139.96875, 111.875, 84.75, 56.65625, 77.8125, 226.6875, 198.59375, 170.5, 142.40625, 114.3125, 87.1875, 59.09375, 80.25, 229.125, 201.03125, 172.9375, 144.84375, 116.75, 89.625, 61.53125, 82.59375, 231.46875, 203.375, 175.28125, 147.1875, 119.09375, 91.96875, 63.875, 85.03125, 233.90625, 205.8125, 177.71875, 149.625, 121.53125, 94.40625, 66.3125, 87.375, 236.25, 208.15625, 180.0625, 151.96875, 123.875, 96.75, 68.65625];
     #[rustfmt::skip]
+    pub const OCV_REMAP_F32_LINEAR_TRANSPARENT_DST_ZEROS: [f32; 64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 72.791664, 57.9375, 43.083332, 28.229168, 14.34375, 0.0, 0.0, 0.0, 74.229164, 59.375, 44.520836, 29.666668, 15.78125, 0.0, 0.0, 0.0, 75.666664, 60.8125, 45.958336, 31.104168, 17.21875, 0.0, 0.0, 0.0, 77.104164, 62.25, 47.395836, 32.541668, 18.65625, 0.0, 0.0, 0.0, 78.447914, 63.59375, 48.739582, 33.885418, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_F64_LINEAR_FRAC_CONSTANT: [f64; 64] = [23.53125, 73.15625, 63.79166666666667, 54.427083333333336, 45.0625, 35.697916666666664, 26.65625, 17.291666666666664, 24.34375, 73.96875, 64.60416666666667, 55.239583333333336, 45.875, 36.510416666666664, 27.46875, 18.104166666666664, 25.125, 74.75, 65.38541666666667, 56.02083333333334, 46.65625, 37.291666666666664, 28.249999999999996, 18.885416666666664, 25.9375, 75.5625, 66.19791666666667, 56.833333333333336, 47.46875, 38.104166666666664, 29.062499999999996, 19.697916666666664, 26.75, 76.375, 67.01041666666667, 57.64583333333334, 48.28125, 38.916666666666664, 29.875, 20.510416666666664, 27.53125, 77.15625, 67.79166666666667, 58.427083333333336, 49.0625, 39.697916666666664, 30.656249999999996, 21.291666666666664, 28.34375, 77.96875, 68.60416666666667, 59.239583333333336, 49.875, 40.510416666666664, 31.468749999999996, 22.104166666666664, 29.125, 78.75, 69.38541666666667, 60.02083333333334, 50.65625, 41.291666666666664, 32.25, 22.885416666666664];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_I16_LINEAR_FRAC_CONSTANT: [i16; 64] = [-6893, 12311, 8687, 5063, 1439, -2185, -5684, -9308, -6579, 12626, 9002, 5378, 1754, -1870, -5370, -8994, -6277, 12928, 9304, 5680, 2056, -1568, -5067, -8691, -5962, 13243, 9619, 5994, 2370, -1254, -4753, -8377, -5648, 13557, 9933, 6309, 2685, -939, -4438, -8062, -5345, 13859, 10235, 6611, 2987, -637, -4136, -7760, -5031, 14174, 10550, 6926, 3302, -322, -3822, -7446, -4729, 14476, 10852, 7228, 3604, -20, -3519, -7143];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_I16_LINEAR_OUT_REPLICATE: [i16; 64] = [-15226, -15226, -15226, 13799, 9800, 5801, 1802, -2197, -14839, -14839, -14839, 14186, 10187, 6188, 2189, -1810, -14452, -14452, -14452, 14573, 10574, 6575, 2576, -1423, -14065, -14065, -14065, 14960, 10961, 6962, 2963, -1036, -13678, -13678, -13678, 15347, 11348, 7349, 3350, -649, -13291, -13291, -13291, 15734, 11735, 7736, 3737, -262, -13291, -13291, -13291, 15734, 11735, 7736, 3737, -262, -13291, -13291, -13291, 15734, 11735, 7736, 3737, -262];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_TRANSPARENT_MAP_X: [f32; 64] = [-1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5, -1.5, -0.071428575, 1.3571428, 2.7857144, 4.214286, 5.642857, 7.071429, 8.5];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U16_LINEAR_FRAC_CONSTANT: [u16; 64] = [18143, 56403, 49183, 41963, 34743, 27523, 20552, 13332, 18769, 57030, 49810, 42590, 35370, 28150, 21178, 13958, 19371, 57632, 50412, 43192, 35972, 28752, 21781, 14561, 19998, 58259, 51039, 43818, 36598, 29378, 22407, 15187, 20624, 58885, 51665, 44445, 37225, 30005, 23034, 15814, 21227, 59487, 52267, 45047, 37827, 30607, 23636, 16416, 21853, 60114, 52894, 45674, 38454, 31234, 24262, 17042, 22455, 60716, 53496, 46276, 39056, 31836, 24865, 17645];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8C3_LINEAR_TRANSPARENT_DST_ZEROS: [u8; 126] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 218, 99, 60, 174, 223, 16, 129, 178, 227, 85, 134, 183, 0, 0, 0, 0, 0, 0, 0, 0, 0, 223, 104, 65, 178, 227, 20, 134, 183, 232, 89, 138, 187, 0, 0, 0, 0, 0, 0, 0, 0, 0, 227, 89, 69, 182, 219, 24, 138, 187, 236, 93, 142, 191, 0, 0, 0, 0, 0, 0, 0, 0, 0, 229, 22, 71, 185, 178, 27, 140, 189, 238, 96, 145, 194, 0, 0, 0];
+    #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_FRAC_CONSTANT: [u8; 64] = [71, 219, 191, 163, 135, 107, 80, 52, 73, 222, 194, 166, 138, 110, 82, 54, 75, 224, 196, 168, 140, 112, 85, 57, 78, 227, 199, 171, 142, 114, 87, 59, 80, 229, 201, 173, 145, 117, 90, 62, 83, 231, 203, 175, 147, 119, 92, 64, 85, 234, 206, 178, 150, 122, 94, 66, 87, 236, 208, 180, 152, 124, 97, 69];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_FRAC_REFLECT: [u8; 64] = [231, 6, 6, 231, 200, 169, 138, 107, 234, 9, 9, 234, 203, 172, 141, 110, 237, 12, 12, 237, 206, 175, 144, 113, 240, 15, 15, 240, 209, 178, 147, 116, 243, 18, 18, 243, 212, 181, 150, 119, 246, 21, 21, 246, 215, 184, 153, 122, 246, 21, 21, 246, 215, 184, 153, 122, 243, 18, 18, 243, 212, 181, 150, 119];
     #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_FRAC_REFLECT101: [u8; 64] = [71, 219, 191, 163, 135, 107, 80, 52, 73, 222, 194, 166, 138, 110, 82, 54, 75, 224, 196, 168, 140, 112, 85, 57, 78, 227, 199, 171, 142, 114, 87, 59, 80, 229, 201, 173, 145, 117, 90, 62, 83, 231, 203, 175, 147, 119, 92, 64, 85, 234, 206, 178, 150, 122, 94, 66, 87, 236, 208, 180, 152, 124, 97, 69];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_FRAC_REPLICATE: [u8; 64] = [71, 219, 191, 163, 135, 107, 80, 52, 73, 222, 194, 166, 138, 110, 82, 54, 75, 224, 196, 168, 140, 112, 85, 57, 78, 227, 199, 171, 142, 114, 87, 59, 80, 229, 201, 173, 145, 117, 90, 62, 83, 231, 203, 175, 147, 119, 92, 64, 85, 234, 206, 178, 150, 122, 94, 66, 87, 236, 208, 180, 152, 124, 97, 69];
+    #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_FRAC_WRAP: [u8; 64] = [76, 45, 6, 231, 200, 169, 138, 107, 79, 48, 9, 234, 203, 172, 141, 110, 82, 51, 12, 237, 206, 175, 144, 113, 85, 54, 15, 240, 209, 178, 147, 116, 88, 57, 18, 243, 212, 181, 150, 119, 91, 60, 21, 246, 215, 184, 153, 122, 70, 39, 0, 225, 194, 163, 132, 101, 73, 42, 3, 228, 197, 166, 135, 104];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_HALF_CONSTANT: [u8; 64] = [114, 211, 180, 149, 118, 87, 56, 25, 117, 214, 183, 152, 121, 90, 59, 26, 120, 217, 186, 155, 124, 93, 62, 28, 123, 220, 189, 158, 127, 96, 65, 29, 126, 223, 192, 161, 130, 99, 68, 31, 129, 226, 195, 164, 133, 102, 71, 32, 132, 229, 198, 167, 136, 105, 74, 34, 71, 120, 104, 89, 73, 58, 42, 22];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_OUT_CONSTANT: [u8; 64] = [9, 9, 6, 231, 200, 169, 138, 107, 9, 9, 9, 234, 203, 172, 141, 110, 9, 9, 12, 237, 206, 175, 144, 113, 9, 9, 15, 240, 209, 178, 147, 116, 9, 9, 18, 243, 212, 181, 150, 119, 9, 9, 21, 246, 215, 184, 153, 122, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_OUT_REFLECT101: [u8; 64] = [200, 231, 6, 231, 200, 169, 138, 107, 203, 234, 9, 234, 203, 172, 141, 110, 206, 237, 12, 237, 206, 175, 144, 113, 209, 240, 15, 240, 209, 178, 147, 116, 212, 243, 18, 243, 212, 181, 150, 119, 215, 246, 21, 246, 215, 184, 153, 122, 212, 243, 18, 243, 212, 181, 150, 119, 209, 240, 15, 240, 209, 178, 147, 116];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_LINEAR_OUT_REPLICATE: [u8; 64] = [6, 6, 6, 231, 200, 169, 138, 107, 9, 9, 9, 234, 203, 172, 141, 110, 12, 12, 12, 237, 206, 175, 144, 113, 15, 15, 15, 240, 209, 178, 147, 116, 18, 18, 18, 243, 212, 181, 150, 119, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_QUANT: [u8; 6] = [225, 224, 224, 224, 223, 179];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_QUANT_MAP_X: [f32; 6] = [1.015, 1.016, 1.03125, 1.046, 1.047, 2.5];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_SMALLER_MAPS_5X5: [u8; 25] = [71, 219, 191, 163, 135, 73, 222, 194, 166, 138, 75, 224, 196, 168, 140, 78, 227, 199, 171, 142, 80, 229, 201, 173, 145];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 218, 174, 129, 85, 43, 0, 0, 0, 223, 178, 134, 89, 47, 0, 0, 0, 227, 182, 138, 93, 52, 0, 0, 0, 231, 187, 142, 98, 56, 0, 0, 0, 235, 191, 146, 102, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_NEAREST_HALF_CONSTANT: [u8; 64] = [0, 194, 194, 132, 132, 70, 70, 9, 6, 200, 200, 138, 138, 76, 76, 9, 6, 200, 200, 138, 138, 76, 76, 9, 12, 206, 206, 144, 144, 82, 82, 9, 12, 206, 206, 144, 144, 82, 82, 9, 18, 212, 212, 150, 150, 88, 88, 9, 18, 212, 212, 150, 150, 88, 88, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     #[rustfmt::skip]
@@ -3443,6 +4050,8 @@ mod ocv {
     pub const OCV_REMAP_U8_NEAREST_OUT_REFLECT101: [u8; 64] = [200, 231, 6, 231, 200, 169, 138, 107, 203, 234, 9, 234, 203, 172, 141, 110, 206, 237, 12, 237, 206, 175, 144, 113, 209, 240, 15, 240, 209, 178, 147, 116, 212, 243, 18, 243, 212, 181, 150, 119, 215, 246, 21, 246, 215, 184, 153, 122, 212, 243, 18, 243, 212, 181, 150, 119, 209, 240, 15, 240, 209, 178, 147, 116];
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_NEAREST_OUT_REPLICATE: [u8; 64] = [6, 6, 6, 231, 200, 169, 138, 107, 9, 9, 9, 234, 203, 172, 141, 110, 12, 12, 12, 237, 206, 175, 144, 113, 15, 15, 15, 240, 209, 178, 147, 116, 18, 18, 18, 243, 212, 181, 150, 119, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122, 21, 21, 21, 246, 215, 184, 153, 122];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_NEAREST_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 163, 132, 70, 39, 0, 0, 3, 228, 166, 135, 73, 42, 0, 0, 9, 234, 172, 141, 79, 48, 0, 0, 12, 237, 175, 144, 82, 51, 0, 0, 18, 243, 181, 150, 88, 57, 0, 0, 21, 246, 184, 153, 91, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
     pub const OCV_RESIZE_F32C4_DIV7_6X10_TO_5X3_IS_AREA: [f32; 60] = [16.285713, 5.0, 12.0, 19.0, 25.714285, 32.714287, 3.142857, 10.142858, 16.857143, 23.857143, 30.857143, 19.571428, 8.0, 15.0, 22.0, 29.0, 17.428572, 6.142857, 13.142858, 20.142857, 17.142857, 5.8571424, 12.857142, 19.857143, 26.571428, 33.571426, 4.0, 11.0, 17.714287, 24.714285, 31.714285, 11.285714, 8.857142, 15.857143, 22.857143, 29.857143, 18.285713, 7.0, 14.0, 21.0, 18.0, 6.714286, 13.714286, 20.714285, 27.428572, 25.285713, 4.8571424, 11.857142, 18.571428, 25.571428, 32.571426, 3.0, 9.714286, 16.714287, 23.714285, 30.714285, 19.142857, 7.8571424, 14.857143, 21.857143];
     #[rustfmt::skip]
@@ -3530,17 +4139,49 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_THRESHOLD_U8_TRUNC_T127_5_M200_1: [u8; 64] = [0, 127, 127, 127, 127, 101, 70, 39, 3, 127, 127, 127, 127, 104, 73, 42, 6, 127, 127, 127, 127, 107, 76, 45, 9, 127, 127, 127, 127, 110, 79, 48, 12, 127, 127, 127, 127, 113, 82, 51, 15, 127, 127, 127, 127, 116, 85, 54, 18, 127, 127, 127, 127, 119, 88, 57, 21, 127, 127, 127, 127, 122, 91, 60];
     #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_F32_PERSP_LINEAR_CONSTANT: [f32; 64] = [73.6875, 129.19727, 100.59082, 75.28418, 53.458984, 34.963867, 20.43457, 10.025391, 86.71875, 217.5625, 186.46875, 155.375, 122.25, 88.25, 52.3125, 15.911133, 69.09375, 223.9375, 192.9375, 160.96875, 127.9375, 94.03125, 58.09375, 17.882812, 51.46875, 230.5, 199.5, 167.53125, 134.6875, 99.8125, 64.0625, 20.126953, 27.0, 237.0625, 206.15625, 174.28125, 140.46875, 105.78125, 70.03125, 24.017578, 16.11914, 227.71875, 212.90625, 181.125, 147.40625, 111.75, 75.125, 26.964844, 18.57129, 203.34375, 219.65625, 181.34668, 135.0, 94.25391, 58.04883, 21.301758, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_I16_PERSP_LINEAR_CONSTANT: [i16; 64] = [-933, 6691, 3928, 1590, -298, -1757, -2705, -384, -4813, 12066, 8054, 4043, -230, -4616, -9252, -2362, -7087, 12888, 8889, 4765, 504, -3870, -8506, -2571, -9361, 13734, 9736, 5612, 1375, -3124, -7736, -2745, -12517, 14581, 10594, 6482, 2120, -2354, -6966, -3170, -12994, 13376, 11465, 7365, 3015, -1584, -6309, -3253, -11287, 10231, 12336, 7857, 3269, -597, -3877, -1999, -9, -9, -9, -9, -9, -9, -9, -9];
+    #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_LINEAR_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_NEAREST_REPLICATE: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_CONSTANT: [u8; 64] = [74, 129, 101, 75, 53, 35, 20, 10, 87, 218, 186, 155, 122, 88, 52, 16, 69, 224, 193, 161, 128, 94, 58, 18, 51, 231, 200, 168, 135, 100, 64, 20, 27, 237, 206, 174, 140, 106, 70, 24, 16, 228, 213, 181, 147, 112, 75, 27, 19, 203, 220, 181, 135, 94, 58, 21, 9, 9, 9, 9, 9, 9, 9, 9];
     #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_DSIZE_6X5: [u8; 30] = [74, 129, 101, 75, 53, 35, 87, 218, 186, 155, 122, 88, 69, 224, 193, 161, 128, 94, 51, 231, 200, 168, 135, 100, 27, 237, 206, 174, 140, 106];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_INVERSE_MAP: [u8; 64] = [5, 135, 207, 175, 145, 117, 89, 62, 6, 158, 206, 175, 147, 118, 89, 63, 7, 182, 207, 176, 147, 118, 91, 65, 9, 199, 207, 176, 147, 119, 92, 66, 11, 222, 207, 177, 148, 120, 93, 67, 14, 238, 207, 177, 148, 121, 94, 68, 37, 237, 207, 178, 150, 122, 95, 70, 61, 237, 207, 178, 150, 122, 96, 71];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_REPLICATE: [u8; 64] = [113, 211, 181, 150, 118, 85, 50, 39, 87, 218, 186, 155, 122, 88, 52, 41, 69, 224, 193, 161, 128, 94, 58, 45, 51, 231, 200, 168, 135, 100, 64, 49, 27, 237, 206, 174, 140, 106, 70, 53, 17, 228, 213, 181, 147, 112, 75, 57, 20, 203, 220, 187, 153, 118, 80, 60, 21, 183, 223, 190, 156, 120, 82, 60];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 87, 218, 186, 155, 122, 88, 52, 41, 69, 224, 193, 161, 128, 94, 58, 45, 51, 231, 200, 168, 135, 100, 64, 49, 27, 237, 206, 174, 140, 106, 70, 53, 0, 228, 213, 181, 147, 112, 75, 57, 0, 203, 220, 187, 153, 118, 80, 60, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_CONSTANT: [u8; 64] = [0, 225, 194, 9, 9, 9, 9, 9, 3, 228, 197, 166, 135, 104, 42, 9, 6, 231, 200, 169, 138, 107, 45, 9, 9, 234, 203, 172, 141, 110, 48, 9, 12, 237, 206, 175, 144, 113, 85, 9, 18, 243, 212, 181, 150, 119, 88, 9, 21, 246, 215, 184, 153, 122, 91, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_REPLICATE: [u8; 64] = [0, 225, 194, 163, 132, 70, 39, 39, 3, 228, 197, 166, 135, 104, 42, 42, 6, 231, 200, 169, 138, 107, 45, 45, 9, 234, 203, 172, 141, 110, 48, 48, 12, 237, 206, 175, 144, 113, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 225, 194, 0, 0, 0, 0, 0, 3, 228, 197, 166, 135, 104, 42, 0, 6, 231, 200, 169, 138, 107, 45, 0, 9, 234, 203, 172, 141, 110, 48, 0, 12, 237, 206, 175, 144, 113, 85, 0, 18, 243, 212, 181, 150, 119, 88, 0, 21, 246, 215, 184, 153, 122, 91, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_SHIFT_LINEAR_CONSTANT: [u8; 64] = [6, 87, 159, 136, 113, 90, 66, 43, 6, 115, 212, 181, 150, 119, 88, 57, 7, 118, 215, 184, 153, 122, 91, 60, 9, 121, 218, 187, 156, 125, 94, 63, 10, 124, 221, 190, 159, 128, 97, 66, 12, 127, 224, 193, 162, 131, 100, 69, 13, 130, 227, 196, 165, 134, 103, 72, 15, 133, 230, 199, 168, 137, 106, 75];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_SHIFT_LINEAR_REPLICATE: [u8; 64] = [0, 113, 210, 179, 148, 117, 86, 55, 2, 115, 212, 181, 150, 119, 88, 57, 5, 118, 215, 184, 153, 122, 91, 60, 8, 121, 218, 187, 156, 125, 94, 63, 11, 124, 221, 190, 159, 128, 97, 66, 14, 127, 224, 193, 162, 131, 100, 69, 17, 130, 227, 196, 165, 134, 103, 72, 20, 133, 230, 199, 168, 137, 106, 75];
+    #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_SHIFT_NEAREST_CONSTANT: [u8; 64] = [0, 0, 194, 194, 132, 132, 70, 70, 3, 3, 197, 197, 135, 135, 73, 73, 6, 6, 200, 200, 138, 138, 76, 76, 9, 9, 203, 203, 141, 141, 79, 79, 12, 12, 206, 206, 144, 144, 82, 82, 15, 15, 209, 209, 147, 147, 85, 85, 18, 18, 212, 212, 150, 150, 88, 88, 21, 21, 215, 215, 153, 153, 91, 91];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_CONSTANT_9: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_REPLICATE: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_W0_LINEAR_CONSTANT: [u8; 64] = [0, 194, 194, 194, 194, 194, 194, 194, 0, 200, 197, 196, 196, 195, 195, 195, 0, 206, 200, 198, 197, 196, 196, 196, 0, 212, 203, 200, 199, 198, 197, 197, 0, 9, 206, 202, 200, 199, 198, 197, 0, 9, 209, 204, 202, 200, 199, 198, 0, 9, 212, 206, 203, 201, 200, 199, 0, 9, 215, 208, 205, 202, 201, 200];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_ZOOM_LINEAR_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 143, 200, 161, 122, 84, 45, 0, 0, 146, 204, 165, 126, 87, 49, 0, 0, 150, 207, 169, 130, 91, 52, 0, 0, 154, 211, 172, 134, 95, 56, 0, 0, 158, 215, 176, 137, 99, 60, 0, 0, 161, 219, 180, 141, 102, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_ZOOM_NEAREST_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 228, 197, 166, 135, 73, 42, 0, 0, 231, 200, 169, 138, 76, 45, 0, 0, 234, 203, 172, 141, 79, 48, 0, 0, 237, 206, 175, 144, 82, 51, 0, 0, 243, 212, 181, 150, 88, 57, 0, 0, 246, 215, 184, 153, 91, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_ZOOM_M: [f64; 9] = [0.8, 0.0, 1.5, 0.0, 0.8, -0.5, 0.0, 0.0, 1.0];
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3872,14 +4513,9 @@ fn reference_image_threshold_matches_opencv() {
     );
 }
 
-/// The simd build already matches. Without simd, purecv's u8 linear warp is not OpenCV's
-/// fixed-point one (#237, PR 2 of #268), so the test is ignored only there: a plain
-/// `#[ignore]` would make `parity_xfail.py --features simd` report it as passing.
+/// u8 linear warp by (0.5, 0.25) with a replicate border: OpenCV's fixed-point coordinates
+/// and weights (#237). It matches in every build: the scalar and simd builds share one path.
 #[test]
-#[cfg_attr(
-    not(feature = "simd"),
-    ignore = "diverges from OpenCV 4.10.0, see #237"
-)]
 fn reference_image_warp_perspective_translation_matches_opencv() {
     let img = reference_image();
     let m = m3([1.0, 0.0, 0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0]);
