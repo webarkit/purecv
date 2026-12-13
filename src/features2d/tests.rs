@@ -41,7 +41,8 @@ use crate::core::error::PureCvError;
 use crate::core::types::{BorderTypes, Point2f};
 use crate::core::Matrix;
 use crate::features2d::orb::{
-    compute_orientation, harris_at, level_scale, precompute_umax, PYRAMID_BUILDS,
+    compute_orientation, harris_at, level_scale, precompute_umax, resize_bilinear_legacy,
+    PYRAMID_BUILDS,
 };
 use crate::features2d::KeyPoint;
 use crate::features2d::{
@@ -1173,5 +1174,89 @@ fn test_fast_keeps_last_candidate_of_each_row() {
             detected, expected,
             "nonmax={nonmax}: detected keypoints do not match the expected dot coordinates"
         );
+    }
+}
+
+/// dev's `imgproc::resize` (before #236), kept verbatim as the reference for
+/// `resize_bilinear_legacy`: ORB keeps this arithmetic until #193.
+fn dev_resize_reference(src: &Matrix<u8>, dst_size: crate::core::types::Size<usize>) -> Matrix<u8> {
+    let mut dst = Matrix::<u8>::new(dst_size.height, dst_size.width, src.channels);
+    let scale_x = src.cols as f64 / dst_size.width as f64;
+    let scale_y = src.rows as f64 / dst_size.height as f64;
+    let channels = src.channels;
+    let src_cols = src.cols;
+    let src_rows = src.rows;
+    let src_data = &src.data;
+    dst.data
+        .chunks_exact_mut(dst_size.width * channels)
+        .enumerate()
+        .for_each(|(y, row_dst)| {
+            let src_y = (y as f64 + 0.5) * scale_y - 0.5;
+            let src_y_floor = src_y.floor() as i32;
+            let y0 = src_y_floor.clamp(0, src_rows as i32 - 1) as usize;
+            let y1 = (src_y_floor + 1).clamp(0, src_rows as i32 - 1) as usize;
+            let dy = src_y - src_y_floor as f64;
+
+            for x in 0..dst_size.width {
+                let src_x = (x as f64 + 0.5) * scale_x - 0.5;
+                let src_x_floor = src_x.floor() as i32;
+                let x0 = src_x_floor.clamp(0, src_cols as i32 - 1) as usize;
+                let x1 = (src_x_floor + 1).clamp(0, src_cols as i32 - 1) as usize;
+                let dx = src_x - src_x_floor as f64;
+
+                for c in 0..channels {
+                    let val00 = src_data[y0 * src_cols * channels + x0 * channels + c] as f64;
+                    let val10 = src_data[y0 * src_cols * channels + x1 * channels + c] as f64;
+                    let val01 = src_data[y1 * src_cols * channels + x0 * channels + c] as f64;
+                    let val11 = src_data[y1 * src_cols * channels + x1 * channels + c] as f64;
+
+                    let interpolated = (1.0 - dx) * (1.0 - dy) * val00
+                        + dx * (1.0 - dy) * val10
+                        + (1.0 - dx) * dy * val01
+                        + dx * dy * val11;
+
+                    row_dst[x * channels + c] = interpolated.round() as u8;
+                }
+            }
+        });
+    dst
+}
+
+/// D4 of #268: ORB's pyramid keeps dev's resize arithmetic until #193. The private helper must
+/// equal dev's `resize` on seeded random images, 1 and 3 channels, including the ORB level
+/// sizes of a 240x320 image (scale factor 1.2, 8 levels).
+#[cfg_attr(miri, ignore)]
+#[test]
+fn resize_bilinear_legacy_equals_dev_resize() {
+    use crate::core::types::Size;
+    let mut rng = Lcg(0x5eed_0236);
+    let mut cases: Vec<((usize, usize), (usize, usize))> = vec![
+        ((8, 8), (5, 5)),
+        ((8, 8), (4, 4)),
+        ((5, 7), (11, 13)),
+        ((37, 53), (17, 29)),
+        ((64, 48), (100, 75)),
+    ];
+    // ORB level sizes: each level is resized from the previous one.
+    let (mut rows, mut cols) = (240usize, 320usize);
+    for level in 1..8 {
+        let inv = 1.0 / level_scale(1.2, level);
+        let next = (
+            (240.0f32 * inv).round() as usize,
+            (320.0f32 * inv).round() as usize,
+        );
+        cases.push(((rows, cols), next));
+        (rows, cols) = next;
+    }
+    for &((r, c), (dr, dc)) in &cases {
+        for channels in [1usize, 3] {
+            let data = (0..r * c * channels)
+                .map(|_| rng.below(256) as u8)
+                .collect();
+            let src = Matrix::from_vec(r, c, channels, data);
+            let want = dev_resize_reference(&src, Size::new(dc, dr));
+            let got = resize_bilinear_legacy(&src, Size::new(dc, dr)).unwrap();
+            assert_eq!(got.data, want.data, "{r}x{c}x{channels} -> {dr}x{dc}");
+        }
     }
 }

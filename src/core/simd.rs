@@ -52,8 +52,6 @@
 //! WASM `simd128`). No target-specific `#[cfg(target_arch)]` is needed —
 //! the same source compiles for native and `wasm32` targets.
 
-use crate::core::types::{BorderTypes, Scalar};
-
 // ---------------------------------------------------------------------------
 //  SimdElement trait — compile-time type routing (always available)
 // ---------------------------------------------------------------------------
@@ -189,19 +187,6 @@ pub trait SimdElement: Copy + Send + Sync + 'static {
         false
     }
 
-    // -- Pyramid kernels (5-tap Gaussian) --
-
-    /// Horizontal pass: dst[i] = sum(src[i - 2*stride .. i + 2*stride] * [1, 4, 6, 4, 1])
-    fn simd_gaussian_5tap_h(_dst: &mut [f64], _src: &[Self], _stride: usize) -> bool {
-        false
-    }
-
-    /// Vertical pass: dst[i] = sum(rows[k][i] * GAUSS5[k]) / 256
-    /// Input is 5 rows of intermediate f64, output is final T.
-    fn simd_gaussian_5tap_v(_dst: &mut [Self], _rows: &[&[f64]]) -> bool {
-        false
-    }
-
     // -- Morphology kernels (Row-wise min/max) --
 
     /// Horizontal pass: dst[i] = min/max(src[i-ksize/2..i+ksize/2])
@@ -211,38 +196,6 @@ pub trait SimdElement: Copy + Send + Sync + 'static {
 
     /// Vertical pass: dst[i] = min/max of rows[0..ksize][i]
     fn simd_min_max_col(_dst: &mut [Self], _rows: &[&[Self]], _is_erode: bool) -> bool {
-        false
-    }
-
-    /// Remap a row with bilinear interpolation.
-    #[allow(clippy::too_many_arguments)]
-    fn simd_remap_bilinear_row(
-        _dst_row: &mut [Self],
-        _src: &[Self],
-        _src_cols: usize,
-        _src_rows: usize,
-        _channels: usize,
-        _map1_row: &[f32],
-        _map2_row: &[f32],
-        _border_mode: BorderTypes,
-        _border_value: Scalar<Self>,
-    ) -> bool {
-        false
-    }
-
-    /// Remap a row with nearest neighbor interpolation.
-    #[allow(clippy::too_many_arguments)]
-    fn simd_remap_nearest_row(
-        _dst_row: &mut [Self],
-        _src: &[Self],
-        _src_cols: usize,
-        _src_rows: usize,
-        _channels: usize,
-        _map1_row: &[f32],
-        _map2_row: &[f32],
-        _border_mode: BorderTypes,
-        _border_value: Scalar<Self>,
-    ) -> bool {
         false
     }
 }
@@ -275,8 +228,6 @@ impl SimdElement for u64 {}
 #[cfg(feature = "simd")]
 mod simd_impls {
     use super::SimdElement;
-    use crate::core::types::{BorderTypes, Scalar};
-    use crate::core::utils::border_interpolate;
     use pulp::Arch;
 
     // -----------------------------------------------------------------------
@@ -493,41 +444,6 @@ mod simd_impls {
             true
         }
 
-        fn simd_gaussian_5tap_h(dst: &mut [f64], src: &[Self], stride: usize) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let s1 = stride;
-                let s2 = stride * 2;
-                let s3 = stride * 3;
-                let s4 = stride * 4;
-                for i in 0..dst.len() {
-                    let v0 = src[i] as f64;
-                    let v1 = src[i + s1] as f64;
-                    let v2 = src[i + s2] as f64;
-                    let v3 = src[i + s3] as f64;
-                    let v4 = src[i + s4] as f64;
-                    dst[i] = v0 + v1 * 4.0 + v2 * 6.0 + v3 * 4.0 + v4;
-                }
-            });
-            true
-        }
-
-        fn simd_gaussian_5tap_v(dst: &mut [Self], rows: &[&[f64]]) -> bool {
-            let arch = pulp::Arch::new();
-            let r0 = rows[0];
-            let r1 = rows[1];
-            let r2 = rows[2];
-            let r3 = rows[3];
-            let r4 = rows[4];
-            arch.dispatch(|| {
-                for i in 0..dst.len() {
-                    let sum = r0[i] + r1[i] * 4.0 + r2[i] * 6.0 + r3[i] * 4.0 + r4[i];
-                    dst[i] = (sum / 256.0).round() as f32;
-                }
-            });
-            true
-        }
-
         fn simd_row_min_max(dst: &mut [Self], src: &[Self], ksize: usize, is_erode: bool) -> bool {
             let arch = pulp::Arch::new();
             arch.dispatch(|| {
@@ -565,123 +481,6 @@ mod simd_impls {
                         }
                     }
                     dst[i] = acc;
-                }
-            });
-            true
-        }
-
-        fn simd_remap_bilinear_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col];
-                    let y = map2_row[col];
-
-                    let x1 = x.floor() as i32;
-                    let y1 = y.floor() as i32;
-                    let x2 = x1 + 1;
-                    let y2 = y1 + 1;
-
-                    let wx = x - x.floor();
-                    let wy = y - y.floor();
-
-                    let w00 = (1.0 - wx) * (1.0 - wy);
-                    let w10 = wx * (1.0 - wy);
-                    let w01 = (1.0 - wx) * wy;
-                    let w11 = wx * wy;
-
-                    let dst_idx = col * channels;
-
-                    if x1 >= 0 && x2 < src_cols as i32 && y1 >= 0 && y2 < src_rows as i32 {
-                        let idx00 = (y1 as usize * src_cols + x1 as usize) * channels;
-                        let idx10 = (y1 as usize * src_cols + x2 as usize) * channels;
-                        let idx01 = (y2 as usize * src_cols + x1 as usize) * channels;
-                        let idx11 = (y2 as usize * src_cols + x2 as usize) * channels;
-
-                        for c in 0..channels {
-                            let v00 = src[idx00 + c];
-                            let v10 = src[idx10 + c];
-                            let v01 = src[idx01 + c];
-                            let v11 = src[idx11 + c];
-                            dst_row[dst_idx + c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                        }
-                    } else {
-                        for c in 0..channels {
-                            let get_pixel = |ix: i32, iy: i32| -> f32 {
-                                let ix_interp =
-                                    border_interpolate(ix, src_cols as i32, border_mode);
-                                let iy_interp =
-                                    border_interpolate(iy, src_rows as i32, border_mode);
-                                if ix_interp >= 0 && iy_interp >= 0 {
-                                    src[(iy_interp as usize * src_cols + ix_interp as usize)
-                                        * channels
-                                        + c]
-                                } else {
-                                    border_value.v[c]
-                                }
-                            };
-
-                            let v00 = get_pixel(x1, y1);
-                            let v10 = get_pixel(x2, y1);
-                            let v01 = get_pixel(x1, y2);
-                            let v11 = get_pixel(x2, y2);
-                            dst_row[dst_idx + c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                        }
-                    }
-                }
-            });
-            true
-        }
-
-        fn simd_remap_nearest_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col];
-                    let y = map2_row[col];
-                    let ix = x.round() as i32;
-                    let iy = y.round() as i32;
-                    let dst_idx = col * channels;
-
-                    if ix >= 0 && ix < src_cols as i32 && iy >= 0 && iy < src_rows as i32 {
-                        let src_idx = (iy as usize * src_cols + ix as usize) * channels;
-                        dst_row[dst_idx..dst_idx + channels]
-                            .copy_from_slice(&src[src_idx..src_idx + channels]);
-                    } else {
-                        let ix_interp = border_interpolate(ix, src_cols as i32, border_mode);
-                        let iy_interp = border_interpolate(iy, src_rows as i32, border_mode);
-                        if ix_interp >= 0 && iy_interp >= 0 {
-                            let src_idx =
-                                (iy_interp as usize * src_cols + ix_interp as usize) * channels;
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&src[src_idx..src_idx + channels]);
-                        } else {
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&border_value.v[..channels]);
-                        }
-                    }
                 }
             });
             true
@@ -901,41 +700,6 @@ mod simd_impls {
             true
         }
 
-        fn simd_gaussian_5tap_h(dst: &mut [f64], src: &[Self], stride: usize) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let s1 = stride;
-                let s2 = stride * 2;
-                let s3 = stride * 3;
-                let s4 = stride * 4;
-                for i in 0..dst.len() {
-                    let v0 = src[i];
-                    let v1 = src[i + s1];
-                    let v2 = src[i + s2];
-                    let v3 = src[i + s3];
-                    let v4 = src[i + s4];
-                    dst[i] = v0 + v1 * 4.0 + v2 * 6.0 + v3 * 4.0 + v4;
-                }
-            });
-            true
-        }
-
-        fn simd_gaussian_5tap_v(dst: &mut [Self], rows: &[&[f64]]) -> bool {
-            let arch = pulp::Arch::new();
-            let r0 = rows[0];
-            let r1 = rows[1];
-            let r2 = rows[2];
-            let r3 = rows[3];
-            let r4 = rows[4];
-            arch.dispatch(|| {
-                for i in 0..dst.len() {
-                    let sum = r0[i] + r1[i] * 4.0 + r2[i] * 6.0 + r3[i] * 4.0 + r4[i];
-                    dst[i] = (sum / 256.0).round();
-                }
-            });
-            true
-        }
-
         fn simd_row_min_max(dst: &mut [Self], src: &[Self], ksize: usize, is_erode: bool) -> bool {
             let arch = pulp::Arch::new();
             arch.dispatch(|| {
@@ -973,123 +737,6 @@ mod simd_impls {
                         }
                     }
                     dst[i] = acc;
-                }
-            });
-            true
-        }
-
-        fn simd_remap_bilinear_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col] as f64;
-                    let y = map2_row[col] as f64;
-
-                    let x1 = x.floor() as i32;
-                    let y1 = y.floor() as i32;
-                    let x2 = x1 + 1;
-                    let y2 = y1 + 1;
-
-                    let wx = x - x.floor();
-                    let wy = y - y.floor();
-
-                    let w00 = (1.0 - wx) * (1.0 - wy);
-                    let w10 = wx * (1.0 - wy);
-                    let w01 = (1.0 - wx) * wy;
-                    let w11 = wx * wy;
-
-                    let dst_idx = col * channels;
-
-                    if x1 >= 0 && x2 < src_cols as i32 && y1 >= 0 && y2 < src_rows as i32 {
-                        let idx00 = (y1 as usize * src_cols + x1 as usize) * channels;
-                        let idx10 = (y1 as usize * src_cols + x2 as usize) * channels;
-                        let idx01 = (y2 as usize * src_cols + x1 as usize) * channels;
-                        let idx11 = (y2 as usize * src_cols + x2 as usize) * channels;
-
-                        for c in 0..channels {
-                            let v00 = src[idx00 + c];
-                            let v10 = src[idx10 + c];
-                            let v01 = src[idx01 + c];
-                            let v11 = src[idx11 + c];
-                            dst_row[dst_idx + c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                        }
-                    } else {
-                        for c in 0..channels {
-                            let get_pixel = |ix: i32, iy: i32| -> f64 {
-                                let ix_interp =
-                                    border_interpolate(ix, src_cols as i32, border_mode);
-                                let iy_interp =
-                                    border_interpolate(iy, src_rows as i32, border_mode);
-                                if ix_interp >= 0 && iy_interp >= 0 {
-                                    src[(iy_interp as usize * src_cols + ix_interp as usize)
-                                        * channels
-                                        + c]
-                                } else {
-                                    border_value.v[c]
-                                }
-                            };
-
-                            let v00 = get_pixel(x1, y1);
-                            let v10 = get_pixel(x2, y1);
-                            let v01 = get_pixel(x1, y2);
-                            let v11 = get_pixel(x2, y2);
-                            dst_row[dst_idx + c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                        }
-                    }
-                }
-            });
-            true
-        }
-
-        fn simd_remap_nearest_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col];
-                    let y = map2_row[col];
-                    let ix = x.round() as i32;
-                    let iy = y.round() as i32;
-                    let dst_idx = col * channels;
-
-                    if ix >= 0 && ix < src_cols as i32 && iy >= 0 && iy < src_rows as i32 {
-                        let src_idx = (iy as usize * src_cols + ix as usize) * channels;
-                        dst_row[dst_idx..dst_idx + channels]
-                            .copy_from_slice(&src[src_idx..src_idx + channels]);
-                    } else {
-                        let ix_interp = border_interpolate(ix, src_cols as i32, border_mode);
-                        let iy_interp = border_interpolate(iy, src_rows as i32, border_mode);
-                        if ix_interp >= 0 && iy_interp >= 0 {
-                            let src_idx =
-                                (iy_interp as usize * src_cols + ix_interp as usize) * channels;
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&src[src_idx..src_idx + channels]);
-                        } else {
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&border_value.v[..channels]);
-                        }
-                    }
                 }
             });
             true
@@ -1256,41 +903,6 @@ mod simd_impls {
             true
         }
 
-        fn simd_gaussian_5tap_h(dst: &mut [f64], src: &[Self], stride: usize) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let s1 = stride;
-                let s2 = stride * 2;
-                let s3 = stride * 3;
-                let s4 = stride * 4;
-                for i in 0..dst.len() {
-                    let v0 = src[i] as f64;
-                    let v1 = src[i + s1] as f64;
-                    let v2 = src[i + s2] as f64;
-                    let v3 = src[i + s3] as f64;
-                    let v4 = src[i + s4] as f64;
-                    dst[i] = v0 + v1 * 4.0 + v2 * 6.0 + v3 * 4.0 + v4;
-                }
-            });
-            true
-        }
-
-        fn simd_gaussian_5tap_v(dst: &mut [Self], rows: &[&[f64]]) -> bool {
-            let arch = pulp::Arch::new();
-            let r0 = rows[0];
-            let r1 = rows[1];
-            let r2 = rows[2];
-            let r3 = rows[3];
-            let r4 = rows[4];
-            arch.dispatch(|| {
-                for i in 0..dst.len() {
-                    let sum = r0[i] + r1[i] * 4.0 + r2[i] * 6.0 + r3[i] * 4.0 + r4[i];
-                    dst[i] = (sum / 256.0).round() as u8;
-                }
-            });
-            true
-        }
-
         fn simd_row_min_max(dst: &mut [Self], src: &[Self], ksize: usize, is_erode: bool) -> bool {
             let arch = pulp::Arch::new();
             arch.dispatch(|| {
@@ -1328,125 +940,6 @@ mod simd_impls {
                         }
                     }
                     dst[i] = acc;
-                }
-            });
-            true
-        }
-
-        fn simd_remap_bilinear_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col];
-                    let y = map2_row[col];
-
-                    let x1 = x.floor() as i32;
-                    let y1 = y.floor() as i32;
-                    let x2 = x1 + 1;
-                    let y2 = y1 + 1;
-
-                    let wx = x - x.floor();
-                    let wy = y - y.floor();
-
-                    let w00 = (1.0 - wx) * (1.0 - wy);
-                    let w10 = wx * (1.0 - wy);
-                    let w01 = (1.0 - wx) * wy;
-                    let w11 = wx * wy;
-
-                    let dst_idx = col * channels;
-
-                    if x1 >= 0 && x2 < src_cols as i32 && y1 >= 0 && y2 < src_rows as i32 {
-                        let idx00 = (y1 as usize * src_cols + x1 as usize) * channels;
-                        let idx10 = (y1 as usize * src_cols + x2 as usize) * channels;
-                        let idx01 = (y2 as usize * src_cols + x1 as usize) * channels;
-                        let idx11 = (y2 as usize * src_cols + x2 as usize) * channels;
-
-                        for c in 0..channels {
-                            let v00 = src[idx00 + c] as f32;
-                            let v10 = src[idx10 + c] as f32;
-                            let v01 = src[idx01 + c] as f32;
-                            let v11 = src[idx11 + c] as f32;
-                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                            dst_row[dst_idx + c] = val.clamp(0.0, 255.0).round() as u8;
-                        }
-                    } else {
-                        for c in 0..channels {
-                            let get_pixel = |ix: i32, iy: i32| -> f32 {
-                                let ix_interp =
-                                    border_interpolate(ix, src_cols as i32, border_mode);
-                                let iy_interp =
-                                    border_interpolate(iy, src_rows as i32, border_mode);
-                                if ix_interp >= 0 && iy_interp >= 0 {
-                                    src[(iy_interp as usize * src_cols + ix_interp as usize)
-                                        * channels
-                                        + c] as f32
-                                } else {
-                                    border_value.v[c] as f32
-                                }
-                            };
-
-                            let v00 = get_pixel(x1, y1);
-                            let v10 = get_pixel(x2, y1);
-                            let v01 = get_pixel(x1, y2);
-                            let v11 = get_pixel(x2, y2);
-                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                            dst_row[dst_idx + c] = val.clamp(0.0, 255.0).round() as u8;
-                        }
-                    }
-                }
-            });
-            true
-        }
-
-        fn simd_remap_nearest_row(
-            dst_row: &mut [Self],
-            src: &[Self],
-            src_cols: usize,
-            src_rows: usize,
-            channels: usize,
-            map1_row: &[f32],
-            map2_row: &[f32],
-            border_mode: BorderTypes,
-            border_value: Scalar<Self>,
-        ) -> bool {
-            let arch = pulp::Arch::new();
-            arch.dispatch(|| {
-                let dst_cols = dst_row.len() / channels;
-                for col in 0..dst_cols {
-                    let x = map1_row[col];
-                    let y = map2_row[col];
-                    let ix = x.round() as i32;
-                    let iy = y.round() as i32;
-                    let dst_idx = col * channels;
-
-                    if ix >= 0 && ix < src_cols as i32 && iy >= 0 && iy < src_rows as i32 {
-                        let src_idx = (iy as usize * src_cols + ix as usize) * channels;
-                        dst_row[dst_idx..dst_idx + channels]
-                            .copy_from_slice(&src[src_idx..src_idx + channels]);
-                    } else {
-                        let ix_interp = border_interpolate(ix, src_cols as i32, border_mode);
-                        let iy_interp = border_interpolate(iy, src_rows as i32, border_mode);
-                        if ix_interp >= 0 && iy_interp >= 0 {
-                            let src_idx =
-                                (iy_interp as usize * src_cols + ix_interp as usize) * channels;
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&src[src_idx..src_idx + channels]);
-                        } else {
-                            dst_row[dst_idx..dst_idx + channels]
-                                .copy_from_slice(&border_value.v[..channels]);
-                        }
-                    }
                 }
             });
             true

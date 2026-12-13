@@ -1548,6 +1548,80 @@ mod imgproc_tests {
     }
 
     #[test]
+    fn test_warp_perspective_zero_and_negative_dsize() {
+        let src = Matrix::from_vec(2, 2, 1, vec![10u8, 20, 30, 40]);
+        let m = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            for (w, h) in [(0, 3), (3, 0), (0, 0)] {
+                let dst = warp_perspective(
+                    &src,
+                    &m,
+                    Size2i::new(w, h),
+                    interp,
+                    BorderTypes::Constant,
+                    Scalar::all(0u8),
+                )
+                .unwrap();
+                assert_eq!((dst.cols, dst.rows), (w as usize, h as usize));
+                assert!(dst.data.is_empty());
+            }
+            let neg = warp_perspective(
+                &src,
+                &m,
+                Size2i::new(-1, 2),
+                interp,
+                BorderTypes::Constant,
+                Scalar::all(0u8),
+            );
+            assert!(matches!(neg, Err(PureCvError::InvalidInput(_))));
+        }
+    }
+
+    /// The border value of channel `k` is `v[k % 4]`, as OpenCV's `borderValue[k & 3]`.
+    #[test]
+    fn test_remap_more_than_four_channels_constant_border() {
+        let src = Matrix::<u8>::new(2, 2, 5);
+        let map = Matrix::from_vec(1, 1, 1, vec![-5.0f32]);
+        let bv = Scalar::new(1u8, 2, 3, 4);
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            let dst = remap(&src, &map, &map, interp, BorderTypes::Constant, bv).unwrap();
+            assert_eq!(dst.data, vec![1, 2, 3, 4, 1]);
+        }
+    }
+
+    /// Nearest with an empty source reads only the border value (Linear is rejected).
+    #[test]
+    fn test_remap_empty_source() {
+        let src = Matrix::<u8>::new(0, 0, 1);
+        let map = Matrix::from_vec(1, 2, 1, vec![-1.0f32, 3.0]);
+        for border in [
+            BorderTypes::Constant,
+            BorderTypes::Replicate,
+            BorderTypes::Reflect101,
+        ] {
+            let dst = remap(
+                &src,
+                &map,
+                &map,
+                InterpolationFlags::Nearest,
+                border,
+                Scalar::all(7u8),
+            )
+            .unwrap();
+            assert_eq!(dst.data, vec![7, 7], "{border:?}");
+        }
+        let linear = remap(
+            &src,
+            &map,
+            &map,
+            InterpolationFlags::Linear,
+            BorderTypes::Constant,
+            Scalar::all(7u8),
+        );
+        assert!(matches!(linear, Err(PureCvError::InvalidInput(_))));
+    }
+
+    #[test]
     fn test_compare_hist_simd_coverage() {
         let mut h1 = Matrix::<f32>::new(1, 10, 1);
         let mut h2 = Matrix::<f32>::new(1, 10, 1);
@@ -2319,5 +2393,114 @@ mod imgproc_tests {
         let (idx1, idx2, w1, w2) = tile_interp_weights(-0.5, 2);
         assert_eq!((idx1, idx2), (0, 0)); // both clamp to the first tile
         assert!((w1 - 0.5).abs() < 1e-12 && (w2 - 0.5).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod geometric_internals {
+    use crate::imgproc::geometric::{
+        cv_round_f32, invert_3x3, FixedPoint, BILINEAR_TAB_F, BILINEAR_TAB_I,
+        INTER_REMAP_COEF_SCALE,
+    };
+
+    /// Every fixed-point weight is `32 * a * b` for the fractions `a`, `b` in 1/32 (the float
+    /// one is `a * b / 1024`), except entry 0, where 32768 saturates to 32767 and OpenCV's
+    /// sum correction puts the missing 1 on the last weight.
+    #[test]
+    fn bilinear_tables_match_opencv_init() {
+        for i in 0..32usize {
+            for j in 0..32usize {
+                let e = i * 32 + j;
+                let (ya, yb, xa, xb) = (32 - i, i, 32 - j, j);
+                let ints = [ya * xa, ya * xb, yb * xa, yb * xb];
+                for k in 0..4 {
+                    assert_eq!(BILINEAR_TAB_F[e][k], ints[k] as f32 / 1024.0, "f {e} {k}");
+                    if e != 0 {
+                        assert_eq!(
+                            i32::from(BILINEAR_TAB_I[e][k]),
+                            32 * ints[k] as i32,
+                            "i {e} {k}"
+                        );
+                    }
+                }
+                let sum: i32 = BILINEAR_TAB_I[e].iter().map(|&w| i32::from(w)).sum();
+                assert_eq!(sum, INTER_REMAP_COEF_SCALE, "sum {e}");
+            }
+        }
+        assert_eq!(BILINEAR_TAB_I[0], [32767, 0, 0, 1]);
+    }
+
+    #[test]
+    fn cv_round_f32_fast_path_equals_round_half_even() {
+        let reference = |v: f32| {
+            let r = crate::core::saturate::round_half_even(f64::from(v));
+            if r >= i32::MIN as f64 && r <= i32::MAX as f64 {
+                r as i32
+            } else {
+                i32::MIN
+            }
+        };
+        // Ties and neighbours on both sides of the 2^22 switch, then a sweep of bit patterns.
+        let edge = 4_194_304.0f32;
+        let mut values = alloc::vec![0.5f32, 1.5, -0.5, -1.5, -0.0];
+        for v in [edge - 1.5, edge - 0.5, edge, edge + 0.5, edge + 1.0] {
+            values.extend([v, -v]);
+        }
+        values.extend((0..u32::MAX).step_by(262_147).map(f32::from_bits));
+        for v in values {
+            assert_eq!(cv_round_f32(v), reference(v), "v = {v:e}");
+        }
+    }
+
+    #[test]
+    fn cv_round_f32_is_half_to_even_and_int_min_outside() {
+        assert_eq!(cv_round_f32(2.5), 2);
+        assert_eq!(cv_round_f32(3.5), 4);
+        assert_eq!(cv_round_f32(-2.5), -2);
+        assert_eq!(cv_round_f32(f32::NAN), i32::MIN);
+        assert_eq!(cv_round_f32(3.0e9), i32::MIN);
+        assert_eq!(cv_round_f32(-3.0e9), i32::MIN);
+    }
+
+    #[test]
+    fn fixed_point_saturates_to_short_and_splits_the_fraction() {
+        let p = FixedPoint::from_scaled(-1, 33);
+        assert_eq!((p.sx, p.sy, p.alpha), (-1, 1, 32 + 31));
+        let far = FixedPoint::from_scaled(i32::MAX, i32::MIN);
+        assert_eq!((far.sx, far.sy), (32767, -32768));
+    }
+
+    #[test]
+    fn invert_3x3_is_zero_for_a_singular_matrix() {
+        assert_eq!(invert_3x3(&[1.0; 9]), [0.0; 9]);
+        let inv = invert_3x3(&[2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(inv, [0.5, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 1.0]);
+    }
+}
+
+mod resize_internals {
+    use crate::imgproc::resize::check_buffer_bytes;
+
+    /// `i32::MAX`: `isize::MAX` on a 32-bit target such as wasm32.
+    const LIMIT_32: usize = i32::MAX as usize;
+
+    /// A `dsize` whose sides fit `i32` and whose output fits memory can still need a
+    /// coefficient table past `isize::MAX` bytes on a 32-bit target: 300M columns of
+    /// `[f32; 2]` are 2.4 GB. That must be an error, not a "capacity overflow" panic.
+    #[test]
+    fn resize_tables_past_isize_max_on_32_bit_are_rejected() {
+        let wide = 300_000_000;
+        assert!(check_buffer_bytes(wide, 1, 1, 1, true, LIMIT_32).is_err());
+        // Nearest needs one `usize` per column: 600M of them do not fit 32 bits either.
+        assert!(check_buffer_bytes(2 * wide, 1, 1, 1, false, LIMIT_32).is_err());
+        // The same per-row tables for a tall output.
+        assert!(check_buffer_bytes(1, wide, 1, 1, true, LIMIT_32).is_err());
+        // The output itself: 1G f64 elements are 8 GB.
+        assert!(check_buffer_bytes(1 << 15, 1 << 15, 1, 8, false, LIMIT_32).is_err());
+        // A product that overflows `usize` is an error, not a wrap.
+        assert!(check_buffer_bytes(usize::MAX, 2, 1, 1, true, usize::MAX).is_err());
+        // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
+        assert!(check_buffer_bytes(4096, 4096, 4, 8, true, LIMIT_32).is_ok());
+        assert!(check_buffer_bytes(wide, 1, 1, 1, true, isize::MAX as usize).is_ok());
     }
 }

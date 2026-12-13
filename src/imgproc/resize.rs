@@ -34,135 +34,753 @@
  *
  */
 
-//! Image resizing operations: [`resize`].
+//! Image resizing operations: [`resize`] and [`resize_with`], ports of OpenCV's `cv::resize`.
 
-use alloc::string::ToString;
+use alloc::{format, string::ToString, vec, vec::Vec};
 #[allow(unused_imports)]
 use num_traits::Float;
 
 use crate::core::error::{PureCvError, Result};
+use crate::core::saturate::{round_half_even, SaturateCast};
 use crate::core::types::Size;
 use crate::core::Matrix;
+use crate::imgproc::depth::{depth_of, Depth};
+use crate::imgproc::geometric::InterpolationFlags;
 use num_traits::{FromPrimitive, ToPrimitive};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Resizes an image using bilinear interpolation.
+/// `INTER_RESIZE_COEF_SCALE`: the 8U INTER_LINEAR coefficients are 11-bit fixed point
+/// ([`resize.cpp` L905-L906](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L905-L906)).
+const COEF_SCALE: f32 = 2048.0;
+
+/// Resizes an image with bilinear interpolation (OpenCV's `cv::resize` with `INTER_LINEAR`).
+///
+/// Same as [`resize_with`]`(src, dst_size, 0.0, 0.0, InterpolationFlags::Linear)`: `u8` uses
+/// OpenCV's 11-bit fixed-point coefficients, `u16` and `i16` blend in `f32` and round half to
+/// even, `f32` and `f64` are not rounded, and an exact 2x downscale averages each 2x2 block as
+/// OpenCV does (it switches to `INTER_AREA`), with that path's own rounding (see
+/// [`resize_with`]).
 ///
 /// # Arguments
-/// * `src`      - Input image matrix.
-/// * `dst_size` - Desired size of the output image.
+/// * `src`      - Input image: `u8`, `u16`, `i16`, `f32` or `f64`, any channel count.
+/// * `dst_size` - Size of the output image.
 ///
 /// # Errors
-/// Returns an error if `dst_size` width or height is 0.
+/// Returns [`PureCvError::InvalidInput`] for an empty source, a `dst_size` with a zero side
+/// (OpenCV then needs a positive scale factor; use [`resize_with`]), `u32`, `i64` and `u64`
+/// (no OpenCV depth), and `i8` and `i32`, which OpenCV's `INTER_LINEAR` does not support, except
+/// when `dst_size` equals the source size (a copy, as in OpenCV).
+///
+/// # Example
+/// ```
+/// use purecv::core::{types::Size, Matrix};
+/// use purecv::imgproc::resize;
+///
+/// let src = Matrix::<u8>::from_vec(2, 2, 1, vec![10, 30, 50, 70]);
+/// let dst = resize(&src, Size::new(4, 4)).unwrap();
+/// assert_eq!((dst.rows, dst.cols), (4, 4));
+/// assert_eq!(*dst.at(0, 0, 0).unwrap(), 10);
+/// ```
 pub fn resize<T>(src: &Matrix<T>, dst_size: Size<usize>) -> Result<Matrix<T>>
 where
     T: Default + Clone + Copy + Send + Sync + ToPrimitive + FromPrimitive + 'static,
 {
-    if dst_size.width == 0 || dst_size.height == 0 {
+    resize_with(src, dst_size, 0.0, 0.0, InterpolationFlags::Linear)
+}
+
+/// Resizes an image, as OpenCV's `cv::resize(src, dst, dsize, fx, fy, interpolation)`
+/// ([`resize` L4145-L4190](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4145-L4190)).
+///
+/// # Arguments
+/// * `src`           - Input image, any channel count.
+/// * `dsize`         - Size of the output image. If either side is 0, the size is computed
+///   from the scale factors as `(round(src.cols * fx), round(src.rows * fy))`, rounding half
+///   to even.
+/// * `fx`, `fy`      - Scale factors along x and y. They are only used when `dsize` has a zero
+///   side; the sampling then uses `1 / fx` and `1 / fy` themselves, not the ratio of the
+///   rounded sizes. Otherwise they are ignored and the scales are `dsize / src size`.
+/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
+///
+/// When the output has the size of the source, the result is a copy for every mode.
+///
+/// `Linear` follows `hal::resize`: `u8` blends with 11-bit fixed-point coefficients, `u16` and
+/// `i16` blend in `f32` and round half to even, `f32` blends in `f32`, `f64` in `f64` with `f32`
+/// coefficients; float outputs are not rounded. A scale of exactly 2 in both directions
+/// averages 2x2 blocks (`INTER_AREA`), as OpenCV does. `Nearest` takes the source pixel at
+/// `floor(x / fx)`, `floor(y / fy)` (OpenCV's `INTER_NEAREST`, not `INTER_NEAREST_EXACT`).
+///
+/// The exact 2x downscale (`resizeAreaFast_`) rounds differently from the blend above:
+/// * `u8`, `u16` and `i16` with 1, 3 or 4 channels: a whole 2x2 block is
+///   `(a + b + c + d + 2) >> 2`, that is, a tie rounds up (towards +inf, also for negative
+///   `i16`) ([`ResizeAreaFastVec` L2864-L2916](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2864-L2916);
+///   the universal-intrinsics helpers round the same way with `v_rshr_pack<2>`,
+///   [L2433-L2800](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2433-L2800));
+/// * `u8`, `u16` and `i16` with any other channel count: `saturate_cast(sum * 0.25f)`, half to
+///   even ([`resize.cpp` L2969](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2969));
+/// * a block cut by the right or bottom edge, every depth: `saturate_cast((float)sum / count)`
+///   over the pixels it has, half to even for `u8`, `u16` and `i16`, unrounded for `f32`, and
+///   computed in `f32` for `f64` too
+///   ([`resize.cpp` L2993](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2993));
+/// * `f32` and `f64` whole blocks: `sum * 0.25`, unrounded.
+///
+/// # Errors
+/// Returns [`PureCvError::InvalidInput`] for:
+/// * an empty source;
+/// * a `dsize` with a zero side and `fx <= 0` or `fy <= 0` (or NaN), or scale factors giving
+///   an empty size or one that does not fit an `i32`;
+/// * `Linear` on `i8` or `i32` (OpenCV has no `INTER_LINEAR` for `CV_8S` and `CV_32S`), except
+///   when the output size equals the source size (a copy, as in OpenCV);
+/// * `u32`, `i64` and `u64` in every mode (OpenCV has no such depth);
+/// * any other interpolation mode.
+///
+/// # Example
+/// ```
+/// use purecv::core::{types::Size, Matrix};
+/// use purecv::imgproc::{resize_with, InterpolationFlags};
+///
+/// let src = Matrix::<u8>::from_vec(2, 4, 1, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+/// // Half the size from the scale factors: dsize (0, 0), fx = fy = 0.5.
+/// let half = resize_with(&src, Size::new(0, 0), 0.5, 0.5, InterpolationFlags::Linear).unwrap();
+/// assert_eq!((half.rows, half.cols), (1, 2));
+/// // Nearest neighbour to an explicit size; fx and fy are ignored.
+/// let nn = resize_with(&src, Size::new(8, 2), 0.0, 0.0, InterpolationFlags::Nearest).unwrap();
+/// assert_eq!(nn.data[..8], [0, 0, 10, 10, 20, 20, 30, 30]);
+/// ```
+pub fn resize_with<T>(
+    src: &Matrix<T>,
+    dsize: Size<usize>,
+    fx: f64,
+    fy: f64,
+    interpolation: InterpolationFlags,
+) -> Result<Matrix<T>>
+where
+    T: Default + Clone + Copy + Send + Sync + ToPrimitive + FromPrimitive + 'static,
+{
+    let Some(depth) = depth_of::<T>() else {
         return Err(PureCvError::InvalidInput(
-            "Destination size must be greater than 0".to_string(),
+            "resize: u32, i64 and u64 have no OpenCV depth".to_string(),
+        ));
+    };
+    check_source(src)?;
+
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4150-L4165
+    let (dw, dh, inv_scale_x, inv_scale_y) = if dsize.width == 0 || dsize.height == 0 {
+        // NaN fails `inv_scale_x > 0` too.
+        if fx.is_nan() || fy.is_nan() || fx <= 0.0 || fy <= 0.0 {
+            return Err(PureCvError::InvalidInput(format!(
+                "resize: dsize has a zero side, so fx and fy must be positive (got {fx}, {fy})"
+            )));
+        }
+        (
+            scaled_side(src.cols, fx)?,
+            scaled_side(src.rows, fy)?,
+            fx,
+            fy,
+        )
+    } else {
+        check_int(dsize.width, dsize.height)?;
+        (
+            dsize.width,
+            dsize.height,
+            dsize.width as f64 / src.cols as f64,
+            dsize.height as f64 / src.rows as f64,
+        )
+    };
+    let len = dw
+        .checked_mul(dh)
+        .and_then(|n| n.checked_mul(src.channels))
+        .ok_or_else(|| {
+            PureCvError::InvalidInput(format!("resize: a {dw}x{dh} output does not fit memory"))
+        })?;
+
+    // `InterpolationFlags` is `#[non_exhaustive]`: a mode added later is rejected here until
+    // `resize_with` supports it, even when the size does not change.
+    let linear = match interpolation {
+        InterpolationFlags::Nearest => false,
+        InterpolationFlags::Linear => true,
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(PureCvError::InvalidInput(format!(
+                "resize: unsupported interpolation {interpolation:?}"
+            )))
+        }
+    };
+
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4182-L4187
+    if dw == src.cols && dh == src.rows {
+        return Ok(src.clone());
+    }
+
+    check_buffer_bytes(
+        dw,
+        dh,
+        src.channels,
+        core::mem::size_of::<T>(),
+        false,
+        ALLOC_LIMIT,
+    )?;
+    if linear {
+        resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y)
+    } else {
+        Ok(resize_nn(src, dw, dh, len, inv_scale_x, inv_scale_y))
+    }
+}
+
+/// A non-empty source whose buffer holds `rows * cols * channels` elements and whose
+/// dimensions fit OpenCV's `int` (`CV_Assert(!ssize.empty())`).
+fn check_source<T>(src: &Matrix<T>) -> Result<()> {
+    if src.rows == 0 || src.cols == 0 || src.channels == 0 {
+        return Err(PureCvError::InvalidInput(
+            "resize: the source must not be empty".to_string(),
         ));
     }
+    let len = src
+        .rows
+        .checked_mul(src.cols)
+        .and_then(|n| n.checked_mul(src.channels));
+    if len != Some(src.data.len()) {
+        return Err(PureCvError::InvalidInput(
+            "resize: the source buffer does not hold rows * cols * channels elements".to_string(),
+        ));
+    }
+    check_int(src.cols, src.rows)
+}
 
-    let mut dst = Matrix::<T>::new(dst_size.height, dst_size.width, src.channels);
-    let scale_x = src.cols as f64 / dst_size.width as f64;
-    let scale_y = src.rows as f64 / dst_size.height as f64;
-    let channels = src.channels;
-    let src_cols = src.cols;
-    let src_rows = src.rows;
-    let src_data = &src.data;
+/// The largest number of bytes one allocation may take: `isize::MAX`, which is
+/// `i32::MAX` on a 32-bit target such as wasm32.
+const ALLOC_LIMIT: usize = isize::MAX as usize;
 
+/// Checks that every buffer `resize_with` allocates for a `dw` x `dh` output with `cn`
+/// channels of `elem`-byte elements fits one allocation of at most `limit` bytes, so that a
+/// wide or tall `dsize` on a 32-bit target (wasm32) returns an error instead of panicking with
+/// "capacity overflow".
+///
+/// Always checked: the output and a `usize` per output column (`resize_nn`'s `x_ofs`). With
+/// `linear`, also the tables and rows of the `INTER_LINEAR` blend (`LinearCoeffs` and
+/// `linear_kernel`): `xofs` (`usize`) and `alpha` (`[f32; 2]`) per column, `yofs`
+/// (`[usize; 2]`) and `beta` (`[f32; 2]`) per row, the coefficients converted to the work
+/// type, and two work rows of `dw * cn` elements. The work type has `max(elem, 4)` bytes:
+/// `i32` for `u8`, `f32` for `u16`, `i16` and `f32`, `f64` for `f64`.
+///
+/// `limit` is [`ALLOC_LIMIT`] in `resize_with`; a test passes `i32::MAX` to check the 32-bit
+/// case on a 64-bit host.
+pub(crate) fn check_buffer_bytes(
+    dw: usize,
+    dh: usize,
+    cn: usize,
+    elem: usize,
+    linear: bool,
+    limit: usize,
+) -> Result<()> {
+    let too_big = || {
+        PureCvError::InvalidInput(format!(
+            "resize: a {dw}x{dh} output with {cn} channels needs a buffer larger than \
+             {limit} bytes"
+        ))
+    };
+    let fits = |count: Option<usize>, size: usize| {
+        count
+            .and_then(|n| n.checked_mul(size))
+            .filter(|&bytes| bytes <= limit)
+            .is_some()
+    };
+    let work = elem.max(4);
+    let row = dw.checked_mul(cn);
+    let mut buffers = vec![
+        (dw.checked_mul(dh).and_then(|n| n.checked_mul(cn)), elem),
+        (Some(dw), core::mem::size_of::<usize>()),
+    ];
+    if linear {
+        buffers.extend([
+            (Some(dw), core::mem::size_of::<[f32; 2]>()),
+            (Some(dw), 2 * work),
+            (Some(dh), core::mem::size_of::<[usize; 2]>()),
+            (Some(dh), core::mem::size_of::<[f32; 2]>()),
+            (Some(dh), 2 * work),
+            (row, work),
+        ]);
+    }
+    if buffers.into_iter().all(|(count, size)| fits(count, size)) {
+        Ok(())
+    } else {
+        Err(too_big())
+    }
+}
+
+/// Both sides fit OpenCV's `int`.
+fn check_int(width: usize, height: usize) -> Result<()> {
+    if i32::try_from(width).is_err() || i32::try_from(height).is_err() {
+        return Err(PureCvError::InvalidInput(format!(
+            "resize: {width}x{height} does not fit an i32 size"
+        )));
+    }
+    Ok(())
+}
+
+/// `saturate_cast<int>(n * f)`, which must give a positive size (`CV_Assert(!dsize.empty())`).
+/// A product past `i32::MAX` is rejected: OpenCV's `cvRound` gives `INT_MIN` there, so the
+/// size is empty too.
+fn scaled_side(n: usize, f: f64) -> Result<usize> {
+    let r = round_half_even(n as f64 * f);
+    if r >= 1.0 && r <= i32::MAX as f64 {
+        Ok(r as usize)
+    } else {
+        Err(PureCvError::InvalidInput(format!(
+            "resize: {n} * {f} does not give a positive i32 size"
+        )))
+    }
+}
+
+/// Runs `f(row_index, row)` over the rows of `buf`, in parallel when `parallel` is on.
+pub(crate) fn for_each_row<W: Send>(
+    buf: &mut [W],
+    row_len: usize,
+    f: impl Fn(usize, &mut [W]) + Sync + Send,
+) {
     #[cfg(feature = "parallel")]
-    {
-        dst.data
-            .par_chunks_exact_mut(dst_size.width * channels)
-            .enumerate()
-            .for_each(|(y, row_dst)| {
-                let src_y = (y as f64 + 0.5) * scale_y - 0.5;
-                let src_y_floor = src_y.floor() as i32;
-                let y0 = src_y_floor.clamp(0, src_rows as i32 - 1) as usize;
-                let y1 = (src_y_floor + 1).clamp(0, src_rows as i32 - 1) as usize;
-                let dy = src_y - src_y_floor as f64;
-
-                for x in 0..dst_size.width {
-                    let src_x = (x as f64 + 0.5) * scale_x - 0.5;
-                    let src_x_floor = src_x.floor() as i32;
-                    let x0 = src_x_floor.clamp(0, src_cols as i32 - 1) as usize;
-                    let x1 = (src_x_floor + 1).clamp(0, src_cols as i32 - 1) as usize;
-                    let dx = src_x - src_x_floor as f64;
-
-                    for c in 0..channels {
-                        let val00 = src_data[y0 * src_cols * channels + x0 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val10 = src_data[y0 * src_cols * channels + x1 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val01 = src_data[y1 * src_cols * channels + x0 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val11 = src_data[y1 * src_cols * channels + x1 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-
-                        let interpolated = (1.0 - dx) * (1.0 - dy) * val00
-                            + dx * (1.0 - dy) * val10
-                            + (1.0 - dx) * dy * val01
-                            + dx * dy * val11;
-
-                        row_dst[x * channels + c] =
-                            T::from_f64(interpolated.round()).unwrap_or_else(T::default);
-                    }
-                }
-            });
-    }
-
+    buf.par_chunks_exact_mut(row_len)
+        .enumerate()
+        .for_each(|(i, row)| f(i, row));
     #[cfg(not(feature = "parallel"))]
-    {
-        dst.data
-            .chunks_exact_mut(dst_size.width * channels)
+    buf.chunks_exact_mut(row_len)
+        .enumerate()
+        .for_each(|(i, row)| f(i, row));
+}
+
+// ---------------------------------------------------------------------------
+//  INTER_NEAREST
+// ---------------------------------------------------------------------------
+
+/// `resizeNN`
+/// ([`resize.cpp` L970-L1116](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L970-L1116)):
+/// `sx = min(cvFloor(x * (1 / inv_scale_x)), cols - 1)`, the same for `sy`.
+fn resize_nn<T>(
+    src: &Matrix<T>,
+    dw: usize,
+    dh: usize,
+    len: usize,
+    inv_scale_x: f64,
+    inv_scale_y: f64,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+{
+    let cn = src.channels;
+    let (ifx, ify) = (1.0 / inv_scale_x, 1.0 / inv_scale_y);
+    let x_ofs: Vec<usize> = (0..dw)
+        .map(|x| floor_index(x as f64 * ifx, src.cols) * cn)
+        .collect();
+    let mut data = vec![T::default(); len];
+    let src_row_len = src.cols * cn;
+    for_each_row(&mut data, dw * cn, |y, row| {
+        let sy = floor_index(y as f64 * ify, src.rows);
+        let s = &src.data[sy * src_row_len..(sy + 1) * src_row_len];
+        for (d, &sx) in row.chunks_exact_mut(cn).zip(&x_ofs) {
+            d.copy_from_slice(&s[sx..sx + cn]);
+        }
+    });
+    Matrix::from_vec(dh, dw, cn, data)
+}
+
+/// `min(cvFloor(v), n - 1)` for a non-negative `v`.
+fn floor_index(v: f64, n: usize) -> usize {
+    (v.floor() as usize).min(n - 1)
+}
+
+// ---------------------------------------------------------------------------
+//  INTER_LINEAR
+// ---------------------------------------------------------------------------
+
+/// The `INTER_LINEAR` part of `hal::resize`
+/// ([`resize.cpp` L3770-L4138](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3770-L4138)).
+fn resize_linear<T>(
+    src: &Matrix<T>,
+    depth: Depth,
+    dw: usize,
+    dh: usize,
+    len: usize,
+    inv_scale_x: f64,
+    inv_scale_y: f64,
+) -> Result<Matrix<T>>
+where
+    T: Default + Copy + Send + Sync + ToPrimitive + FromPrimitive,
+{
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3909-L3915
+    let scale_x = 1.0 / inv_scale_x;
+    let scale_y = 1.0 / inv_scale_y;
+    let (iscale_x, iscale_y) = (round_half_even(scale_x), round_half_even(scale_y));
+    let is_area_fast =
+        (scale_x - iscale_x).abs() < f64::EPSILON && (scale_y - iscale_y).abs() < f64::EPSILON;
+    // An exact 2x downscale is INTER_AREA (`resizeAreaFast_`):
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3952-L3986
+    if is_area_fast && iscale_x == 2.0 && iscale_y == 2.0 {
+        return area_fast_2x(src, depth, dw, dh, len);
+    }
+    check_buffer_bytes(
+        dw,
+        dh,
+        src.channels,
+        core::mem::size_of::<T>(),
+        true,
+        ALLOC_LIMIT,
+    )?;
+
+    let c = LinearCoeffs::new(src.cols, src.rows, dw, dh, scale_x, scale_y);
+    let to_f32 = |v: T| v.to_f32().unwrap_or(0.0);
+    Ok(match depth {
+        // HResizeLinear<uchar, int, short, INTER_RESIZE_COEF_SCALE> and the
+        // VResizeLinear<uchar, int, short, FixedPtCast<int, uchar, 22>> specialization.
+        Depth::U8 => {
+            let fixed = |a: f32| i32::from(i16::saturate_from_f32(a * COEF_SCALE));
+            linear_kernel(
+                src,
+                &c,
+                len,
+                fixed,
+                |s0: T, s1: T, a0: i32, a1: i32| {
+                    s0.to_i32().unwrap_or(0) * a0 + s1.to_i32().unwrap_or(0) * a1
+                },
+                |s: T| s.to_i32().unwrap_or(0) * COEF_SCALE as i32,
+                |r0: i32, r1: i32, b0: i32, b1: i32| {
+                    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1907-L1933
+                    let v = (((b0 * (r0 >> 4)) >> 16) + ((b1 * (r1 >> 4)) >> 16) + 2) >> 2;
+                    T::from_u8(v as u8).unwrap_or_default()
+                },
+            )
+        }
+        // HResizeLinear<ushort|short, float, float, 1>, VResizeLinear with Cast<float, T>.
+        Depth::U16 => linear_kernel(
+            src,
+            &c,
+            len,
+            |a| a,
+            |s0: T, s1: T, a0: f32, a1: f32| to_f32(s0) * a0 + to_f32(s1) * a1,
+            to_f32,
+            |r0: f32, r1: f32, b0: f32, b1: f32| {
+                T::from_u16(u16::saturate_from_f32(r0 * b0 + r1 * b1)).unwrap_or_default()
+            },
+        ),
+        Depth::I16 => linear_kernel(
+            src,
+            &c,
+            len,
+            |a| a,
+            |s0: T, s1: T, a0: f32, a1: f32| to_f32(s0) * a0 + to_f32(s1) * a1,
+            to_f32,
+            |r0: f32, r1: f32, b0: f32, b1: f32| {
+                T::from_i16(i16::saturate_from_f32(r0 * b0 + r1 * b1)).unwrap_or_default()
+            },
+        ),
+        // HResizeLinear<float, float, float, 1>, VResizeLinear with Cast<float, float>.
+        Depth::F32 => linear_kernel(
+            src,
+            &c,
+            len,
+            |a| a,
+            |s0: T, s1: T, a0: f32, a1: f32| to_f32(s0) * a0 + to_f32(s1) * a1,
+            to_f32,
+            |r0: f32, r1: f32, b0: f32, b1: f32| T::from_f32(r0 * b0 + r1 * b1).unwrap_or_default(),
+        ),
+        // HResizeLinear<double, double, float, 1>: f32 coefficients widened to f64.
+        Depth::F64 => {
+            let to_f64 = |v: T| v.to_f64().unwrap_or(0.0);
+            linear_kernel(
+                src,
+                &c,
+                len,
+                f64::from,
+                |s0: T, s1: T, a0: f64, a1: f64| to_f64(s0) * a0 + to_f64(s1) * a1,
+                to_f64,
+                |r0: f64, r1: f64, b0: f64, b1: f64| {
+                    T::from_f64(r0 * b0 + r1 * b1).unwrap_or_default()
+                },
+            )
+        }
+        Depth::I8 | Depth::I32 => return Err(no_linear_depth()),
+    })
+}
+
+/// `linear_tab` and `areafast_tab` have no CV_8S and CV_32S entries
+/// ([`resize.cpp` L3793-L3888](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3793-L3888)):
+/// `CV_Assert(func != 0)`.
+fn no_linear_depth() -> PureCvError {
+    PureCvError::InvalidInput("resize: INTER_LINEAR supports u8, u16, i16, f32 and f64".to_string())
+}
+
+/// The `xofs` / `alpha` / `yofs` / `beta` tables of `hal::resize` for `INTER_LINEAR`
+/// ([`resize.cpp` L4041-L4134](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4041-L4134)),
+/// with the coefficients still in `f32` (`cbuf`).
+struct LinearCoeffs {
+    /// Source column of each destination column (pixels, not channels).
+    xofs: Vec<usize>,
+    /// `[1 - fx, fx]` of each destination column.
+    alpha: Vec<[f32; 2]>,
+    /// Destination columns from `xmax` on read a single source column (`S[sx] * ONE`).
+    xmax: usize,
+    /// The two source rows of each destination row, clipped to the image.
+    yofs: Vec<[usize; 2]>,
+    /// `[1 - fy, fy]` of each destination row.
+    beta: Vec<[f32; 2]>,
+}
+
+impl LinearCoeffs {
+    fn new(sw: usize, sh: usize, dw: usize, dh: usize, scale_x: f64, scale_y: f64) -> Self {
+        let (sw_i, sh_i) = (sw as i64, sh as i64);
+        let mut xmax = dw;
+        let mut xofs = Vec::with_capacity(dw);
+        let mut alpha = Vec::with_capacity(dw);
+        for dx in 0..dw {
+            let mut fx = ((dx as f64 + 0.5) * scale_x - 0.5) as f32;
+            let mut sx = fx.floor() as i64;
+            fx -= sx as f32;
+            if sx < 0 {
+                fx = 0.0;
+                sx = 0;
+            }
+            if sx + 1 >= sw_i {
+                xmax = xmax.min(dx);
+                if sx >= sw_i - 1 {
+                    fx = 0.0;
+                    sx = sw_i - 1;
+                }
+            }
+            xofs.push(sx as usize);
+            alpha.push([1.0 - fx, fx]);
+        }
+        // `clip(sy, 0, ssize.height)` in `resizeGeneric_Invoker`:
+        // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2155
+        let clip = |y: i64| y.clamp(0, sh_i - 1) as usize;
+        let mut yofs = Vec::with_capacity(dh);
+        let mut beta = Vec::with_capacity(dh);
+        for dy in 0..dh {
+            let mut fy = ((dy as f64 + 0.5) * scale_y - 0.5) as f32;
+            let sy = fy.floor() as i64;
+            fy -= sy as f32;
+            yofs.push([clip(sy), clip(sy + 1)]);
+            beta.push([1.0 - fy, fy]);
+        }
+        Self {
+            xofs,
+            alpha,
+            xmax,
+            yofs,
+            beta,
+        }
+    }
+}
+
+/// `resizeGeneric_` with `HResizeLinear` and `VResizeLinear`
+/// ([`resize.cpp` L1821-L1933](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1821-L1933),
+/// [L2110-L2210](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2110-L2210)):
+/// each source row is blended horizontally into the work type `W`, then two such rows are
+/// blended vertically into `T`.
+fn linear_kernel<T, W, A>(
+    src: &Matrix<T>,
+    c: &LinearCoeffs,
+    len: usize,
+    coef: impl Fn(f32) -> A,
+    hblend: impl Fn(T, T, A, A) -> W + Sync + Send,
+    hone: impl Fn(T) -> W + Sync + Send,
+    vblend: impl Fn(W, W, A, A) -> T + Sync + Send,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+    W: Default + Copy,
+    A: Copy + Send + Sync,
+{
+    let cn = src.channels;
+    let dw = c.xofs.len();
+    let alpha: Vec<[A; 2]> = c.alpha.iter().map(|a| [coef(a[0]), coef(a[1])]).collect();
+    let beta: Vec<[A; 2]> = c.beta.iter().map(|b| [coef(b[0]), coef(b[1])]).collect();
+    let src_row_len = src.cols * cn;
+    let hresize = |sy: usize, out: &mut [W]| {
+        let s = &src.data[sy * src_row_len..(sy + 1) * src_row_len];
+        for (dx, (o, (&sx, a))) in out
+            .chunks_exact_mut(cn)
+            .zip(c.xofs.iter().zip(&alpha))
             .enumerate()
-            .for_each(|(y, row_dst)| {
-                let src_y = (y as f64 + 0.5) * scale_y - 0.5;
-                let src_y_floor = src_y.floor() as i32;
-                let y0 = src_y_floor.clamp(0, src_rows as i32 - 1) as usize;
-                let y1 = (src_y_floor + 1).clamp(0, src_rows as i32 - 1) as usize;
-                let dy = src_y - src_y_floor as f64;
+        {
+            let p = sx * cn;
+            for (k, o) in o.iter_mut().enumerate() {
+                *o = if dx < c.xmax {
+                    hblend(s[p + k], s[p + cn + k], a[0], a[1])
+                } else {
+                    hone(s[p + k])
+                };
+            }
+        }
+    };
+    let mut data = vec![T::default(); len];
+    for_each_row(&mut data, dw * cn, |dy, row| {
+        let mut rows = [vec![W::default(); dw * cn], vec![W::default(); dw * cn]];
+        let [r0, r1] = &mut rows;
+        hresize(c.yofs[dy][0], r0);
+        hresize(c.yofs[dy][1], r1);
+        let b = beta[dy];
+        for ((d, &v0), &v1) in row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+            *d = vblend(v0, v1, b[0], b[1]);
+        }
+    });
+    Matrix::from_vec(c.yofs.len(), dw, cn, data)
+}
 
-                for x in 0..dst_size.width {
-                    let src_x = (x as f64 + 0.5) * scale_x - 0.5;
-                    let src_x_floor = src_x.floor() as i32;
-                    let x0 = src_x_floor.clamp(0, src_cols as i32 - 1) as usize;
-                    let x1 = (src_x_floor + 1).clamp(0, src_cols as i32 - 1) as usize;
-                    let dx = src_x - src_x_floor as f64;
+// ---------------------------------------------------------------------------
+//  Exact 2x downscale: INTER_AREA (resizeAreaFast_)
+// ---------------------------------------------------------------------------
 
-                    for c in 0..channels {
-                        let val00 = src_data[y0 * src_cols * channels + x0 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val10 = src_data[y0 * src_cols * channels + x1 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val01 = src_data[y1 * src_cols * channels + x0 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let val11 = src_data[y1 * src_cols * channels + x1 * channels + c]
-                            .to_f64()
-                            .unwrap_or(0.0);
+/// `resizeAreaFast_` for `scale_x == scale_y == 2`
+/// ([`resize.cpp` L2863-L3013](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2863-L3013)).
+fn area_fast_2x<T>(
+    src: &Matrix<T>,
+    depth: Depth,
+    dw: usize,
+    dh: usize,
+    len: usize,
+) -> Result<Matrix<T>>
+where
+    T: Default + Copy + Send + Sync + ToPrimitive + FromPrimitive,
+{
+    let cn = src.channels;
+    Ok(match depth {
+        Depth::F32 => {
+            let ld = |v: T| v.to_f32().unwrap_or(0.0);
+            // `ResizeAreaFastVec_SIMD_32f` (CV_SIMD128, the measured build) sums
+            // `(a + b) + (c + d)` on whole 4-lane chunks: the first `w / 4 * 4` columns for one
+            // channel, every column for four; the scalar loop of `resizeAreaFast_Invoker` does
+            // the rest as `sum += S[ofs[0]] + S[ofs[1]] + S[ofs[2]] + S[ofs[3]]`
+            // (https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2801-L2850).
+            let w = (src.cols / 2).min(dw) * cn;
+            let simd_end = match cn {
+                1 => w / 4 * 4,
+                4 => w,
+                _ => 0,
+            };
+            area_kernel(
+                src,
+                dw,
+                dh,
+                len,
+                |j, a, b, c, d| {
+                    let sum = if j < simd_end {
+                        (ld(a) + ld(b)) + (ld(c) + ld(d))
+                    } else {
+                        ((ld(a) + ld(b)) + ld(c)) + ld(d)
+                    };
+                    T::from_f32(sum * 0.25).unwrap_or_default()
+                },
+                |px| {
+                    let sum = px.iter().fold(0.0f32, |s, &v| s + ld(v));
+                    T::from_f32(sum / px.len() as f32).unwrap_or_default()
+                },
+            )
+        }
+        Depth::F64 => {
+            let ld = |v: T| v.to_f64().unwrap_or(0.0);
+            area_kernel(
+                src,
+                dw,
+                dh,
+                len,
+                // `ResizeAreaFastNoVec<double, double>`: the scalar loop only.
+                |_, a, b, c, d| {
+                    T::from_f64((((ld(a) + ld(b)) + ld(c)) + ld(d)) * 0.25).unwrap_or_default()
+                },
+                // `(float)sum/count`, even for double.
+                |px| {
+                    let sum = px.iter().fold(0.0f64, |s, &v| s + ld(v));
+                    T::from_f32(sum as f32 / px.len() as f32).unwrap_or_default()
+                },
+            )
+        }
+        // u8 (WT = int), u16 and i16 (WT = float, exact for these sums).
+        Depth::U8 | Depth::U16 | Depth::I16 => {
+            let ld = |v: T| v.to_i32().unwrap_or(0);
+            let store = move |v: f32| {
+                match depth {
+                    Depth::U8 => T::from_u8(u8::saturate_from_f32(v)),
+                    Depth::U16 => T::from_u16(u16::saturate_from_f32(v)),
+                    Depth::I16 => T::from_i16(i16::saturate_from_f32(v)),
+                    Depth::I8 | Depth::I32 | Depth::F32 | Depth::F64 => None,
+                }
+                .unwrap_or_default()
+            };
+            // `ResizeAreaFastVec`: `(a + b + c + d + 2) >> 2` for 1, 3 and 4 channels.
+            let fast_mode = matches!(cn, 1 | 3 | 4);
+            area_kernel(
+                src,
+                dw,
+                dh,
+                len,
+                |_, a, b, c, d| {
+                    let sum = ld(a) + ld(b) + ld(c) + ld(d);
+                    if fast_mode {
+                        T::from_i32((sum + 2) >> 2).unwrap_or_default()
+                    } else {
+                        store(sum as f32 * 0.25)
+                    }
+                },
+                |px| {
+                    let sum: i32 = px.iter().map(|&v| ld(v)).sum();
+                    store(sum as f32 / px.len() as f32)
+                },
+            )
+        }
+        Depth::I8 | Depth::I32 => return Err(no_linear_depth()),
+    })
+}
 
-                        let interpolated = (1.0 - dx) * (1.0 - dy) * val00
-                            + dx * (1.0 - dy) * val10
-                            + (1.0 - dx) * dy * val01
-                            + dx * dy * val11;
-
-                        row_dst[x * channels + c] =
-                            T::from_f64(interpolated.round()).unwrap_or_else(T::default);
+/// `resizeAreaFast_Invoker` with `scale_x == scale_y == 2`: `full(j, ...)` averages the whole
+/// 2x2 window of row element `j` (`S0[i], S0[i + cn], S1[i], S1[i + cn]`), `partial` the pixels
+/// of a window cut by the right or bottom edge, in row-major order.
+fn area_kernel<T>(
+    src: &Matrix<T>,
+    dw: usize,
+    dh: usize,
+    len: usize,
+    full: impl Fn(usize, T, T, T, T) -> T + Sync + Send,
+    partial: impl Fn(&[T]) -> T + Sync + Send,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+{
+    let cn = src.channels;
+    let (sw, sh) = (src.cols, src.rows);
+    let src_row_len = sw * cn;
+    // `dwidth1`: the destination columns whose window lies inside the source.
+    let full_cols = (sw / 2).min(dw);
+    let mut data = vec![T::default(); len];
+    for_each_row(&mut data, dw * cn, |dy, row| {
+        let sy0 = dy * 2;
+        if sy0 >= sh {
+            return; // `D[dx] = 0`
+        }
+        let s0 = &src.data[sy0 * src_row_len..(sy0 + 1) * src_row_len];
+        let w = if sy0 + 2 <= sh { full_cols } else { 0 };
+        if w > 0 {
+            let s1 = &src.data[(sy0 + 1) * src_row_len..(sy0 + 2) * src_row_len];
+            for (j, d) in row[..w * cn].iter_mut().enumerate() {
+                let i = (j / cn) * 2 * cn + j % cn;
+                *d = full(j, s0[i], s0[i + cn], s1[i], s1[i + cn]);
+            }
+        }
+        let mut px = Vec::with_capacity(4);
+        for (j, d) in row.iter_mut().enumerate().skip(w * cn) {
+            let sx0 = (j / cn) * 2 * cn + j % cn;
+            px.clear();
+            for sy in sy0..(sy0 + 2).min(sh) {
+                let s = &src.data[sy * src_row_len..(sy + 1) * src_row_len];
+                for sx in [sx0, sx0 + cn] {
+                    if sx < src_row_len {
+                        px.push(s[sx]);
                     }
                 }
-            });
-    }
-
-    Ok(dst)
+            }
+            if !px.is_empty() {
+                *d = partial(&px);
+            }
+        }
+    });
+    Matrix::from_vec(dh, dw, cn, data)
 }

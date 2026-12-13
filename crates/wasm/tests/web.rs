@@ -5,6 +5,7 @@ use purecv_wasm::{
     find_homography_wasm, hist_cmp_correl, median_blur, rodrigues_wasm, solve_pnp_wasm, Mat,
     MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
+use purecv_wasm::{wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
 use wasm_bindgen_test::*;
 
 #[wasm_bindgen_test]
@@ -255,4 +256,31 @@ fn test_bilateral_filter_u8_and_channel_limits() {
     );
     let d = Mat::from_f64_data(6, 7, 1, &[0.0; 42]).unwrap();
     assert!(bilateral_filter(&d, 5, 30.0, 30.0, 4).is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_pyr_down_rejects_constant_border() {
+    let src = Mat::from_u8_data(8, 8, 1, &[10u8; 64]).unwrap();
+    assert_eq!(
+        wasm_pyr_down(&src, 4).unwrap().data_u8().unwrap(),
+        vec![10u8; 16]
+    );
+    assert!(wasm_pyr_down(&src, 0).is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_pyr_up_accepts_only_reflect_101() {
+    let src = Mat::from_u8_data(4, 4, 1, &[10u8; 16]).unwrap();
+    assert_eq!(
+        wasm_pyr_up(&src, 4).unwrap().data_u8().unwrap(),
+        vec![10u8; 64]
+    );
+    assert!(wasm_pyr_up(&src, 1).is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_build_pyramid_rejects_constant_border() {
+    let src = Mat::from_u8_data(8, 8, 1, &[10u8; 64]).unwrap();
+    assert_eq!(wasm_build_pyramid(&src, 2, 4).unwrap().len(), 3);
+    assert!(wasm_build_pyramid(&src, 0, 0).is_err());
 }

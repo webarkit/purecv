@@ -70,6 +70,48 @@ def main() -> None:
     r["u8_fx0.6_fy0.6_dsize"] = list(cv2.resize(img8, None, fx=0.6, fy=0.6).shape)
     r["u8_8x8_to_8x8_identity"] = tolist(cv2.resize(img8, (8, 8)))
     r["u8_to_0x0"] = attempt(lambda: cv2.resize(img8, (0, 0)))
+    # fx/fy: the size is saturate_cast<int>(src * f) (half to even) and the sampling uses 1/f
+    r["u8_fx0.6_fy0.6"] = tolist(cv2.resize(img8, None, fx=0.6, fy=0.6))
+    r["u8_fx0.3125_fy0.4375"] = tolist(cv2.resize(img8, None, fx=0.3125, fy=0.4375))  # 2.5 -> 2, 3.5 -> 4
+    r["u8_fx0.3125_fy0.4375_dsize"] = list(cv2.resize(img8, None, fx=0.3125, fy=0.4375).shape)
+    r["u8_5x5_fx0.5_fy0.5"] = tolist(cv2.resize(img5, None, fx=0.5, fy=0.5))  # 2.5 -> 2, exact 2x: INTER_AREA
+    r["u8_fx1.75_fy1.25_nearest"] = tolist(cv2.resize(img8, None, fx=1.75, fy=1.25, interpolation=cv2.INTER_NEAREST))
+    r["u8_dsize_with_fx_ignored"] = tolist(cv2.resize(img8, (5, 5), fx=3.0, fy=3.0))
+    r["u8_fx0_dsize0"] = attempt(lambda: cv2.resize(img8, None, fx=0.0, fy=0.5))
+    r["u8_8x8_to_11x13_nearest"] = tolist(cv2.resize(img8, (11, 13), interpolation=cv2.INTER_NEAREST))
+    img16s = img8.astype(np.int16) * 129 - 16000
+    img16u = img8.astype(np.uint16) * 257
+    r["src_i16"] = tolist(img16s)
+    r["src_u16"] = tolist(img16u)
+    r["i16_8x8_to_5x5_linear"] = tolist(cv2.resize(img16s, (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["u16_8x8_to_5x5_linear"] = tolist(cv2.resize(img16u, (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["f64_8x8_to_5x5_linear"] = tolist(cv2.resize(img8.astype(np.float64), (5, 5), interpolation=cv2.INTER_LINEAR))
+    # depths without an INTER_LINEAR entry in hal::resize (8S, 32S); nearest works for them
+    r["i8_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int8), (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["i32_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int32), (5, 5), interpolation=cv2.INTER_LINEAR))
+    r["i8_nearest"] = attempt(lambda: cv2.resize((img8.astype(np.int16) - 128).astype(np.int8), (5, 5), interpolation=cv2.INTER_NEAREST))
+    r["i32_nearest"] = attempt(lambda: cv2.resize(img8.astype(np.int32) * 1000, (5, 5), interpolation=cv2.INTER_NEAREST))
+    # the exact 2x INTER_AREA switch: partial windows (7 * 0.5 = 3.5 -> 4), 2 channels (no
+    # (sum + 2) >> 2 fast mode: saturate_cast of sum * 0.25f), and a signed depth
+    img7 = pattern_u8(7, 7)
+    r["src_u8_7x7"] = tolist(img7)
+    r["u8_7x7_fx0.5_fy0.5"] = tolist(cv2.resize(img7, None, fx=0.5, fy=0.5))
+    r["u8c2_8x8_to_4x4_linear_is_area"] = tolist(cv2.resize(pattern_u8(8, 8, 2), (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["i16_8x8_to_4x4_linear_is_area"] = tolist(cv2.resize(img16s, (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["i8_8x8_to_4x4_linear"] = attempt(lambda: cv2.resize(img8.astype(np.int8), (4, 4), interpolation=cv2.INTER_LINEAR))
+    r["u8_fx0.0625_fy1_empty"] = attempt(lambda: cv2.resize(img8, None, fx=0.0625, fy=1.0))  # 0.5 -> 0
+    r["u8_fy_negative"] = attempt(lambda: cv2.resize(img8, None, fx=0.5, fy=-1.0))
+    r["u8_fx_nan"] = attempt(lambda: cv2.resize(img8, None, fx=float("nan"), fy=0.5))
+    r["u8_fx_inf"] = attempt(lambda: cv2.resize(img8, None, fx=float("inf"), fy=1.0))
+    r["u8_empty_src"] = attempt(lambda: cv2.resize(np.zeros((0, 0), np.uint8), (4, 4)))
+    r["u8_dsize5x0_fx0.5_fy0.5"] = tolist(cv2.resize(img8, (5, 0), fx=0.5, fy=0.5))
+    # f32 exact 2x: ResizeAreaFastVec_SIMD_32f sums (a + b) + (c + d) on whole 4-lane chunks
+    # (cn 1: dx < w / 4 * 4; cn 4: every column), the scalar tail ((a + b) + c) + d.
+    # Values pattern / 7 are not exact in f32, so the two orders differ on some pixels.
+    f32_div7_c1 = pattern_u8(8, 18).astype(np.float32) / np.float32(7)
+    f32_div7_c4 = pattern_u8(6, 10, 4).astype(np.float32) / np.float32(7)
+    r["f32_div7_8x18_to_9x4_is_area"] = tolist(cv2.resize(f32_div7_c1, (9, 4), interpolation=cv2.INTER_LINEAR))
+    r["f32c4_div7_6x10_to_5x3_is_area"] = tolist(cv2.resize(f32_div7_c4, (5, 3), interpolation=cv2.INTER_LINEAR))
     results["resize"] = r
 
     # --- remap
@@ -101,6 +143,38 @@ def main() -> None:
     rm["u8_linear_quant_map_x"] = tolist(quant_x)
     rm["u8_linear_quant"] = tolist(cv2.remap(img8, quant_x, quant_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     rm["u8_nearest_quant"] = tolist(cv2.remap(img8, quant_x, quant_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # BORDER_TRANSPARENT into a zero-filled dst (purecv returns a fresh T::default() matrix).
+    # The map crosses the source on both sides; points on the last row/column are computed
+    # with renormalised weights, points outside [0, w-1] x [0, h-1] are left untouched.
+    lin = np.linspace(-1.5, 8.5, 8, dtype=np.float32)
+    mapx_tr = np.tile(lin, (8, 1))
+    mapy_tr = mapx_tr.T.copy()
+    rm["transparent_map_x"] = tolist(mapx_tr)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        dst0 = np.zeros((8, 8), np.uint8)
+        rm[f"u8_{interp_name}_transparent_dst_zeros"] = tolist(cv2.remap(img8, mapx_tr, mapy_tr, interp, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    dst0 = np.zeros((8, 8), np.float32)
+    rm["f32_linear_transparent_dst_zeros"] = tolist(cv2.remap(img8.astype(np.float32) / 3, mapx_tr, mapy_tr, cv2.INTER_LINEAR, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    dst0 = np.zeros((6, 7, 3), np.uint8)
+    rm["u8c3_linear_transparent_dst_zeros"] = tolist(cv2.remap(img8c3, mapx_tr[:6, :7].copy(), mapy_tr[:6, :7].copy(), cv2.INTER_LINEAR, dst=dst0, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    # other depths, linear: 16U/16S/32F/64F blend with float weights from the 1/32 table
+    img16s = img8.astype(np.int16) * 129 - 16000
+    img16u = img8.astype(np.uint16) * 257
+    rm["src_i16"] = tolist(img16s)
+    rm["src_u16"] = tolist(img16u)
+    rm["u16_linear_frac_constant"] = tolist(cv2.remap(img16u, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    rm["i16_linear_frac_constant"] = tolist(cv2.remap(img16s, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=-9))
+    rm["i16_linear_out_replicate"] = tolist(cv2.remap(img16s, mapx_out, mapy_out, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+    rm["f64_linear_frac_constant"] = tolist(cv2.remap(img8.astype(np.float64) / 3, mapx_frac, mapy_frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # depths without an INTER_LINEAR entry in remap's linear_tab (8S, 32S)
+    rm["i8_linear"] = attempt(lambda: cv2.remap(img8.astype(np.int8), mapx_frac, mapy_frac, cv2.INTER_LINEAR))
+    rm["i32_linear"] = attempt(lambda: cv2.remap(img8.astype(np.int32), mapx_frac, mapy_frac, cv2.INTER_LINEAR))
+    # remap asserts every side < SHRT_MAX (the fixed-point coordinates are 16-bit) and a non-empty map
+    one = np.zeros((1, 1), np.float32)
+    rm["u8_src_cols_32766"] = attempt(lambda: cv2.remap(np.zeros((1, 32766), np.uint8), one, one, cv2.INTER_LINEAR))
+    rm["u8_src_cols_32767"] = attempt(lambda: cv2.remap(np.zeros((1, 32767), np.uint8), one, one, cv2.INTER_LINEAR))
+    rm["u8_map_cols_32767"] = attempt(lambda: cv2.remap(img8, np.zeros((1, 32767), np.float32), np.zeros((1, 32767), np.float32), cv2.INTER_NEAREST))
+    rm["u8_empty_map"] = attempt(lambda: cv2.remap(img8, np.zeros((0, 0), np.float32), np.zeros((0, 0), np.float32), cv2.INTER_NEAREST))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -120,6 +194,33 @@ def main() -> None:
     wp["u8_w0_linear_constant"] = tolist(cv2.warpPerspective(img8, persp_inv_w0, (8, 8), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     wp["u8_singular_m"] = attempt(lambda: cv2.warpPerspective(img8, np.zeros((3, 3)), (8, 8)))
     wp["u8_shift_cubic_constant"] = tolist(cv2.warpPerspective(img8, shift, (8, 8), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    wp["u8_singular_m_replicate"] = attempt(lambda: cv2.warpPerspective(img8, np.zeros((3, 3)), (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+    wp["u8_singular_m_constant_9"] = attempt(lambda: cv2.warpPerspective(img8, np.ones((3, 3)), (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # BORDER_TRANSPARENT into a zero-filled dst; the zoom maps part of dst outside the source
+    zoom = np.array([[0.8, 0.0, 1.5], [0.0, 0.8, -0.5], [0.0, 0.0, 1.0]], np.float64)
+    wp["zoom_m"] = tolist(zoom)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        dst0 = np.zeros((8, 8), np.uint8)
+        wp[f"u8_zoom_{interp_name}_transparent_dst_zeros"] = tolist(cv2.warpPerspective(img8, zoom, (8, 8), dst=dst0, flags=interp, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+        dst0 = np.zeros((8, 8), np.uint8)
+        wp[f"u8_persp_{interp_name}_transparent_dst_zeros"] = tolist(cv2.warpPerspective(img8, persp, (8, 8), dst=dst0, flags=interp, borderMode=cv2.BORDER_TRANSPARENT, borderValue=9))
+    wp["i8_linear"] = attempt(lambda: cv2.warpPerspective(img8.astype(np.int8), persp, (8, 8), flags=cv2.INTER_LINEAR))
+    wp["i32_linear"] = attempt(lambda: cv2.warpPerspective(img8.astype(np.int32), persp, (8, 8), flags=cv2.INTER_LINEAR))
+    wp["i16_persp_linear_constant"] = tolist(cv2.warpPerspective(img8.astype(np.int16) * 129 - 16000, persp, (8, 8), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=-9))
+    # the source side limit comes from the inner remap; dst is warped in blocks of at most 1024 columns
+    wp["u8_src_cols_32767"] = attempt(lambda: cv2.warpPerspective(np.zeros((1, 32767), np.uint8), ident, (1, 1), flags=cv2.INTER_LINEAR))
+    wp["u8_dsize_40000x1_sum"] = attempt(lambda: int(cv2.warpPerspective(np.full((1, 1), 7, np.uint8), ident, (40000, 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).sum()))
+    wp["u8_empty_src"] = attempt(lambda: cv2.warpPerspective(np.zeros((0, 0), np.uint8), ident, (2, 2), flags=cv2.INTER_NEAREST))
+    # M = s * I with an extreme s: invert() takes the closed form for 3x3 and does not
+    # rescale, so the determinant s^3 overflows to inf (1e200) or underflows to 0 (1e-200).
+    # The source is img5 rotated by 180 degrees, so that src(0, 0) is not 0.
+    img5_rot = img5[::-1, ::-1].copy()
+    wp["src_u8_5x5_rot180"] = tolist(img5_rot)
+    for s_name, s in (("1e200", 1e200), ("1e-200", 1e-200)):
+        M = np.eye(3, dtype=np.float64) * s
+        wp[f"scaled_identity_{s_name}_invert_lu"] = attempt(lambda M=M: cv2.invert(M, flags=cv2.DECOMP_LU)[1])
+        for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+            wp[f"u8_5x5_scaled_identity_{s_name}_{interp_name}_constant"] = attempt(lambda M=M, interp=interp: cv2.warpPerspective(img5_rot, M, (5, 5), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)
@@ -159,6 +260,29 @@ def main() -> None:
     p["up_u8_6x6_dsize_13x13"] = tolist(cv2.pyrUp(img6, dstsize=(13, 13)))
     p["up_u8_6x6_dsize_11x11"] = attempt(lambda: cv2.pyrUp(img6, dstsize=(11, 11)))
     p["up_u8_6x6_replicate"] = attempt(lambda: cv2.pyrUp(img6, borderType=cv2.BORDER_REPLICATE))
+    img6f = img6.astype(np.float32) / 3
+    p["up_f32_6x6_third"] = tolist(cv2.pyrUp(img6f))
+    p["up_f32_6x6_third_dsize_13x11"] = tolist(cv2.pyrUp(img6f, dstsize=(13, 11)))
+    p["up_f32_6x6_third_dsize_13x13"] = tolist(cv2.pyrUp(img6f, dstsize=(13, 13)))
+    p["up_u8_6x6_dsize_13x11"] = tolist(cv2.pyrUp(img6, dstsize=(13, 11)))
+    p["up_u8_9x7"] = tolist(cv2.pyrUp(img9))
+    p["up_u8c3_dsize_15x13"] = tolist(cv2.pyrUp(img8c3, dstsize=(15, 13)))
+    p["up_i16_signed"] = tolist(cv2.pyrUp(img6.astype(np.int16) * 129 - 16000))
+    p["up_u8_6x6_reflect101"] = tolist(cv2.pyrUp(img6, borderType=cv2.BORDER_REFLECT_101))
+    p["up_u8_6x6_reflect"] = attempt(lambda: cv2.pyrUp(img6, borderType=cv2.BORDER_REFLECT))
+    p["up_u8_6x6_dsize_12x14"] = attempt(lambda: cv2.pyrUp(img6, dstsize=(12, 14)))
+    p["down_f32_8x8_third"] = tolist(cv2.pyrDown(img8.astype(np.float32) / 3))
+    p["down_f64_9x7_third"] = tolist(cv2.pyrDown(img9.astype(np.float64) / 3))
+    p["down_u8_9x7_dsize_4x4"] = tolist(cv2.pyrDown(img9, dstsize=(4, 4)))
+    p["down_u8_8x8_dsize_4x5"] = tolist(cv2.pyrDown(img8, dstsize=(4, 5)))
+    p["down_u8_8x8_dsize_5x3"] = attempt(lambda: cv2.pyrDown(img8, dstsize=(5, 3)))
+    p["down_u8_8x8_wrap"] = attempt(lambda: cv2.pyrDown(img8, borderType=cv2.BORDER_WRAP))
+    p["down_i8"] = attempt(lambda: cv2.pyrDown(img8.astype(np.int8)))
+    p["down_i32"] = attempt(lambda: cv2.pyrDown(img8.astype(np.int32)))
+    p["down_u8_8x8_transparent"] = attempt(lambda: cv2.pyrDown(img8, borderType=cv2.BORDER_TRANSPARENT))
+    p["down_u8_8x8_isolated"] = attempt(lambda: cv2.pyrDown(img8, borderType=cv2.BORDER_ISOLATED))
+    p["up_i8"] = attempt(lambda: cv2.pyrUp(img6.astype(np.int8)))
+    p["up_i32"] = attempt(lambda: cv2.pyrUp(img6.astype(np.int32)))
     # cv2 does not bind buildPyramid (CV_EXPORTS, not CV_EXPORTS_W); it is pyrDown applied
     # maxlevel times with Size() and the same borderType (pyramids.cpp, buildPyramid).
     pyr = [img8]

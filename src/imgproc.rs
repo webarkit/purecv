@@ -45,13 +45,15 @@
 //! - [`threshold`](mod@threshold) — fixed and adaptive thresholding.
 //! - [`morph`] — morphological operations (erode, dilate, `morphology_ex`).
 //! - [`geometric`] — geometric transforms ([`resize`](resize::resize),
-//!   [`warp_perspective`], `remap`).
+//!   [`resize_with`](resize::resize_with), [`warp_perspective`],
+//!   [`warp_perspective_with`], `remap`).
 //! - [`pyramid`] — image pyramids (`pyr_down`, `pyr_up`).
 //! - [`hough`] and [`feature`] — shape/feature detection.
 //!
 //! [`Matrix`]: crate::core::Matrix
 
 pub mod color;
+pub(crate) mod depth;
 pub mod derivatives;
 pub mod edge;
 pub mod feature;
@@ -79,7 +81,9 @@ pub use derivatives::*;
 pub use edge::*;
 pub use feature::*;
 pub use filter::*;
-pub use geometric::{remap, warp_perspective, InterpolationFlags};
+pub use geometric::{
+    remap, warp_perspective, warp_perspective_with, InterpolationFlags, WarpFlags,
+};
 pub use histogram::{
     calc_back_project, calc_hist, compare_hist, create_clahe, equalize_hist, Clahe,
     HistCompMethods, RangeSpec,
@@ -87,5 +91,5 @@ pub use histogram::{
 pub use hough::*;
 pub use morph::{dilate, erode, get_structuring_element, morphology_ex, MorphShapes, MorphTypes};
 pub use pyramid::{build_pyramid, pyr_down, pyr_up};
-pub use resize::resize;
+pub use resize::{resize, resize_with};
 pub use threshold::*;
