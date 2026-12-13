@@ -724,6 +724,10 @@ fn check_short_side(name: &str, what: &str, cols: usize, rows: usize) -> Result<
 /// in `f32` and `f64` in `f64`; float outputs are not rounded. `Nearest` rounds the map
 /// coordinates half away from zero (OpenCV rounds half to even, #190).
 ///
+/// Only planar `CV_32FC1` maps are supported: OpenCV's other map formats, a two-channel
+/// `CV_32FC2` map or the fixed-point `CV_16SC2` map (with or without its `CV_16UC1`
+/// fractions), and the `WARP_RELATIVE_MAP` flag are not (#293).
+///
 /// # Border modes
 ///
 /// Constant, replicate, reflect, reflect-101 and wrap behave as in OpenCV.
@@ -855,6 +859,9 @@ where
 /// Flags of [`warp_perspective_with`] besides the interpolation (OpenCV packs both into one
 /// `int`).
 ///
+/// Only `WARP_INVERSE_MAP` is supported. OpenCV's `WARP_FILL_OUTLIERS` and
+/// `WARP_RELATIVE_MAP` have no counterpart here yet (#293).
+///
 /// The struct is `#[non_exhaustive]`; build it from [`WarpFlags::default`] (no flag set):
 ///
 /// ```
@@ -970,6 +977,9 @@ where
 /// A `dsize` with a zero side gives an empty output of that size (OpenCV would take the
 /// source size instead).
 ///
+/// [`WarpFlags`] supports `WARP_INVERSE_MAP` only: `WARP_FILL_OUTLIERS` and
+/// `WARP_RELATIVE_MAP` are not supported (#293).
+///
 /// # Errors
 ///
 /// Returns [`PureCvError::InvalidDimensions`] if `m` is not a 3x3 single-channel matrix, and
@@ -1001,7 +1011,6 @@ where
 /// .unwrap();
 /// assert_eq!(dst.data, vec![20, 30, 0]);
 /// ```
-#[allow(clippy::too_many_arguments)]
 pub fn warp_perspective_with<T>(
     src: &Matrix<T>,
     m: &Matrix<f64>,

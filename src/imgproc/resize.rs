@@ -60,7 +60,8 @@ const COEF_SCALE: f32 = 2048.0;
 /// Same as [`resize_with`]`(src, dst_size, 0.0, 0.0, InterpolationFlags::Linear)`: `u8` uses
 /// OpenCV's 11-bit fixed-point coefficients, `u16` and `i16` blend in `f32` and round half to
 /// even, `f32` and `f64` are not rounded, and an exact 2x downscale averages each 2x2 block as
-/// OpenCV does (it switches to `INTER_AREA`).
+/// OpenCV does (it switches to `INTER_AREA`), with that path's own rounding (see
+/// [`resize_with`]).
 ///
 /// # Arguments
 /// * `src`      - Input image: `u8`, `u16`, `i16`, `f32` or `f64`, any channel count.
@@ -109,6 +110,20 @@ where
 /// coefficients; float outputs are not rounded. A scale of exactly 2 in both directions
 /// averages 2x2 blocks (`INTER_AREA`), as OpenCV does. `Nearest` takes the source pixel at
 /// `floor(x / fx)`, `floor(y / fy)` (OpenCV's `INTER_NEAREST`, not `INTER_NEAREST_EXACT`).
+///
+/// The exact 2x downscale (`resizeAreaFast_`) rounds differently from the blend above:
+/// * `u8`, `u16` and `i16` with 1, 3 or 4 channels: a whole 2x2 block is
+///   `(a + b + c + d + 2) >> 2`, that is, a tie rounds up (towards +inf, also for negative
+///   `i16`) ([`ResizeAreaFastVec` L2864-L2916](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2864-L2916);
+///   the universal-intrinsics helpers round the same way with `v_rshr_pack<2>`,
+///   [L2433-L2800](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2433-L2800));
+/// * `u8`, `u16` and `i16` with any other channel count: `saturate_cast(sum * 0.25f)`, half to
+///   even ([`resize.cpp` L2969](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2969));
+/// * a block cut by the right or bottom edge, every depth: `saturate_cast((float)sum / count)`
+///   over the pixels it has, half to even for `u8`, `u16` and `i16`, unrounded for `f32`, and
+///   computed in `f32` for `f64` too
+///   ([`resize.cpp` L2993](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2993));
+/// * `f32` and `f64` whole blocks: `sum * 0.25`, unrounded.
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] for:
@@ -484,7 +499,6 @@ impl LinearCoeffs {
 /// [L2110-L2210](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2110-L2210)):
 /// each source row is blended horizontally into the work type `W`, then two such rows are
 /// blended vertically into `T`.
-#[allow(clippy::too_many_arguments)]
 fn linear_kernel<T, W, A>(
     src: &Matrix<T>,
     c: &LinearCoeffs,
