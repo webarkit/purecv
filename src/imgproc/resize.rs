@@ -213,6 +213,14 @@ where
         return Ok(src.clone());
     }
 
+    check_buffer_bytes(
+        dw,
+        dh,
+        src.channels,
+        core::mem::size_of::<T>(),
+        false,
+        ALLOC_LIMIT,
+    )?;
     if linear {
         resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y)
     } else {
@@ -238,6 +246,67 @@ fn check_source<T>(src: &Matrix<T>) -> Result<()> {
         ));
     }
     check_int(src.cols, src.rows)
+}
+
+/// The largest number of bytes one allocation may take: `isize::MAX`, which is
+/// `i32::MAX` on a 32-bit target such as wasm32.
+const ALLOC_LIMIT: usize = isize::MAX as usize;
+
+/// Checks that every buffer `resize_with` allocates for a `dw` x `dh` output with `cn`
+/// channels of `elem`-byte elements fits one allocation of at most `limit` bytes, so that a
+/// wide or tall `dsize` on a 32-bit target (wasm32) returns an error instead of panicking with
+/// "capacity overflow".
+///
+/// Always checked: the output and a `usize` per output column (`resize_nn`'s `x_ofs`). With
+/// `linear`, also the tables and rows of the `INTER_LINEAR` blend (`LinearCoeffs` and
+/// `linear_kernel`): `xofs` (`usize`) and `alpha` (`[f32; 2]`) per column, `yofs`
+/// (`[usize; 2]`) and `beta` (`[f32; 2]`) per row, the coefficients converted to the work
+/// type, and two work rows of `dw * cn` elements. The work type has `max(elem, 4)` bytes:
+/// `i32` for `u8`, `f32` for `u16`, `i16` and `f32`, `f64` for `f64`.
+///
+/// `limit` is [`ALLOC_LIMIT`] in `resize_with`; a test passes `i32::MAX` to check the 32-bit
+/// case on a 64-bit host.
+pub(crate) fn check_buffer_bytes(
+    dw: usize,
+    dh: usize,
+    cn: usize,
+    elem: usize,
+    linear: bool,
+    limit: usize,
+) -> Result<()> {
+    let too_big = || {
+        PureCvError::InvalidInput(format!(
+            "resize: a {dw}x{dh} output with {cn} channels needs a buffer larger than \
+             {limit} bytes"
+        ))
+    };
+    let fits = |count: Option<usize>, size: usize| {
+        count
+            .and_then(|n| n.checked_mul(size))
+            .filter(|&bytes| bytes <= limit)
+            .is_some()
+    };
+    let work = elem.max(4);
+    let row = dw.checked_mul(cn);
+    let mut buffers = vec![
+        (dw.checked_mul(dh).and_then(|n| n.checked_mul(cn)), elem),
+        (Some(dw), core::mem::size_of::<usize>()),
+    ];
+    if linear {
+        buffers.extend([
+            (Some(dw), core::mem::size_of::<[f32; 2]>()),
+            (Some(dw), 2 * work),
+            (Some(dh), core::mem::size_of::<[usize; 2]>()),
+            (Some(dh), core::mem::size_of::<[f32; 2]>()),
+            (Some(dh), 2 * work),
+            (row, work),
+        ]);
+    }
+    if buffers.into_iter().all(|(count, size)| fits(count, size)) {
+        Ok(())
+    } else {
+        Err(too_big())
+    }
 }
 
 /// Both sides fit OpenCV's `int`.
@@ -349,6 +418,14 @@ where
     if is_area_fast && iscale_x == 2.0 && iscale_y == 2.0 {
         return area_fast_2x(src, depth, dw, dh, len);
     }
+    check_buffer_bytes(
+        dw,
+        dh,
+        src.channels,
+        core::mem::size_of::<T>(),
+        true,
+        ALLOC_LIMIT,
+    )?;
 
     let c = LinearCoeffs::new(src.cols, src.rows, dw, dh, scale_x, scale_y);
     let to_f32 = |v: T| v.to_f32().unwrap_or(0.0);

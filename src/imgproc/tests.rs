@@ -2477,3 +2477,30 @@ mod geometric_internals {
         assert_eq!(inv, [0.5, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 1.0]);
     }
 }
+
+mod resize_internals {
+    use crate::imgproc::resize::check_buffer_bytes;
+
+    /// `i32::MAX`: `isize::MAX` on a 32-bit target such as wasm32.
+    const LIMIT_32: usize = i32::MAX as usize;
+
+    /// A `dsize` whose sides fit `i32` and whose output fits memory can still need a
+    /// coefficient table past `isize::MAX` bytes on a 32-bit target: 300M columns of
+    /// `[f32; 2]` are 2.4 GB. That must be an error, not a "capacity overflow" panic.
+    #[test]
+    fn resize_tables_past_isize_max_on_32_bit_are_rejected() {
+        let wide = 300_000_000;
+        assert!(check_buffer_bytes(wide, 1, 1, 1, true, LIMIT_32).is_err());
+        // Nearest needs one `usize` per column: 600M of them do not fit 32 bits either.
+        assert!(check_buffer_bytes(2 * wide, 1, 1, 1, false, LIMIT_32).is_err());
+        // The same per-row tables for a tall output.
+        assert!(check_buffer_bytes(1, wide, 1, 1, true, LIMIT_32).is_err());
+        // The output itself: 1G f64 elements are 8 GB.
+        assert!(check_buffer_bytes(1 << 15, 1 << 15, 1, 8, false, LIMIT_32).is_err());
+        // A product that overflows `usize` is an error, not a wrap.
+        assert!(check_buffer_bytes(usize::MAX, 2, 1, 1, true, usize::MAX).is_err());
+        // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
+        assert!(check_buffer_bytes(4096, 4096, 4, 8, true, LIMIT_32).is_ok());
+        assert!(check_buffer_bytes(wide, 1, 1, 1, true, isize::MAX as usize).is_ok());
+    }
+}
