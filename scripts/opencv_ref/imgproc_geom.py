@@ -211,6 +211,16 @@ def main() -> None:
     wp["u8_src_cols_32767"] = attempt(lambda: cv2.warpPerspective(np.zeros((1, 32767), np.uint8), ident, (1, 1), flags=cv2.INTER_LINEAR))
     wp["u8_dsize_40000x1_sum"] = attempt(lambda: int(cv2.warpPerspective(np.full((1, 1), 7, np.uint8), ident, (40000, 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).sum()))
     wp["u8_empty_src"] = attempt(lambda: cv2.warpPerspective(np.zeros((0, 0), np.uint8), ident, (2, 2), flags=cv2.INTER_NEAREST))
+    # M = s * I with an extreme s: invert() takes the closed form for 3x3 and does not
+    # rescale, so the determinant s^3 overflows to inf (1e200) or underflows to 0 (1e-200).
+    # The source is img5 rotated by 180 degrees, so that src(0, 0) is not 0.
+    img5_rot = img5[::-1, ::-1].copy()
+    wp["src_u8_5x5_rot180"] = tolist(img5_rot)
+    for s_name, s in (("1e200", 1e200), ("1e-200", 1e-200)):
+        M = np.eye(3, dtype=np.float64) * s
+        wp[f"scaled_identity_{s_name}_invert_lu"] = attempt(lambda M=M: cv2.invert(M, flags=cv2.DECOMP_LU)[1])
+        for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+            wp[f"u8_5x5_scaled_identity_{s_name}_{interp_name}_constant"] = attempt(lambda M=M, interp=interp: cv2.warpPerspective(img5_rot, M, (5, 5), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

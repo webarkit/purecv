@@ -2374,6 +2374,68 @@ fn warp_perspective_singular_m_maps_to_origin() {
     );
 }
 
+/// `warp_perspective` of the 5x5 pattern rotated by 180 degrees (so that `src(0, 0)`, 144, is
+/// neither 0 nor the border value) with `M = s * I`, a constant border and border value 9.
+fn warp_scaled_identity_5x5(s: f64, interpolation: InterpolationFlags) -> Vec<u8> {
+    let mut data = pattern_u8(5, 5, 1).data;
+    data.reverse();
+    let src = Matrix::from_vec(5, 5, 1, data);
+    let m = m3([s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s]);
+    warp_perspective(
+        &src,
+        &m,
+        Size2i::new(5, 5),
+        interpolation,
+        BorderTypes::Constant,
+        Scalar::all(9),
+    )
+    .unwrap()
+    .data
+}
+
+/// `M = s * I` with an extreme `s`. OpenCV's `invert` takes the closed form for a 3x3 matrix
+/// and does not rescale, and neither does purecv:
+/// * `s = 1e200`: the determinant `s^3` overflows to inf, `1 / det` is 0 and the diagonal of
+///   the inverse is `inf * 0 = NaN` (`scaled_identity_1e200_invert_lu`); every source point is
+///   NaN, so every pixel takes the border value, for linear and nearest;
+/// * `s = 1e-200`: the determinant underflows to 0, the inverse is all zeros
+///   (`scaled_identity_1e-200_invert_lu`) and every point maps to (0, 0), as for a singular M;
+///   linear takes `src(0, 0)` everywhere. Nearest is the ignored test below (#293).
+#[test]
+fn warp_perspective_extreme_scaled_identity_matches_opencv() {
+    let (lin, nn) = (InterpolationFlags::Linear, InterpolationFlags::Nearest);
+    // imgproc_geom.py: "warp_perspective", u8_5x5_scaled_identity_1e200_{linear,nearest}_constant,
+    // u8_5x5_scaled_identity_1e-200_linear_constant
+    assert_eq!(
+        warp_scaled_identity_5x5(1e200, lin),
+        OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E200_LINEAR_CONSTANT,
+        "1e200 linear"
+    );
+    assert_eq!(
+        warp_scaled_identity_5x5(1e200, nn),
+        OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E200_NEAREST_CONSTANT,
+        "1e200 nearest"
+    );
+    assert_eq!(
+        warp_scaled_identity_5x5(1e-200, lin),
+        OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_LINEAR_CONSTANT,
+        "1e-200 linear"
+    );
+}
+
+/// Nearest with `M = 1e-200 * I`: the inverse is all zeros, so `W = 0` everywhere. OpenCV
+/// maps such points to (0, 0) and takes `src(0, 0)` (144); purecv's nearest path treats
+/// `|W| <= 1e-10` as outside the image and gives the border value (9).
+#[test]
+#[ignore = "diverges from OpenCV 4.10.0, see #293"]
+fn warp_perspective_nearest_tiny_scaled_identity_maps_to_origin() {
+    // imgproc_geom.py: "warp_perspective", u8_5x5_scaled_identity_1e-200_nearest_constant
+    assert_eq!(
+        warp_scaled_identity_5x5(1e-200, InterpolationFlags::Nearest),
+        OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_NEAREST_CONSTANT
+    );
+}
+
 /// `WARP_INVERSE_MAP`: M is the dst -> src map and is not inverted. `WarpFlags` is
 /// `#[non_exhaustive]`, so code outside purecv builds it from `default()`.
 #[test]
@@ -4142,6 +4204,14 @@ mod ocv {
     pub const OCV_WARP_PERSPECTIVE_F32_PERSP_LINEAR_CONSTANT: [f32; 64] = [73.6875, 129.19727, 100.59082, 75.28418, 53.458984, 34.963867, 20.43457, 10.025391, 86.71875, 217.5625, 186.46875, 155.375, 122.25, 88.25, 52.3125, 15.911133, 69.09375, 223.9375, 192.9375, 160.96875, 127.9375, 94.03125, 58.09375, 17.882812, 51.46875, 230.5, 199.5, 167.53125, 134.6875, 99.8125, 64.0625, 20.126953, 27.0, 237.0625, 206.15625, 174.28125, 140.46875, 105.78125, 70.03125, 24.017578, 16.11914, 227.71875, 212.90625, 181.125, 147.40625, 111.75, 75.125, 26.964844, 18.57129, 203.34375, 219.65625, 181.34668, 135.0, 94.25391, 58.04883, 21.301758, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_I16_PERSP_LINEAR_CONSTANT: [i16; 64] = [-933, 6691, 3928, 1590, -298, -1757, -2705, -384, -4813, 12066, 8054, 4043, -230, -4616, -9252, -2362, -7087, 12888, 8889, 4765, 504, -3870, -8506, -2571, -9361, 13734, 9736, 5612, 1375, -3124, -7736, -2745, -12517, 14581, 10594, 6482, 2120, -2354, -6966, -3170, -12994, 13376, 11465, 7365, 3015, -1584, -6309, -3253, -11287, 10231, 12336, 7857, 3269, -597, -3877, -1999, -9, -9, -9, -9, -9, -9, -9, -9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E200_LINEAR_CONSTANT: [u8; 25] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E200_NEAREST_CONSTANT: [u8; 25] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_LINEAR_CONSTANT: [u8; 25] = [144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_NEAREST_CONSTANT: [u8; 25] = [144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_LINEAR_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
