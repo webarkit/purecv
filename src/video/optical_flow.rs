@@ -405,6 +405,24 @@ fn validate_lk_pyramid(pyramid: &OpticalFlowPyramid) -> Result<()> {
     Ok(())
 }
 
+fn validate_lk_window(win_size: Size2i) -> Result<()> {
+    // Mirrors OpenCV's `CV_Assert(winSize.width > 2 && winSize.height > 2)`.
+    if win_size.width < 3 || win_size.height < 3 {
+        return Err(PureCvError::InvalidInput(format!(
+            "calc_optical_flow_pyramid_lk: win_size must be at least 3x3, got {}x{}",
+            win_size.width, win_size.height
+        )));
+    }
+    // LK uses i32 for both the sample count and the index within a patch.
+    if win_size.width.checked_mul(win_size.height).is_none() {
+        return Err(PureCvError::InvalidInput(format!(
+            "calc_optical_flow_pyramid_lk: win_size area must fit in i32, got {}x{}",
+            win_size.width, win_size.height
+        )));
+    }
+    Ok(())
+}
+
 /// Sampling pattern of an LK tracking window, matching OpenCV's
 /// `halfWin((winSize.width-1)*0.5f, (winSize.height-1)*0.5f)`
 /// (`modules/video/src/lkpyramid.cpp`, see #144): exactly
@@ -420,7 +438,7 @@ struct TrackingWindow {
 }
 
 impl TrackingWindow {
-    /// `win_size` must already be validated (both sides >= 3).
+    /// `win_size` must have passed [`validate_lk_window`].
     fn new(win_size: Size2i) -> Self {
         Self {
             width: win_size.width,
@@ -837,7 +855,8 @@ pub(super) fn normalize_lk_criteria(criteria: TermCriteria) -> (i32, f64) {
 ///   together with [`OPTFLOW_USE_INITIAL_FLOW`]; ignored otherwise.
 ///   Non-finite initial estimates are marked lost.
 /// * `win_size`            — Size of the search window at each pyramid level;
-///   both sides must be at least 3. As in OpenCV, the window holds exactly
+///   both sides must be at least 3 and the area must fit in `i32`.
+///   As in OpenCV, the window holds exactly
 ///   `width x height` samples centred on the point, at offsets
 ///   `k - (n - 1) / 2` for `k = 0..n`, so an even size samples at
 ///   half-integer offsets via bilinear interpolation.
@@ -877,7 +896,7 @@ pub(super) fn normalize_lk_criteria(criteria: TermCriteria) -> (i32, f64) {
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] if either input image is not
-/// single-channel or `win_size` is smaller than 3x3, and
+/// single-channel, either window side is below 3 or the area exceeds `i32::MAX`, and
 /// [`PureCvError::InvalidDimensions`] if the images' dimensions differ.
 ///
 /// # Example
@@ -930,14 +949,7 @@ pub fn calc_optical_flow_pyramid_lk(
                 .to_string(),
         ));
     }
-    // Mirrors OpenCV's `CV_Assert(winSize.width > 2 && winSize.height > 2)`.
-    if win_size.width < 3 || win_size.height < 3 {
-        return Err(PureCvError::InvalidInput(format!(
-            "calc_optical_flow_pyramid_lk: win_size must be at least 3x3, got {}x{}",
-            win_size.width, win_size.height
-        )));
-    }
-
+    validate_lk_window(win_size)?;
     validate_lk_matrix(prev_img)?;
     validate_lk_matrix(next_img)?;
     if prev_pts.is_empty() {
@@ -1019,7 +1031,7 @@ pub fn calc_optical_flow_pyramid_lk(
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] for invalid channel counts, derivative
 /// counts, non-integer/out-of-range image or derivative values, empty pyramids,
-/// windows smaller than 3x3 or mismatched initial flow;
+/// windows smaller than 3x3 or with area exceeding `i32::MAX`, or mismatched initial flow;
 /// [`PureCvError::InvalidDimensions`] for malformed buffers or level dimensions.
 ///
 /// # Example
@@ -1054,11 +1066,7 @@ pub fn calc_optical_flow_pyramid_lk_with_pyramids(
 ) -> Result<(Vec<Point2f>, Vec<u8>, Vec<f32>)> {
     validate_lk_pyramid(prev_pyramid)?;
     validate_lk_pyramid(next_pyramid)?;
-    if win_size.width < 3 || win_size.height < 3 {
-        return Err(PureCvError::InvalidInput(
-            "LK window must be at least 3x3".to_string(),
-        ));
-    }
+    validate_lk_window(win_size)?;
     let actual_levels = (max_level.max(0) as usize + 1)
         .min(prev_pyramid.levels.len())
         .min(next_pyramid.levels.len());
