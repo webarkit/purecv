@@ -2861,26 +2861,32 @@ impl Default for MatVector {
 //  JS-side enum constants: Histogram comparison methods
 // ---------------------------------------------------------------------------
 
+/// OpenCV's `HISTCMP_CORREL` (0).
 #[wasm_bindgen(js_name = "HIST_CMP_CORREL")]
 pub fn hist_cmp_correl() -> i32 {
     0
 }
+/// OpenCV's `HISTCMP_CHISQR` (1).
 #[wasm_bindgen(js_name = "HIST_CMP_CHISQR")]
 pub fn hist_cmp_chisqr() -> i32 {
     1
 }
-#[wasm_bindgen(js_name = "HIST_CMP_CHISQR_ALT")]
-pub fn hist_cmp_chisqr_alt() -> i32 {
-    2
-}
+/// OpenCV's `HISTCMP_INTERSECT` (2).
 #[wasm_bindgen(js_name = "HIST_CMP_INTERSECT")]
 pub fn hist_cmp_intersect() -> i32 {
-    3
+    2
 }
+/// OpenCV's `HISTCMP_BHATTACHARYYA` (3), also `HISTCMP_HELLINGER`.
 #[wasm_bindgen(js_name = "HIST_CMP_BHATTACHARYYA")]
 pub fn hist_cmp_bhattacharyya() -> i32 {
+    3
+}
+/// OpenCV's `HISTCMP_CHISQR_ALT` (4).
+#[wasm_bindgen(js_name = "HIST_CMP_CHISQR_ALT")]
+pub fn hist_cmp_chisqr_alt() -> i32 {
     4
 }
+/// OpenCV's `HISTCMP_KL_DIV` (5).
 #[wasm_bindgen(js_name = "HIST_CMP_KL_DIV")]
 pub fn hist_cmp_kl_div() -> i32 {
     5
@@ -2890,9 +2896,9 @@ fn hist_comp_method_from_i32(m: i32) -> Result<HistCompMethods, JsError> {
     match m {
         0 => Ok(HistCompMethods::Correl),
         1 => Ok(HistCompMethods::ChiSqr),
-        2 => Ok(HistCompMethods::ChiSqrAlt),
-        3 => Ok(HistCompMethods::Intersection),
-        4 => Ok(HistCompMethods::Bhattacharyya),
+        2 => Ok(HistCompMethods::Intersection),
+        3 => Ok(HistCompMethods::Bhattacharyya),
+        4 => Ok(HistCompMethods::ChiSqrAlt),
         5 => Ok(HistCompMethods::KullbackLeibler),
         _ => Err(JsError::new(&format!("Unknown hist comp method: {m}"))),
     }
@@ -3308,7 +3314,8 @@ pub fn calc_back_project_non_uniform(
 ///
 /// * h1     - First input histogram (CV_32FC1).
 /// * h2     - Second input histogram of the same size as h1 (CV_32FC1).
-/// * method - Comparison method: HIST_CMP_CORREL, HIST_CMP_CHISQR, etc.
+/// * method - Comparison method, one of the `HIST_CMP_*` constants, which carry OpenCV's
+///   `HISTCMP_*` values (0 = correlation ... 5 = KL divergence). Any other value is an error.
 #[wasm_bindgen(js_name = "compareHist")]
 pub fn compare_hist(h1: &Mat, h2: &Mat, method: i32) -> Result<f64, JsError> {
     let m1 = require_f32(h1, "compareHist (h1)")?;

@@ -2,8 +2,9 @@
 
 use purecv_wasm::{
     bilateral_filter, calc_back_project_uniform, calc_hist_uniform, compare_hist, equalize_hist,
-    find_homography_wasm, hist_cmp_correl, median_blur, rodrigues_wasm, solve_pnp_wasm, Mat,
-    MatVector, Point2fVector, Point3fVector, WasmClahe,
+    find_homography_wasm, hist_cmp_bhattacharyya, hist_cmp_chisqr, hist_cmp_chisqr_alt,
+    hist_cmp_correl, hist_cmp_intersect, hist_cmp_kl_div, median_blur, rodrigues_wasm,
+    solve_pnp_wasm, Mat, MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
 use purecv_wasm::{wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
 use wasm_bindgen_test::*;
@@ -283,4 +284,35 @@ fn test_build_pyramid_rejects_constant_border() {
     let src = Mat::from_u8_data(8, 8, 1, &[10u8; 64]).unwrap();
     assert_eq!(wasm_build_pyramid(&src, 2, 4).unwrap().len(), 3);
     assert!(wasm_build_pyramid(&src, 0, 0).is_err());
+}
+
+/// The `HIST_CMP_*` constants are OpenCV's `HISTCMP_*` values, and `compareHist` takes them
+/// (#239). Expected scores: `scripts/opencv_ref/imgproc_color_hist.py`, "compare_hist".
+#[wasm_bindgen_test]
+fn test_hist_cmp_constants_match_opencv() {
+    assert_eq!(hist_cmp_correl(), 0);
+    assert_eq!(hist_cmp_chisqr(), 1);
+    assert_eq!(hist_cmp_intersect(), 2);
+    assert_eq!(hist_cmp_bhattacharyya(), 3);
+    assert_eq!(hist_cmp_chisqr_alt(), 4);
+    assert_eq!(hist_cmp_kl_div(), 5);
+
+    let h1 = Mat::from_f32_data(6, 1, 1, &[1.0, 2.0, 3.0, 0.0, 5.0, 0.5]).unwrap();
+    let h2 = Mat::from_f32_data(6, 1, 1, &[1.5, 0.0, 3.0, 1.0, 4.0, 0.5]).unwrap();
+    for (method, expected) in [
+        (hist_cmp_correl(), 0.8117281367244044),
+        (hist_cmp_chisqr(), 2.45),
+        (hist_cmp_intersect(), 8.5),
+        (hist_cmp_bhattacharyya(), 0.37734127902696846),
+        (hist_cmp_chisqr_alt(), 6.4222222222222225),
+        (hist_cmp_kl_div(), 48.148248869463686),
+    ] {
+        let score = compare_hist(&h1, &h2, method).unwrap();
+        assert!(
+            (score - expected).abs() <= 1e-12,
+            "method {method}: {score} vs {expected}"
+        );
+    }
+    assert!(compare_hist(&h1, &h2, 6).is_err());
+    assert!(compare_hist(&h1, &h2, -1).is_err());
 }
