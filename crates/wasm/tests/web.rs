@@ -1,10 +1,10 @@
 #![cfg(target_arch = "wasm32")]
 
 use purecv_wasm::{
-    bilateral_filter, calc_back_project_uniform, calc_hist_uniform, compare_hist, equalize_hist,
-    find_homography_wasm, hist_cmp_bhattacharyya, hist_cmp_chisqr, hist_cmp_chisqr_alt,
-    hist_cmp_correl, hist_cmp_intersect, hist_cmp_kl_div, median_blur, rodrigues_wasm,
-    solve_pnp_wasm, Mat, MatVector, Point2fVector, Point3fVector, WasmClahe,
+    bilateral_filter, calc_back_project_non_uniform, calc_back_project_uniform, calc_hist_uniform,
+    compare_hist, equalize_hist, find_homography_wasm, hist_cmp_bhattacharyya, hist_cmp_chisqr,
+    hist_cmp_chisqr_alt, hist_cmp_correl, hist_cmp_intersect, hist_cmp_kl_div, median_blur,
+    rodrigues_wasm, solve_pnp_wasm, Mat, MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
 use purecv_wasm::{wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
 use wasm_bindgen_test::*;
@@ -191,7 +191,48 @@ fn test_calc_back_project_2d_shape() {
     // channel 0 (value 1, range [0,2), 2 bins) -> bin 1
     // channel 1 (value 7, range [0,8), 4 bins)  -> bin 3
     // flat index with strides [4, 1] -> 1*4 + 3 = 7 -> hist.data[7] = 80.0
-    assert_eq!(bp.data_f32().unwrap(), vec![80.0]);
+    assert_eq!(bp.data_u8().unwrap(), vec![80u8]);
+}
+
+/// Back-projects `hist` (8 bins over [0, 8)) onto `img` with both bindings; the non-uniform
+/// boundaries 0, 1, ..., 8 describe the same bins as the uniform range.
+fn back_project_both(img: &Mat, hist: &[f32], scale: f32) -> [Mat; 2] {
+    let mut mv = MatVector::new();
+    mv.push(img);
+    let hist = Mat::from_f32_data(8, 1, 1, hist).unwrap();
+    let edges: Vec<f32> = (0..9).map(|v| v as f32).collect();
+    let ranges = js_sys::Array::of1(&js_sys::Float32Array::from(&edges[..]));
+    [
+        calc_back_project_uniform(&mv, &[0], &[8], &hist, &[0.0, 8.0], scale).unwrap(),
+        calc_back_project_non_uniform(&mv, &[0], &[8], &hist, ranges, scale).unwrap(),
+    ]
+}
+
+// Expected values: scripts/opencv_ref/imgproc_color_hist.py, "calc_back_project",
+// `u8_ties_negative`.
+#[wasm_bindgen_test]
+fn test_calc_back_project_u8_image_returns_u8() {
+    let img = Mat::from_u8_data(1, 9, 1, &[0u8, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let hist = [0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0];
+    for bp in back_project_both(&img, &hist, 1.0) {
+        assert!(bp.data_f32().is_err());
+        assert_eq!(bp.data_u8().unwrap(), vec![0u8, 2, 2, 4, 0, 0, 254, 255, 0]);
+    }
+}
+
+// Expected values: scripts/opencv_ref/imgproc_color_hist.py, "calc_back_project",
+// `f32_negative`.
+#[wasm_bindgen_test]
+fn test_calc_back_project_f32_image_returns_f32() {
+    let data: Vec<f32> = (0..9).map(|v| v as f32).collect();
+    let img = Mat::from_f32_data(1, 9, 1, &data).unwrap();
+    let hist = [-2.5, 0.25, 300.5, -1000.0, 0.1, 70000.0, 1.0, -0.75];
+    for bp in back_project_both(&img, &hist, 1.5) {
+        assert_eq!(
+            bp.data_f32().unwrap(),
+            vec![-3.75, 0.375, 450.75, -1500.0, 0.15, 105000.0, 1.5, -1.125, 0.0]
+        );
+    }
 }
 
 #[wasm_bindgen_test]

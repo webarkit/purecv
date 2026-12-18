@@ -93,6 +93,7 @@ const hist = calcHistUniform(images, channels, undefined, histSize, ranges, fals
 `histSize` argument (right after `channels`) describing the shape the
 histogram was built with — a flat histogram's bin count alone can't be
 unambiguously reconstructed into a multi-dimensional shape (e.g. 8 bins
-could be `[8]` or `[2, 4]`).
+could be `[8]` or `[2, 4]`). Both return a Mat of the images' depth, like OpenCV:
+read it with `dataU8()` for `CV_8U` images and `dataF32()` for `CV_32F` images.
 
 Note: To interface between JavaScript Typed Arrays and `purecv-wasm`, please use the available getter functions (`.data()`) which directly retrieve a Float32Array or Uint8Array view into WASM memory.

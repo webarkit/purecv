@@ -51,7 +51,7 @@
 //! `docs/parity/AGENTS.md`).
 
 use purecv::core::types::{BorderTypes, Point2i, Scalar, Size, Size2i, TermCriteria, TermType};
-use purecv::core::{Matrix, Point2f, PureCvError};
+use purecv::core::{Matrix, Point2f, PureCvError, SaturateCast};
 use purecv::imgproc::*;
 
 use ocv::*;
@@ -3248,6 +3248,11 @@ fn calc_hist_uniform_matches_opencv() {
     );
 }
 
+/// The values of any depth as `f32`; exact for `u8`, `u16` and `f32`.
+fn values<T: Into<f32> + Copy>(m: &Matrix<T>) -> Vec<f32> {
+    m.data.iter().map(|&v| v.into()).collect()
+}
+
 #[test]
 fn calc_back_project_matches_opencv() {
     let img = pattern_u8(8, 8, 1);
@@ -3265,65 +3270,180 @@ fn calc_back_project_matches_opencv() {
         None,
     )
     .unwrap();
-    let cases: [(&str, Matrix<f32>, &[f32]); 6] = [
+    let cases: [(&str, Vec<f32>, &[f32]); 6] = [
         (
             "scale 1",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 1.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE1,
         ),
         (
             "scale 0.5",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 0.5).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 0.5).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE0_5,
         ),
         (
             "scale 50",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 50.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 50.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE50_SATURATES,
         ),
         (
             "out of range",
-            calc_back_project(&[&img], &[0], &[4], &h4, &[uni(50.0, 200.0)], 1.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[4], &h4, &[uni(50.0, 200.0)], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_4BINS_50_200_OUT_OF_RANGE_ZERO,
         ),
         (
             "f32 src",
-            calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[r256()], 1.0).unwrap(),
+            values(&calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[r256()], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_F32_8BINS_SCALE1,
         ),
         (
             "2-D",
-            calc_back_project(&[&img3], &[0, 2], &[4, 4], &h2, &[r256(), r256()], 1.0).unwrap(),
+            values(
+                &calc_back_project(&[&img3], &[0, 2], &[4, 4], &h2, &[r256(), r256()], 1.0)
+                    .unwrap(),
+            ),
             &OCV_CALC_BACK_PROJECT_U8C3_CH0_CH2_SCALE1,
         ),
     ];
     for (what, bp, expected) in cases {
-        assert_close(&bp.data, expected, 0.0, what);
+        assert_close(&bp, expected, 0.0, what);
     }
 }
 
 /// OpenCV writes the back projection in the images' depth: u8 images get
 /// `saturate_cast<uchar>(h * scale)` (rounded), f32 images get the unclamped product.
-/// purecv always returns f32, unrounded, clamped to [0, 255].
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #240"]
 fn calc_back_project_output_depth() {
     let img = pattern_u8(8, 8, 1);
     let h8 = calc_hist(&[&img], &[0], None, &[8], &[uni(0.0, 256.0)], false, None).unwrap();
     let u = calc_back_project(&[&img], &[0], &[8], &h8, &[uni(0.0, 256.0)], 0.3).unwrap();
     assert_close(
-        &u.data,
+        &values(&u),
         &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE0_3,
         0.0,
         "u8 rounds",
     );
     let f = calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[uni(0.0, 256.0)], 50.0).unwrap();
     assert_close(
-        &f.data,
+        &values(&f),
         &OCV_CALC_BACK_PROJECT_F32_8BINS_SCALE50,
         0.0,
         "f32 not clamped",
     );
+}
+
+/// Projects `hist` (8 bins over [0, 8)) onto a one-row image of `pixels`; pixel value `i`
+/// reads bin `i` and 8 is out of range (`project` in `imgproc_color_hist.py`).
+fn project_row<T>(pixels: &[i64], hist: [f32; 8], scale: f32) -> Result<Matrix<T>, PureCvError>
+where
+    T: SaturateCast + num_traits::ToPrimitive + Default + Send + Sync + 'static,
+{
+    let row = pixels.iter().map(|&v| T::saturate_from_i64(v)).collect();
+    let img = Matrix::from_vec(1, pixels.len(), 1, row);
+    let hist = Matrix::from_vec(8, 1, 1, hist.to_vec());
+    calc_back_project(&[&img], &[0], &[8], &hist, &[uni(0.0, 8.0)], scale)
+}
+
+/// The script's 1x9 image `px9`: every bin once, then the out-of-range value.
+const RAMP: [i64; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_ties_negative` and `u16_ties_saturates`.
+/// `saturate_cast` rounds ties to even and clamps to the range of the images' depth.
+#[test]
+fn calc_back_project_rounds_and_saturates_to_the_image_depth() {
+    let u8_hist = [0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0];
+    assert_close(
+        &values(&project_row::<u8>(&RAMP, u8_hist, 1.0).unwrap()),
+        &[0.0, 2.0, 2.0, 4.0, 0.0, 0.0, 254.0, 255.0, 0.0],
+        0.0,
+        "u8",
+    );
+    let u16_hist = [2.5, 3.5, 300.0, 65534.5, 65535.5, 70000.0, -3.0, 0.4];
+    assert_close(
+        &values(&project_row::<u16>(&RAMP, u16_hist, 1.0).unwrap()),
+        &[2.0, 4.0, 300.0, 65534.0, 65535.0, 65535.0, 0.0, 0.0, 0.0],
+        0.0,
+        "u16",
+    );
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_ties_negative_1x4` and
+/// `u16_ties_saturates_1x4`. The same conversion when the image has fewer pixels than the
+/// histogram has bins, where purecv converts per pixel instead of per bin.
+#[test]
+fn calc_back_project_with_fewer_pixels_than_bins() {
+    let pixels = [2, 5, 7, 8];
+    let u8_hist = [0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0];
+    let u8_bp = project_row::<u8>(&pixels, u8_hist, 1.0).unwrap();
+    assert_close(&values(&u8_bp), &[2.0, 0.0, 255.0, 0.0], 0.0, "u8");
+    let u16_hist = [2.5, 3.5, 300.0, 65534.5, 65535.5, 70000.0, -3.0, 0.4];
+    let u16_bp = project_row::<u16>(&pixels, u16_hist, 1.0).unwrap();
+    assert_close(&values(&u16_bp), &[300.0, 65535.0, 0.0, 0.0], 0.0, "u16");
+}
+
+/// The documented difference, `imgproc_color_hist.py`, "calc_back_project":
+/// `u8_product_2pow31` and `u16_product_2pow31`. For the products of 2^31 or more (pixels 1,
+/// 2 and 3) OpenCV's `cvRound` overflows and gives 0; purecv clamps to the maximum, see
+/// `SaturateCast`. The other pixels are OpenCV's.
+#[test]
+fn calc_back_project_clamps_products_of_2_pow_31() {
+    let hist = [2147483520.0, 2147483648.0, 3e9, 1e12, -3e9, 1.0, 2.0, 3.0];
+    for (bp, max) in [
+        (values(&project_row::<u8>(&RAMP, hist, 1.0).unwrap()), 255.0),
+        (
+            values(&project_row::<u16>(&RAMP, hist, 1.0).unwrap()),
+            65535.0,
+        ),
+    ] {
+        let expected = [max, max, max, max, 0.0, 1.0, 2.0, 3.0, 0.0];
+        assert_close(&bp, &expected, 0.0, "clamped");
+    }
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_float_product` and `u16_float_product`.
+/// `25 * 0.1f` is the tie 2.5 in `f32` (-> 2) and lies above it in `f64` (-> 3).
+#[test]
+fn calc_back_project_multiplies_in_f32() {
+    let hist = [25.0, 35.0, 45.0, 65.0, 85.0, 5.0, 15.0, 24.0];
+    let expected = [2.0, 4.0, 4.0, 6.0, 8.0, 0.0, 2.0, 2.0, 0.0];
+    let u8_bp = project_row::<u8>(&RAMP, hist, 0.1).unwrap();
+    assert_close(&values(&u8_bp), &expected, 0.0, "u8");
+    let u16_bp = project_row::<u16>(&RAMP, hist, 0.1).unwrap();
+    assert_close(&values(&u16_bp), &expected, 0.0, "u16");
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `f32_negative`. `f32` images get the plain
+/// product: negative values and values above 255 are kept.
+#[test]
+fn calc_back_project_f32_is_not_clamped() {
+    let hist = [-2.5, 0.25, 300.5, -1000.0, 0.1, 70000.0, 1.0, -0.75];
+    assert_close(
+        &values(&project_row::<f32>(&RAMP, hist, 1.5).unwrap()),
+        &[
+            -3.75, 0.375, 450.75, -1500.0, 0.15, 105000.0, 1.5, -1.125, 0.0,
+        ],
+        0.0,
+        "f32",
+    );
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `rejected_int8`, `rejected_int16`,
+/// `rejected_int32` and `rejected_float64`, all error -210 (`StsUnsupportedFormat`).
+#[test]
+fn calc_back_project_rejects_other_depths() {
+    fn rejected<T>() -> bool
+    where
+        T: SaturateCast + num_traits::ToPrimitive + Default + Send + Sync + 'static,
+    {
+        matches!(
+            project_row::<T>(&RAMP, [1.0; 8], 1.0),
+            Err(PureCvError::InvalidInput(_))
+        )
+    }
+    assert!(rejected::<i8>(), "i8");
+    assert!(rejected::<i16>(), "i16");
+    assert!(rejected::<i32>(), "i32");
+    assert!(rejected::<f64>(), "f64");
 }
 
 #[test]

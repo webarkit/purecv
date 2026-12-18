@@ -1863,10 +1863,7 @@ mod imgproc_tests {
             1.0,
         )
         .unwrap();
-        assert_eq!(
-            bp.data,
-            vec![10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0]
-        );
+        assert_eq!(bp.data, vec![10u8, 10, 20, 20, 30, 30, 40, 40]);
     }
 
     #[test]
@@ -1895,7 +1892,7 @@ mod imgproc_tests {
         // channel 0 (value 1, range [0,2), 2 bins) -> bin 1
         // channel 1 (value 7, range [0,8), 4 bins)  -> bin 3
         // flat index with strides [4, 1] -> 1*4 + 3 = 7 -> hist.data[7] = 80.0
-        assert_eq!(bp.data, vec![80.0]);
+        assert_eq!(bp.data, vec![80u8]);
     }
 
     #[test]
@@ -2327,7 +2324,7 @@ mod imgproc_tests {
             2.0,
         )
         .unwrap();
-        assert_eq!(bp.data, vec![20.0, 40.0, 60.0, 80.0]);
+        assert_eq!(bp.data, vec![20u8, 40, 60, 80]);
     }
 
     #[test]

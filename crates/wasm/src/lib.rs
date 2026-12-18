@@ -3141,7 +3141,11 @@ pub fn calc_hist_non_uniform(
 ///   histogram could be `[8]` or `[2, 4]`), so it must be supplied explicitly.
 /// * hist      - Input histogram Mat (CV_32FC1).
 /// * ranges    - Flat array of [min_0, max_0, min_1, max_1, ...] per dimension.
-/// * scale     - Optional scale factor for the output back projection image.
+/// * scale     - Scale factor for the output back projection image.
+///
+/// Returns a single-channel Mat of the images' depth, like OpenCV: u8 images give a u8 Mat
+/// (read it with `dataU8()`) with `hist * scale` rounded and clamped to 0..255, f32 images give
+/// an f32 Mat (`dataF32()`) with the plain product. Pixels outside the ranges are 0.
 #[wasm_bindgen(js_name = "calcBackProjectUniform")]
 pub fn calc_back_project_uniform(
     images: &MatVector,
@@ -3172,7 +3176,7 @@ pub fn calc_back_project_uniform(
     let h = require_f32(hist, "calc_back_project_uniform (hist)")?;
 
     let first = &images.inner[0];
-    let bp = match first {
+    let data = match first {
         DynamicMatrix {
             data: DynamicData::U8(_),
         } => {
@@ -3186,8 +3190,9 @@ pub fn calc_back_project_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::U8(bp)
         }
         DynamicMatrix {
             data: DynamicData::F32(_),
@@ -3202,8 +3207,9 @@ pub fn calc_back_project_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::F32(bp)
         }
         _ => {
             return Err(JsError::new(
@@ -3213,9 +3219,7 @@ pub fn calc_back_project_uniform(
     };
 
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(bp),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
@@ -3228,7 +3232,11 @@ pub fn calc_back_project_uniform(
 ///   histogram could be `[8]` or `[2, 4]`), so it must be supplied explicitly.
 /// * hist      - Input histogram Mat (CV_32FC1).
 /// * ranges    - Array of Float32Arrays containing bin boundaries.
-/// * scale     - Optional scale factor for the output back projection image.
+/// * scale     - Scale factor for the output back projection image.
+///
+/// Returns a single-channel Mat of the images' depth, like OpenCV: u8 images give a u8 Mat
+/// (read it with `dataU8()`) with `hist * scale` rounded and clamped to 0..255, f32 images give
+/// an f32 Mat (`dataF32()`) with the plain product. Pixels outside the ranges are 0.
 #[wasm_bindgen(js_name = "calcBackProjectNonUniform")]
 pub fn calc_back_project_non_uniform(
     images: &MatVector,
@@ -3263,7 +3271,7 @@ pub fn calc_back_project_non_uniform(
     let h = require_f32(hist, "calc_back_project_non_uniform (hist)")?;
 
     let first = &images.inner[0];
-    let bp = match first {
+    let data = match first {
         DynamicMatrix {
             data: DynamicData::U8(_),
         } => {
@@ -3277,8 +3285,9 @@ pub fn calc_back_project_non_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::U8(bp)
         }
         DynamicMatrix {
             data: DynamicData::F32(_),
@@ -3293,8 +3302,9 @@ pub fn calc_back_project_non_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::F32(bp)
         }
         _ => {
             return Err(JsError::new(
@@ -3304,9 +3314,7 @@ pub fn calc_back_project_non_uniform(
     };
 
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(bp),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 

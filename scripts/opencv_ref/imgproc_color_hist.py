@@ -194,6 +194,37 @@ def main() -> None:
     bp["u8c3_ch0_ch2_scale1"] = tolist(cv2.calcBackProject([img8c3], [0, 2], hist2, [0, 256, 0, 256], 1.0))
     bp["dtype"] = str(cv2.calcBackProject([img8], [0], hist8, [0, 256], 1.0).dtype)
     bp["dtype_f32_src"] = str(cv2.calcBackProject([img32], [0], hist8, [0, 256], 1.0).dtype)
+    # Output depth (#240). Explicit histograms: pixel i falls in bin i of [0, 8), and the last pixel (8)
+    # is out of range, so each output row is saturate_cast<depth>(hist[i] * (float)scale), then 0.
+    px9 = np.arange(9, dtype=np.uint8).reshape(1, 9)
+
+    def project(hist, dtype, scale, img=px9):
+        h8 = np.array(hist, np.float32).reshape(8, 1)
+        return cv2.calcBackProject([img.astype(dtype)], [0], h8, [0, 8], scale)
+
+    depth_cases = {
+        # ties to even, negatives and saturation at 255
+        "u8_ties_negative": ([0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0], np.uint8, 1.0),
+        # ties to even, negatives and saturation at 65535
+        "u16_ties_saturates": ([2.5, 3.5, 300.0, 65534.5, 65535.5, 70000.0, -3.0, 0.4], np.uint16, 1.0),
+        # the product is taken in float: 25 * 0.1f is 2.5 (-> 2) there and 2.5000000373 (-> 3) in double
+        "u8_float_product": ([25.0, 35.0, 45.0, 65.0, 85.0, 5.0, 15.0, 24.0], np.uint8, 0.1),
+        "u16_float_product": ([25.0, 35.0, 45.0, 65.0, 85.0, 5.0, 15.0, 24.0], np.uint16, 0.1),
+        # neither rounded nor clamped
+        "f32_negative": ([-2.5, 0.25, 300.5, -1000.0, 0.1, 70000.0, 1.0, -0.75], np.float32, 1.5),
+        # products of 2^31 or more: cvRound overflows (src/core/saturate.rs); purecv clamps to the maximum
+        "u8_product_2pow31": ([2147483520.0, 2147483648.0, 3e9, 1e12, -3e9, 1.0, 2.0, 3.0], np.uint8, 1.0),
+        "u16_product_2pow31": ([2147483520.0, 2147483648.0, 3e9, 1e12, -3e9, 1.0, 2.0, 3.0], np.uint16, 1.0),
+    }
+    for name, (hist, dtype, scale) in depth_cases.items():
+        out = project(hist, dtype, scale)
+        bp[name] = {"hist": hist, "scale": scale, "dtype": str(out.dtype), "out": tolist(out.ravel())}
+    # fewer pixels than bins: the first two histograms on a 1x4 image
+    px4 = np.array([[2, 5, 7, 8]], np.uint8)
+    bp["u8_ties_negative_1x4"] = tolist(project(depth_cases["u8_ties_negative"][0], np.uint8, 1.0, px4).ravel())
+    bp["u16_ties_saturates_1x4"] = tolist(project(depth_cases["u16_ties_saturates"][0], np.uint16, 1.0, px4).ravel())
+    for dtype in (np.int8, np.int16, np.int32, np.float64):
+        bp[f"rejected_{np.dtype(dtype).name}"] = attempt(lambda: project([1.0] * 8, dtype, 1.0))
     results["calc_back_project"] = bp
 
     # --- compareHist

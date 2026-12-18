@@ -45,9 +45,10 @@ use crate::core::error::Result;
 use crate::core::logging::tags;
 use crate::core::types::{BorderTypes, Size2i};
 use crate::core::utils::border_interpolate;
-use crate::core::Matrix;
+use crate::core::{Matrix, SaturateCast};
 use crate::cv_bail;
 use crate::cv_err;
+use crate::imgproc::depth::{depth_of, Depth};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -472,16 +473,54 @@ pub fn calc_hist<T: ToPrimitive + Clone + Default + Send + Sync>(
 /// * `ranges` - One `RangeSpec` per dimension.
 /// * `scale` - Scale factor for the output values.
 ///
-/// Returns a single-channel `Matrix<f32>` of the same size as `images[0]`.
-/// Values are scaled and clamped to `[0.0, 255.0]` matching OpenCV's u8 output range.
-pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
+/// Returns a single-channel matrix of the size and the depth of the images, like
+/// `cv::calcBackProject`
+/// ([histogram.cpp L1610-L1641](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/histogram.cpp#L1610-L1641)).
+/// Each pixel is `saturate_cast<T>(h * scale)`, where `h` is the value of the pixel's bin and
+/// the product is taken in `f32`, or 0 when the pixel is outside `ranges`:
+///
+/// - `u8`, `u16`: rounded to nearest with ties to even, then clamped to the range of the type;
+/// - `f32`: the plain product, neither rounded nor clamped.
+///
+/// One result differs from OpenCV: for `u8` and `u16`, a product of 2³¹ or more gives the
+/// maximum of the type here and 0 in OpenCV on x86, whose `cvRound` overflows `int` (see
+/// [`SaturateCast`]).
+///
+/// # Errors
+///
+/// [`PureCvError::InvalidInput`](crate::core::PureCvError::InvalidInput) for any other depth
+/// (OpenCV: error -210, `StsUnsupportedFormat`), and when the arguments do not describe a
+/// histogram of `hist_size` bins over images of one size.
+///
+/// # Example
+/// ```
+/// use purecv::core::Matrix;
+/// use purecv::imgproc::{calc_back_project, RangeSpec};
+///
+/// let img = Matrix::from_vec(1, 4, 1, vec![0u8, 1, 2, 3]);
+/// let hist = Matrix::from_vec(3, 1, 1, vec![2.5f32, 3.5, 300.0]);
+/// let range = [RangeSpec::Uniform(0.0, 3.0)];
+/// let bp = calc_back_project(&[&img], &[0], &[3], &hist, &range, 1.0).unwrap();
+/// assert_eq!(bp.data, vec![2u8, 4, 255, 0]);
+/// ```
+pub fn calc_back_project<T>(
     images: &[&Matrix<T>],
     channels: &[usize],
     hist_size: &[usize],
     hist: &Matrix<f32>,
     ranges: &[RangeSpec],
     scale: f32,
-) -> Result<Matrix<f32>> {
+) -> Result<Matrix<T>>
+where
+    T: ToPrimitive + SaturateCast + Default + Send + Sync + 'static,
+{
+    if !matches!(depth_of::<T>(), Some(Depth::U8 | Depth::U16 | Depth::F32)) {
+        cv_bail!(
+            tags::IMGPROC,
+            InvalidInput,
+            "calc_back_project: images must be u8, u16 or f32"
+        );
+    }
     let dims = channels.len();
     if dims == 0 {
         cv_bail!(
@@ -530,10 +569,11 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         }
     }
 
-    // Validate channel indices
-    for &ch in channels {
-        let _ = resolve_channel(ch, images)?;
-    }
+    // Resolved once per call, not per pixel: the image and the local channel of each dimension.
+    let sources = channels
+        .iter()
+        .map(|&ch| resolve_channel(ch, images).map(|(img, local_ch)| (images[img], local_ch)))
+        .collect::<Result<Vec<_>>>()?;
 
     let total_bins: usize = hist_size.iter().product();
     if total_bins == 0 {
@@ -559,7 +599,7 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         strides[i] = strides[i + 1] * hist_size[i + 1];
     }
 
-    let mut dst = Matrix::<f32>::new(rows, cols, 1);
+    let mut dst = Matrix::<T>::new(rows, cols, 1);
 
     // `chunks_mut`/`par_chunks_mut` panic on a zero chunk size regardless of
     // slice length, so a zero-width input must bail out before reaching them.
@@ -567,46 +607,38 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         return Ok(dst);
     }
 
-    let process_row = |y: usize, dst_row: &mut [f32]| {
-        for (x, out_pixel) in dst_row.iter_mut().enumerate() {
-            let mut bin_idx = 0usize;
-            let mut out_of_range = false;
+    let project = |h: f32| T::saturate_from_f32(h * scale);
+    // Rounding costs more than a load, so each bin is converted once, as OpenCV does for `u8`
+    // (`matH` in `calcBackProj_8u`), unless the histogram has more bins than the image pixels.
+    let table: Option<Vec<T>> =
+        (total_bins <= dst.data.len()).then(|| hist.data.iter().map(|&h| project(h)).collect());
 
-            for d in 0..dims {
-                let val = read_pixel_f32(images, channels[d], y, x).unwrap_or(0.0);
+    let process_row = |(y, dst_row): (usize, &mut [T])| {
+        'pixels: for (x, out_pixel) in dst_row.iter_mut().enumerate() {
+            let mut bin_idx = 0usize;
+            for (d, &(img, ch)) in sources.iter().enumerate() {
+                let val = img.get(y, x, ch).and_then(T::to_f32).unwrap_or(0.0);
                 match map_bin(val, &ranges[d], hist_size[d]) {
-                    Some(b) => bin_idx += b * strides[d],
-                    None => {
-                        out_of_range = true;
-                        break;
-                    }
+                    Some(bin) => bin_idx += bin * strides[d],
+                    // out of range: `dst` is already 0
+                    None => continue 'pixels,
                 }
             }
-
-            *out_pixel = if out_of_range {
-                0.0f32
-            } else {
-                (hist.data[bin_idx] * scale).clamp(0.0, 255.0)
+            *out_pixel = match &table {
+                Some(table) => table[bin_idx],
+                None => project(hist.data[bin_idx]),
             };
         }
     };
 
     #[cfg(feature = "parallel")]
-    {
-        dst.data
-            .par_chunks_mut(cols)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                process_row(y, dst_row);
-            });
-    }
+    dst.data
+        .par_chunks_mut(cols)
+        .enumerate()
+        .for_each(process_row);
 
     #[cfg(not(feature = "parallel"))]
-    {
-        for (y, dst_row) in dst.data.chunks_mut(cols).enumerate() {
-            process_row(y, dst_row);
-        }
-    }
+    dst.data.chunks_mut(cols).enumerate().for_each(process_row);
 
     Ok(dst)
 }
