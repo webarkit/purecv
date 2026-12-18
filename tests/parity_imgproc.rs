@@ -3053,7 +3053,7 @@ fn pyr_down_i16_negative_ties_round_up() {
 }
 
 // ---------------------------------------------------------------------------------------
-// cvt_color (imgproc_color_hist.py, "cvt_color", "rgb2gray_exhaustive")
+// cvt_color (imgproc_color_hist.py, "cvt_color", "*2gray_exhaustive")
 // ---------------------------------------------------------------------------------------
 
 #[test]
@@ -3081,26 +3081,60 @@ fn cvt_color_gray_to_color_matches_opencv() {
     }
 }
 
-/// OpenCV 4.10.0 `RGB2Gray<uchar>`: `(9798 R + 19235 G + 3735 B + 16384) >> 15`. The script
-/// checks that this formula equals `cv2.cvtColor` on all 2^24 triples. purecv differs on 21,247
-/// triples without `simd` (f32 coefficients) and on 2,231,218 with `simd` (8-bit 77/150/29).
-#[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #191"]
-fn cvt_color_rgb_to_gray_exhaustive() {
-    let mut src = Matrix::<u8>::new(4096, 4096, 3);
-    for i in 0..(1usize << 24) {
-        src.data[i * 3] = (i >> 16) as u8;
-        src.data[i * 3 + 1] = (i >> 8) as u8;
-        src.data[i * 3 + 2] = i as u8;
-    }
-    let gray = cvt_color(&src, ColorConversionCode::COLOR_RGB2GRAY).unwrap();
-    let mut mismatches = 0usize;
-    for i in 0..(1usize << 24) {
+/// Converts all 2^24 (r, g, b) triples, stored at the channel offsets `rgb_at` of a
+/// `channels`-channel image, and counts the pixels that differ from OpenCV 4.10.0's
+/// `RGB2Gray<uchar>`: `(9798 R + 19235 G + 3735 B + 16384) >> 15`. The script checks that this
+/// formula equals `cv2.cvtColor` on every triple, for the four channel orders. A fourth
+/// channel holds `(r + g + b) % 256`, as in the script, and must be ignored.
+fn gray_mismatches(code: ColorConversionCode, channels: usize, rgb_at: [usize; 3]) -> usize {
+    let mut src = Matrix::<u8>::new(4096, 4096, channels);
+    for (i, px) in src.data.chunks_exact_mut(channels).enumerate() {
         let (r, g, b) = (i >> 16 & 255, i >> 8 & 255, i & 255);
-        let expected = ((r * 9798 + g * 19235 + b * 3735 + (1 << 14)) >> 15) as u8;
-        mismatches += usize::from(gray.data[i] != expected);
+        if channels == 4 {
+            px[3] = (r + g + b) as u8;
+        }
+        px[rgb_at[0]] = r as u8;
+        px[rgb_at[1]] = g as u8;
+        px[rgb_at[2]] = b as u8;
     }
-    assert_eq!(mismatches, 0);
+    let gray = cvt_color(&src, code).unwrap();
+    assert_eq!(gray.data.len(), 1 << 24);
+    gray.data
+        .iter()
+        .enumerate()
+        .filter(|&(i, &v)| {
+            let (r, g, b) = (i >> 16 & 255, i >> 8 & 255, i & 255);
+            v != ((r * 9798 + g * 19235 + b * 3735 + (1 << 14)) >> 15) as u8
+        })
+        .count()
+}
+
+/// `imgproc_color_hist.py`, "rgb2gray_exhaustive".
+#[test]
+fn cvt_color_rgb_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_RGB2GRAY;
+    assert_eq!(gray_mismatches(code, 3, [0, 1, 2]), 0);
+}
+
+/// `imgproc_color_hist.py`, "bgr2gray_exhaustive".
+#[test]
+fn cvt_color_bgr_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_BGR2GRAY;
+    assert_eq!(gray_mismatches(code, 3, [2, 1, 0]), 0);
+}
+
+/// `imgproc_color_hist.py`, "rgba2gray_exhaustive".
+#[test]
+fn cvt_color_rgba_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_RGBA2GRAY;
+    assert_eq!(gray_mismatches(code, 4, [0, 1, 2]), 0);
+}
+
+/// `imgproc_color_hist.py`, "bgra2gray_exhaustive".
+#[test]
+fn cvt_color_bgra_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_BGRA2GRAY;
+    assert_eq!(gray_mismatches(code, 4, [2, 1, 0]), 0);
 }
 
 // ---------------------------------------------------------------------------------------

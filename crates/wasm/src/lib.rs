@@ -912,11 +912,13 @@ fn color_code_from_i32(code: i32) -> Result<ColorConversionCode, JsError> {
 /// Codes (integer):
 ///   0 = BGR2GRAY, 1 = RGB2GRAY, 2 = BGRA2GRAY, 3 = RGBA2GRAY,
 ///   4 = GRAY2RGB, 5 = GRAY2BGR, 6 = GRAY2RGBA, 7 = GRAY2BGRA.
+///
+/// Throws if the number of channels does not match the code or the image is empty.
 #[wasm_bindgen(js_name = "cvtColor")]
 pub fn convert_color(src: &Mat, code: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "cvtColor")?;
     let cc = color_code_from_i32(code)?;
-    let result = cvt_color(m, cc).map_err(JsError::new)?;
+    let result = cvt_color(m, cc).map_err(|e| JsError::new(&format!("{e}")))?;
     Ok(Mat {
         inner: DynamicMatrix {
             data: DynamicData::U8(result),

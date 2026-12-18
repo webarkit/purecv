@@ -274,23 +274,11 @@ mod imgproc_tests {
 
         let gray = cvt_color(&rgb_src, ColorConversionCode::COLOR_RGB2GRAY).unwrap();
 
-        // Allow ±1 tolerance: SIMD fixed-point (77/150/29) and scalar float
-        // (0.299/0.587/0.114) differ by at most 1 LSB.
-        assert!(
-            (*gray.at(0, 0, 0).unwrap() as i16 - 76).abs() <= 1,
-            "Red expected ~76, got {}",
-            *gray.at(0, 0, 0).unwrap()
-        );
-        assert!(
-            (*gray.at(0, 1, 0).unwrap() as i16 - 150).abs() <= 1,
-            "Green expected ~150, got {}",
-            *gray.at(0, 1, 0).unwrap()
-        );
-        assert!(
-            (*gray.at(1, 0, 0).unwrap() as i16 - 29).abs() <= 1,
-            "Blue expected ~29, got {}",
-            *gray.at(1, 0, 0).unwrap()
-        );
+        // cv2's values for pure red, green and blue (`imgproc_color_hist.py`, "cvt_color",
+        // "rgb2gray" and "bgr2gray").
+        assert_eq!(*gray.at(0, 0, 0).unwrap(), 76, "Red");
+        assert_eq!(*gray.at(0, 1, 0).unwrap(), 150, "Green");
+        assert_eq!(*gray.at(1, 0, 0).unwrap(), 29, "Blue");
         assert_eq!(*gray.at(1, 1, 0).unwrap(), 0);
 
         let mut bgr_data = vec![0u8; 12];
@@ -300,21 +288,9 @@ mod imgproc_tests {
         let bgr_src = Matrix::from_vec(2, 2, 3, bgr_data);
 
         let gray_bgr = cvt_color(&bgr_src, ColorConversionCode::COLOR_BGR2GRAY).unwrap();
-        assert!(
-            (*gray_bgr.at(0, 0, 0).unwrap() as i16 - 29).abs() <= 1,
-            "Blue expected ~29, got {}",
-            *gray_bgr.at(0, 0, 0).unwrap()
-        );
-        assert!(
-            (*gray_bgr.at(0, 1, 0).unwrap() as i16 - 150).abs() <= 1,
-            "Green expected ~150, got {}",
-            *gray_bgr.at(0, 1, 0).unwrap()
-        );
-        assert!(
-            (*gray_bgr.at(1, 0, 0).unwrap() as i16 - 76).abs() <= 1,
-            "Red expected ~76, got {}",
-            *gray_bgr.at(1, 0, 0).unwrap()
-        );
+        assert_eq!(*gray_bgr.at(0, 0, 0).unwrap(), 29, "Blue");
+        assert_eq!(*gray_bgr.at(0, 1, 0).unwrap(), 150, "Green");
+        assert_eq!(*gray_bgr.at(1, 0, 0).unwrap(), 76, "Red");
         assert_eq!(*gray_bgr.at(1, 1, 0).unwrap(), 0);
     }
 
@@ -542,6 +518,83 @@ mod imgproc_tests {
         assert!(cvt_color_gray_to_bgr(&m).is_err());
         assert!(cvt_color_gray_to_rgba(&m).is_err());
         assert!(cvt_color_gray_to_bgra(&m).is_err());
+    }
+
+    /// A wrong channel count and an empty image are `InvalidInput` in all nine functions, and
+    /// the message names the function. cv2 rejects both (`imgproc_color_hist.py`, "cvt_color",
+    /// "rgb2gray_wrong_channels" and "*_empty_*").
+    #[test]
+    fn test_cvt_color_invalid_input() {
+        type Convert = fn(&Matrix<u8>) -> crate::core::error::Result<Matrix<u8>>;
+        let cases: [(&str, usize, ColorConversionCode, Convert); 8] = [
+            (
+                "cvt_color_rgb_to_gray",
+                3,
+                ColorConversionCode::COLOR_RGB2GRAY,
+                cvt_color_rgb_to_gray,
+            ),
+            (
+                "cvt_color_bgr_to_gray",
+                3,
+                ColorConversionCode::COLOR_BGR2GRAY,
+                cvt_color_bgr_to_gray,
+            ),
+            (
+                "cvt_color_rgba_to_gray",
+                4,
+                ColorConversionCode::COLOR_RGBA2GRAY,
+                cvt_color_rgba_to_gray,
+            ),
+            (
+                "cvt_color_bgra_to_gray",
+                4,
+                ColorConversionCode::COLOR_BGRA2GRAY,
+                cvt_color_bgra_to_gray,
+            ),
+            (
+                "cvt_color_gray_to_rgb",
+                1,
+                ColorConversionCode::COLOR_GRAY2RGB,
+                cvt_color_gray_to_rgb,
+            ),
+            (
+                "cvt_color_gray_to_bgr",
+                1,
+                ColorConversionCode::COLOR_GRAY2BGR,
+                cvt_color_gray_to_bgr,
+            ),
+            (
+                "cvt_color_gray_to_rgba",
+                1,
+                ColorConversionCode::COLOR_GRAY2RGBA,
+                cvt_color_gray_to_rgba,
+            ),
+            (
+                "cvt_color_gray_to_bgra",
+                1,
+                ColorConversionCode::COLOR_GRAY2BGRA,
+                cvt_color_gray_to_bgra,
+            ),
+        ];
+        for (name, channels, code, convert) in cases {
+            for (rows, cols, cn, detail) in [
+                (2, 2, 2, "(got 2)"),
+                (0, 4, channels, "(got 0x4)"),
+                (4, 0, channels, "(got 4x0)"),
+                (0, 0, channels, "(got 0x0)"),
+            ] {
+                let src = Matrix::<u8>::new(rows, cols, cn);
+                for result in [convert(&src), cvt_color(&src, code)] {
+                    match result {
+                        Err(PureCvError::InvalidInput(msg)) => assert!(
+                            msg.starts_with(&format!("{name}: ")) && msg.ends_with(detail),
+                            "{name} {rows}x{cols}x{cn}: {msg}"
+                        ),
+                        other => panic!("{name} {rows}x{cols}x{cn}: {other:?}"),
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

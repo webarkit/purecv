@@ -5,9 +5,11 @@ Rows: cvt_color (RGB/BGR/RGBA/BGRA -> GRAY, GRAY -> RGB/BGR/RGBA/BGRA), calc_his
 calc_back_project, compare_hist, equalize_hist, Clahe.
 
 The RGB->GRAY section is exhaustive: every (r, g, b) triple goes through cvtColor once,
-and the result is compared with the two formulas purecv uses (the f32 path without the
-`simd` feature, the 77/150/29 fixed-point path with it). Every other input is defined by
-a formula, so tests/parity_imgproc.rs can rebuild it.
+and the result is compared with OpenCV's fixed-point formula, which purecv ports, and with
+the two formulas purecv used before #191 (f32 coefficients without the `simd` feature,
+77/150/29 >> 8 with it). BGR, RGBA and BGRA -> GRAY are compared with the same fixed-point
+formula over the same 2^24 triples. Every other input is defined by a formula, so
+tests/parity_imgproc.rs can rebuild it.
 
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_color_hist.py   # Windows
@@ -64,14 +66,14 @@ def main() -> None:
     r = rgb[..., 0].astype(np.float32)
     g = rgb[..., 1].astype(np.float32)
     b = rgb[..., 2].astype(np.float32)
-    # purecv scalar path: (0.299 r + 0.587 g + 0.114 b).round() in f32; Rust's f32::round
+    # purecv scalar path before #191: (0.299 r + 0.587 g + 0.114 b).round() in f32; Rust's f32::round
     # rounds ties away from zero, i.e. floor(x + 0.5) for these non-negative values
     acc = np.float32(0.299) * r + np.float32(0.587) * g + np.float32(0.114) * b
     gray_f32 = np.floor(acc.astype(np.float64) + 0.5).astype(np.int32)
     ri = rgb[..., 0].astype(np.uint32)
     gi = rgb[..., 1].astype(np.uint32)
     bi = rgb[..., 2].astype(np.uint32)
-    # purecv simd path: (77 r + 150 g + 29 b + 128) >> 8
+    # purecv simd path before #191: (77 r + 150 g + 29 b + 128) >> 8
     gray_simd = ((ri * 77 + gi * 150 + bi * 29 + 128) >> 8).astype(np.int32)
     # OpenCV 4.10.0 RGB2Gray<uchar>: (9798 r + 19235 g + 3735 b + 16384) >> 15
     # (RY15, GY15, BY15, gray_shift = 15 in color.simd_helpers.hpp)
@@ -106,7 +108,19 @@ def main() -> None:
         "examples_differ_simd_only": triples(np.argwhere(diff_simd & ~diff_f32)),
         "examples_match_both": triples(spread),
     }
-    del rgb, gray_cv, r, g, b, gray_f32, ri, gi, bi, gray_simd, gray_formula, gcv, diff_f32, diff_simd
+    # The same triples in the other channel orders. Alpha is (r + g + b) % 256: cvtColor ignores it.
+    alpha = ((ri + gi + bi) & 255).astype(np.uint8)
+    bgr = rgb[..., ::-1].copy()
+    for key, img, code in (
+        ("bgr2gray_exhaustive", bgr, cv2.COLOR_BGR2GRAY),
+        ("rgba2gray_exhaustive", np.dstack([rgb, alpha]), cv2.COLOR_RGBA2GRAY),
+        ("bgra2gray_exhaustive", np.dstack([bgr, alpha]), cv2.COLOR_BGRA2GRAY),
+    ):
+        results[key] = {
+            "total": int(1 << 24),
+            "mismatch_fixed_point_formula": int((cv2.cvtColor(img, code).astype(np.int32) != gray_formula).sum()),
+        }
+    del rgb, gray_cv, r, g, b, gray_f32, ri, gi, bi, gray_simd, gray_formula, gcv, diff_f32, diff_simd, alpha, bgr
 
     # --- small images for the other colour rows
     px = np.array([[[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [10, 20, 30], [128, 128, 129], [1, 2, 3], [200, 100, 50]]], np.uint8)
@@ -125,6 +139,13 @@ def main() -> None:
     c["rgb2gray_f32"] = tolist(cv2.cvtColor(px.astype(np.float32) / 255.0, cv2.COLOR_RGB2GRAY))
     c["rgb2gray_u16"] = tolist(cv2.cvtColor(px.astype(np.uint16) * 257, cv2.COLOR_RGB2GRAY))
     c["rgb2gray_wrong_channels"] = attempt(lambda: cv2.cvtColor(gray, cv2.COLOR_RGB2GRAY))
+    # an empty image (no rows, no columns) for each of the eight codes
+    for name, cn in (("RGB2GRAY", 3), ("BGR2GRAY", 3), ("RGBA2GRAY", 4), ("BGRA2GRAY", 4),
+                     ("GRAY2RGB", 1), ("GRAY2BGR", 1), ("GRAY2RGBA", 1), ("GRAY2BGRA", 1)):
+        code = getattr(cv2, f"COLOR_{name}")
+        for rows, cols in ((0, 4), (4, 0)):
+            empty = np.zeros((rows, cols, cn), np.uint8)
+            c[f"{name.lower()}_empty_{rows}x{cols}"] = attempt(lambda: cv2.cvtColor(empty, code))
     c["gray2rgb_dstcn4"] = tolist(cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB, dstCn=4))
     c["codes"] = {
         "COLOR_BGR2GRAY": cv2.COLOR_BGR2GRAY, "COLOR_RGB2GRAY": cv2.COLOR_RGB2GRAY,
