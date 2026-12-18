@@ -42,8 +42,8 @@
 //! ([`pyramids.cpp`](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/pyramids.cpp#L883-L1156)).
 //!
 //! Supported element types are OpenCV's: `u8`, `u16`, `i16`, `f32` and `f64`. Integer
-//! outputs are rounded to the nearest integer (ties away from zero); float outputs are
-//! not rounded.
+//! outputs are rounded to the nearest integer (ties towards positive infinity, as OpenCV's
+//! `FixPtCast`); float outputs are not rounded.
 
 use alloc::{format, string::ToString, vec, vec::Vec};
 use core::ops::{Add, Mul};
@@ -91,17 +91,12 @@ impl_acc! {
     f64 => 2.0, 4.0, 6.0, 7.0, 8.0;
 }
 
-/// `sum / 2^shift` rounded to the nearest integer, ties away from zero (`f64::round`).
-///
-/// OpenCV's `FixPtCast` is `(sum + 2^(shift-1)) >> shift`, which rounds negative ties up
-/// instead; the two agree on every non-negative sum (#190 tracks the negative ties).
+/// OpenCV's `FixPtCast`
+/// ([`pyramids.cpp` L53-L58](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/pyramids.cpp#L53-L58)):
+/// `sum / 2^shift` rounded to the nearest integer. The shift is arithmetic, so a tie goes up,
+/// also for a negative sum (-36.5 gives -36).
 fn round_shift(sum: i32, shift: u32) -> i32 {
-    let half = 1i32 << (shift - 1);
-    if sum >= 0 {
-        (sum + half) >> shift
-    } else {
-        -((half - sum) >> shift)
-    }
+    (sum + (1 << (shift - 1))) >> shift
 }
 
 /// The depths `pyrDown` / `pyrUp` dispatch on
@@ -189,7 +184,7 @@ fn for_each_row<W: Send>(buf: &mut [W], row_len: usize, f: impl Fn(usize, &mut [
 ///   OpenCV's border tables then decide the extra right columns, so they match `cv::pyrDown`.
 /// * `border_type` - Border interpolation: `Replicate`, `Reflect`, `Reflect101` or `Wrap`.
 ///
-/// Integer outputs are rounded to the nearest integer; `f32` and `f64` are not rounded.
+/// Integer outputs are rounded to the nearest integer, ties up (-36.5 gives -36); `f32` and `f64` are not rounded.
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] for an empty source (`pyrDown_` asserts a non-empty
@@ -304,8 +299,9 @@ where
             &tmp[r * row_len..(r + 1) * row_len]
         };
         let (r0, r1, r2, r3, r4) = (row(0), row(1), row(2), row(3), row(4));
-        for x in 0..row_len {
-            out[x] = cast(r2[x] * W::SIX + (r1[x] + r3[x]) * W::FOUR + r0[x] + r4[x]);
+        let rows = r0.iter().zip(r1).zip(r2).zip(r3).zip(r4);
+        for (o, ((((&v0, &v1), &v2), &v3), &v4)) in out.iter_mut().zip(rows) {
+            *o = cast(v2 * W::SIX + (v1 + v3) * W::FOUR + v0 + v4);
         }
     });
     dst
@@ -330,7 +326,7 @@ where
 /// * `border_type` - Must be `Reflect101`, OpenCV's `BORDER_DEFAULT`, the only border
 ///   `pyrUp` supports.
 ///
-/// Integer outputs are rounded to the nearest integer; `f32` and `f64` are not rounded.
+/// Integer outputs are rounded to the nearest integer, ties up (-36.5 gives -36); `f32` and `f64` are not rounded.
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] for a `dst_size` outside the rule above, any border

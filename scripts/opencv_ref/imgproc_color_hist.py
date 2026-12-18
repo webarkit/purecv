@@ -257,6 +257,11 @@ def main() -> None:
     e["u8_tie_half_b"] = tolist(cv2.equalizeHist(np.array([[0, 0, 100, 200, 200]], np.uint8)))
     # half-even tie: 7 distinct values, scale = 255/6 = 42.5, cumulative 1 -> 42.5 (-> 42), 5 -> 212.5 (-> 212)
     e["u8_tie_half_even"] = tolist(cv2.equalizeHist(np.array([[0, 10, 20, 30, 40, 50, 60]], np.uint8)))
+    # float scale: 7 * (255.f / 14) is 127.49999 in float and 127.5 in double (-> 127, not 128);
+    # 25 * (255.f / 50) is 127.5 in float and 127.49999 in double (-> 128, not 127)
+    for n in (14, 50):
+        img = np.array([[0] + [100] * (n // 2) + [200] * (n // 2)], np.uint8)
+        e[f"u8_float_scale_{n}"] = tolist(cv2.equalizeHist(img))
     e["u8c3_rejected"] = attempt(lambda: cv2.equalizeHist(img8c3))
     e["u16_rejected"] = attempt(lambda: cv2.equalizeHist(q16.astype(np.uint16)))
     results["equalize_hist"] = e

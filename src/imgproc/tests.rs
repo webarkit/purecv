@@ -2416,15 +2416,18 @@ mod imgproc_tests {
         // convex blend. Check the invariant holds across the coordinate
         // range that actually occurs (coord_f = pixel*inv_tile_extent - 0.5,
         // for pixel in 0..src_extent), for several tile counts.
+        //
+        // The weights are f32, as in OpenCV: `w1 = 1.0 - w2` is rounded, so
+        // `w1 + w2` may miss 1 by one f32 step.
         use crate::imgproc::histogram::tile_interp_weights;
 
         for num_tiles in [1usize, 2, 3, 5] {
             let tile_extent = 4usize; // pixels per tile
-            let inv = 1.0 / tile_extent as f64;
+            let inv = 1.0 / tile_extent as f32;
             let src_extent = num_tiles * tile_extent;
 
             for pixel in 0..src_extent {
-                let coord_f = pixel as f64 * inv - 0.5;
+                let coord_f = pixel as f32 * inv - 0.5;
                 let (idx1, idx2, w1, w2) = tile_interp_weights(coord_f, num_tiles);
 
                 assert!(
@@ -2432,7 +2435,7 @@ mod imgproc_tests {
                     "weights out of [0,1] at pixel={pixel}, num_tiles={num_tiles}: w1={w1}, w2={w2}"
                 );
                 assert!(
-                    (w1 + w2 - 1.0).abs() < 1e-12,
+                    (w1 + w2 - 1.0).abs() <= f32::EPSILON,
                     "weights don't sum to 1 at pixel={pixel}: w1={w1}, w2={w2}"
                 );
                 assert!(idx1 < num_tiles && idx2 < num_tiles);
@@ -2442,7 +2445,7 @@ mod imgproc_tests {
         // The exact case from the bug report: y=0, tile_rows=4 -> tyf=-0.5.
         let (idx1, idx2, w1, w2) = tile_interp_weights(-0.5, 2);
         assert_eq!((idx1, idx2), (0, 0)); // both clamp to the first tile
-        assert!((w1 - 0.5).abs() < 1e-12 && (w2 - 0.5).abs() < 1e-12);
+        assert_eq!((w1, w2), (0.5, 0.5)); // exact in f32
     }
 }
 
