@@ -259,6 +259,8 @@ mod tests {
     }
 }
 /// SIMD-friendly (LLVM auto-vectorized) compare_hist methods.
+///
+/// `method` is the `HistCompMethods` discriminant, i.e. OpenCV's `HISTCMP_*` value.
 #[cfg(feature = "simd")]
 pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Option<f64> {
     match method {
@@ -302,8 +304,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result)
         }
-        2 => {
-            // ChiSqrAlt
+        4 => {
+            // ChiSqrAlt (HISTCMP_CHISQR_ALT)
             let mut result = 0.0f64;
             for (a, b) in h1.iter().copied().zip(h2.iter().copied()) {
                 let a = a as f64;
@@ -317,8 +319,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result * 2.0)
         }
-        3 => {
-            // Intersection
+        2 => {
+            // Intersection (HISTCMP_INTERSECT)
             let mut result = 0.0f64;
             for (a, b) in h1.iter().copied().zip(h2.iter().copied()) {
                 let a = a as f64;
@@ -327,8 +329,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result)
         }
-        4 => {
-            // Bhattacharyya
+        3 => {
+            // Bhattacharyya (HISTCMP_BHATTACHARYYA)
             let mut s1 = 0.0f64;
             let mut s2 = 0.0f64;
             let mut bc = 0.0f64;

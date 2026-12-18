@@ -3351,11 +3351,13 @@ fn compare_hist_matches_opencv() {
 
 /// OpenCV: HISTCMP_INTERSECT = 2, HISTCMP_BHATTACHARYYA = 3, HISTCMP_CHISQR_ALT = 4.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #239"]
 fn hist_comp_methods_discriminants_match_opencv() {
+    assert_eq!(HistCompMethods::Correl as i32, 0);
+    assert_eq!(HistCompMethods::ChiSqr as i32, 1);
     assert_eq!(HistCompMethods::Intersection as i32, 2);
     assert_eq!(HistCompMethods::Bhattacharyya as i32, 3);
     assert_eq!(HistCompMethods::ChiSqrAlt as i32, 4);
+    assert_eq!(HistCompMethods::KullbackLeibler as i32, 5);
 }
 
 // ---------------------------------------------------------------------------------------

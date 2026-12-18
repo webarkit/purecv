@@ -58,14 +58,21 @@ use rayon::prelude::*;
 
 /// Comparison method for `compare_hist`.
 ///
-/// Mirrors OpenCV's `HistCompMethods`.
+/// Mirrors OpenCV's `HistCompMethods`
+/// ([imgproc.hpp L505-L530](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/include/opencv2/imgproc.hpp#L505-L530)),
+/// and the discriminants are OpenCV's: `Correl` = `HISTCMP_CORREL` = 0,
+/// `ChiSqr` = `HISTCMP_CHISQR` = 1, `Intersection` = `HISTCMP_INTERSECT` = 2,
+/// `Bhattacharyya` = `HISTCMP_BHATTACHARYYA` = 3, `ChiSqrAlt` = `HISTCMP_CHISQR_ALT` = 4
+/// and `KullbackLeibler` = `HISTCMP_KL_DIV` = 5. Up to 0.12.0 `ChiSqrAlt`, `Intersection`
+/// and `Bhattacharyya` were 2, 3 and 4. OpenCV's `HISTCMP_HELLINGER` synonym of
+/// `Bhattacharyya` has no variant of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistCompMethods {
     Correl = 0,
     ChiSqr = 1,
-    ChiSqrAlt = 2,
-    Intersection = 3,
-    Bhattacharyya = 4,
+    Intersection = 2,
+    Bhattacharyya = 3,
+    ChiSqrAlt = 4,
     KullbackLeibler = 5,
 }
 
