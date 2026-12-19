@@ -16,7 +16,9 @@
 Added for #294: Laplacian with ksize 1 and 3, which OpenCV runs as one filter2D whose CV_32F
 kernel is multiplied by scale:
    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L815-L829
-   Cases: u8, i16 and f32, ksize 1 and 3, (scale, delta) = (0.3, 0.5), (0.7, 0), (1, 0.5).
+   Cases: u8, i16 and f32, ksize 1 and 3, (scale, delta) = (0.3, 0.5), (0.7, 0), (1, 0.5);
+   f64 (pattern / 7, scale 0.3, delta 0.1), summed in f64 with the f32 kernel; a 3-channel
+   10x8 u16 image (pattern * 200) with a replicated border, scale 0.3, delta 0.5.
 
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_deriv_precision.py   # Windows
@@ -104,6 +106,12 @@ def main() -> None:
                 if key in ("u8_k3_s0.3_d0.5", "f32_k3_s0.3_d0.5"):
                     key = f"{name}_k3"
                 laplacian_k1_k3[key] = laplacian_generic(src, ksize, scale, delta)
+    u16c3 = (p * 200).astype(np.uint16).reshape(10, 8, 3)
+    for ksize in (1, 3):
+        laplacian_k1_k3[f"f64_k{ksize}_s0.3_d0.1"] = laplacian_generic(p / 7.0, ksize, 0.3, 0.1)
+        laplacian_k1_k3[f"u16c3_k{ksize}_s0.3_d0.5_replicate"] = laplacian_generic(
+            u16c3, ksize, 0.3, 0.5, cv2.BORDER_REPLICATE
+        )
     results = {
         "f64_step": {
             "sobel_dx1_k5": tolist(cv2.Sobel(step, cv2.CV_64F, 1, 0, ksize=5, borderType=B101).ravel()),
