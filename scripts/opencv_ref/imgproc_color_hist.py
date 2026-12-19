@@ -275,6 +275,25 @@ def main() -> None:
         cl[f"u8_32x32_clip{clip}_tiles{tiles[0]}x{tiles[1]}"] = tolist(clahe.apply(q32))
         cl[f"u8_30x29_clip{clip}_tiles{tiles[0]}x{tiles[1]}"] = tolist(clahe.apply(q30))
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    # padding (clahe.cpp L364-L385): both sides are padded as soon as one is not a multiple of the
+    # grid, and a side that is a multiple gets a whole extra tile. 30x29/2x2: only the rows divide;
+    # 29x30/2x2: only the columns; 29x31/3x4: neither; 30x30/2x2 divides both: no padding.
+    pad_src = {
+        "30x30": pattern_u8_quadratic(30, 30),
+        "29x30": pattern_u8_quadratic(29, 30),
+        "29x31": pattern_u8_quadratic(29, 31),
+        # the padding is larger than the image: 3 rows + 5 = 8, 2 columns + 6 = 8, and a single row
+        "3x2": pattern_u8_quadratic(3, 2),
+        "1x7": pattern_u8_quadratic(1, 7),
+    }
+    for name, tiles, clip in (("30x30", (2, 2), 0.0), ("29x30", (2, 2), 0.0), ("29x31", (3, 4), 2.0),
+                              ("3x2", (8, 8), 0.0), ("1x7", (4, 4), 0.0), ("1x7", (4, 1), 2.0)):
+        clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=tiles)
+        cl[f"u8_{name}_clip{clip}_tiles{tiles[0]}x{tiles[1]}"] = tolist(clahe.apply(pad_src[name]))
+    for name, tiles, clip in (("29x30", (2, 2), 0.0), ("29x31", (3, 4), 2.0), ("3x2", (8, 8), 0.0)):
+        clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=tiles)
+        cl[f"u16_{name}_clip{clip}_tiles{tiles[0]}x{tiles[1]}"] = tolist(clahe.apply(pad_src[name].astype(np.uint16) * 200))
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
     cl["u8_16x16_clip2_tiles4x4"] = tolist(clahe.apply(q16))
     cl["u16_16x16_clip2_tiles4x4"] = tolist(clahe.apply(q16.astype(np.uint16) * 257))
     cl["u16_32x32_clip40_tiles8x8"] = tolist(cv2.createCLAHE(40.0, (8, 8)).apply(q32.astype(np.uint16) * 200))

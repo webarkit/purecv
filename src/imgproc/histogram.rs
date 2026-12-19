@@ -876,11 +876,11 @@ pub fn equalize_hist(src: &Matrix<u8>) -> Result<Matrix<u8>> {
 /// ([`clahe.cpp` L118-L446](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/clahe.cpp#L118-L446)).
 ///
 /// The tables and the blend between tiles are computed in `f32`, in OpenCV's order, and rounded
-/// half to even.
+/// half to even. As in OpenCV, an image whose sides are not both multiples of the tile grid is
+/// padded at the bottom and the right with `BORDER_REFLECT_101` before the tables are built, and
+/// a side that is a multiple of the grid then gets a whole extra tile (#241).
 ///
 /// Differences from OpenCV:
-/// * when only one side of the image is not a multiple of the grid, OpenCV also pads the other
-///   side, by as many pixels as the grid has tiles on it; purecv does not (#241);
 /// * [`Clahe::set_bit_shift`] is a purecv extension, for both depths: the histogram has
 ///   `2^bits >> bit_shift` bins and the blended value is shifted back after it is rounded. The
 ///   default, 0, is OpenCV's behaviour.
@@ -993,16 +993,8 @@ impl Clahe {
             );
         }
 
-        // OpenCV parity: pad bottom/right with BORDER_REFLECT_101 so dimensions become divisible
-        let pad_bottom = (self.tiles_y - src.rows % self.tiles_y) % self.tiles_y;
-        let pad_right = (self.tiles_x - src.cols % self.tiles_x) % self.tiles_x;
-        let need_pad = pad_bottom > 0 || pad_right > 0;
-
-        let padded = if need_pad {
-            pad_reflect101(src, pad_bottom, pad_right)
-        } else {
-            src.clone()
-        };
+        let padded = pad_for_tiles(src, self.tiles_x, self.tiles_y);
+        let padded = padded.as_ref().unwrap_or(src);
 
         let tile_rows = padded.rows / self.tiles_y;
         let tile_cols = padded.cols / self.tiles_x;
@@ -1143,15 +1135,8 @@ impl Clahe {
             );
         }
 
-        let pad_bottom = (self.tiles_y - src.rows % self.tiles_y) % self.tiles_y;
-        let pad_right = (self.tiles_x - src.cols % self.tiles_x) % self.tiles_x;
-        let need_pad = pad_bottom > 0 || pad_right > 0;
-
-        let padded = if need_pad {
-            pad_reflect101(src, pad_bottom, pad_right)
-        } else {
-            src.clone()
-        };
+        let padded = pad_for_tiles(src, self.tiles_x, self.tiles_y);
+        let padded = padded.as_ref().unwrap_or(src);
 
         let tile_rows = padded.rows / self.tiles_y;
         let tile_cols = padded.cols / self.tiles_x;
@@ -1395,23 +1380,38 @@ fn interpolate_tiles<T>(
     }
 }
 
-fn pad_reflect101<T: Copy + Default>(
+/// OpenCV's padding before the tables are built
+/// ([`clahe.cpp` L364-L385](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/clahe.cpp#L364-L385)):
+/// none if both sides are multiples of the grid; otherwise `tiles_y - rows % tiles_y` rows at the
+/// bottom and `tiles_x - cols % tiles_x` columns on the right, `BORDER_REFLECT_101`. A side that
+/// is a multiple of the grid then gets a whole extra tile of `tiles` pixels. The padding can be
+/// larger than the image; the reflection then folds as `cv::borderInterpolate` does.
+fn pad_for_tiles<T: Copy + Default>(
     src: &Matrix<T>,
-    pad_bottom: usize,
-    pad_right: usize,
-) -> Matrix<T> {
-    let new_rows = src.rows + pad_bottom;
-    let new_cols = src.cols + pad_right;
+    tiles_x: usize,
+    tiles_y: usize,
+) -> Option<Matrix<T>> {
+    if src.cols.is_multiple_of(tiles_x) && src.rows.is_multiple_of(tiles_y) {
+        return None;
+    }
+    let new_rows = src.rows + tiles_y - src.rows % tiles_y;
+    let new_cols = src.cols + tiles_x - src.cols % tiles_x;
+    // The source column of each destination column, interpolated once.
+    let cols: Vec<usize> = (0..new_cols)
+        .map(|x| border_interpolate(x as i32, src.cols as i32, BorderTypes::Reflect101) as usize)
+        .collect();
     let mut dst = Matrix::<T>::new(new_rows, new_cols, 1);
-    for y in 0..new_rows {
+    for (y, dst_row) in dst.data.chunks_mut(new_cols).enumerate() {
         let sy = border_interpolate(y as i32, src.rows as i32, BorderTypes::Reflect101) as usize;
-        for x in 0..new_cols {
-            let sx =
-                border_interpolate(x as i32, src.cols as i32, BorderTypes::Reflect101) as usize;
-            dst.set(y, x, 0, *src.get(sy, sx, 0).unwrap_or(&T::default()));
+        let src_row = src
+            .data
+            .get(sy * src.cols..(sy + 1) * src.cols)
+            .unwrap_or(&[]);
+        for (d, &sx) in dst_row.iter_mut().zip(&cols) {
+            *d = src_row.get(sx).copied().unwrap_or_default();
         }
     }
-    dst
+    Some(dst)
 }
 
 pub fn create_clahe(clip_limit: f64, tile_grid_size: Size2i) -> Clahe {
