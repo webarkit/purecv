@@ -951,6 +951,180 @@ fn laplacian_applies_scale_and_delta_once_like_opencv() {
     assert_close(&got.data, &LAPLACIAN_F32_K3_S0_3_D0_5, 1e-4, "f32 k3");
 }
 
+/// An f64 image is filtered in f64, kernels and intermediate rows included
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L427>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L331>):
+/// a unit step on a 2^24 baseline survives. An f32 intermediate loses it.
+/// Values: `scripts/opencv_ref/imgproc_deriv_precision.py`, key `f64_step`; the six rows of
+/// each output are equal, so one is stored.
+#[test]
+fn sobel_scharr_laplacian_f64_keep_a_unit_step_on_a_large_baseline() {
+    const BASE: f64 = 16_777_216.0;
+    let data: Vec<f64> = (0..6 * 12)
+        .map(|i| if i % 12 < 6 { BASE } else { BASE + 1.0 })
+        .collect();
+    let src = Matrix::from_vec(6, 12, 1, data);
+    let sobel_dx = |ksize| sobel(&src, 1, 0, ksize, 1.0, 0.0, B101).unwrap();
+    let lap = |ksize| laplacian(&src, ksize, 1.0, 0.0, B101).unwrap();
+    #[rustfmt::skip]
+    let cases: [(&str, Matrix<f64>, [f64; 12]); 9] = [
+        ("sobel_dx1_k1", sobel_dx(1), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k3", sobel_dx(3), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k5", sobel_dx(5), [0.0, 0.0, 0.0, 0.0, 16.0, 48.0, 48.0, 16.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k7", sobel_dx(7), [0.0, 0.0, 0.0, 64.0, 320.0, 640.0, 640.0, 320.0, 64.0, 0.0, 0.0, 0.0]),
+        ("scharr_dx1", scharr(&src, 1, 0, 1.0, 0.0, B101).unwrap(), [0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k1", lap(1), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k3", lap(3), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k5", lap(5), [0.0, 0.0, 0.0, 0.0, 16.0, 16.0, -16.0, -16.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k7", lap(7), [0.0, 0.0, 0.0, 64.0, 192.0, 128.0, -128.0, -192.0, -64.0, 0.0, 0.0, 0.0]),
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter(|(_, got, row)| got.data != row.repeat(6))
+        .map(|(name, got, _)| format!("{name}: first row {:?}", &got.data[..12]))
+        .collect();
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// `canny` filters an f64 image in f64 too: a unit step gives the same edges on a 2^24
+/// baseline as on 0. OpenCV's `Canny` takes 8-bit images only, so this compares purecv with
+/// itself.
+#[test]
+fn canny_f64_finds_a_unit_step_on_a_large_baseline() {
+    let step = |base: f64| {
+        let data: Vec<f64> = (0..12 * 12)
+            .map(|i| if i % 12 < 6 { base } else { base + 1.0 })
+            .collect();
+        Matrix::from_vec(12, 12, 1, data)
+    };
+    let mut failed = Vec::new();
+    for (aperture, low, high) in [
+        (-1, 5.0, 10.0),
+        (3, 1.0, 3.0),
+        (5, 20.0, 40.0),
+        (7, 200.0, 500.0),
+    ] {
+        let expected = canny(&step(0.0), low, high, aperture, false).unwrap();
+        assert!(expected.data.contains(&255), "aperture {aperture}: no edge");
+        let got = canny(&step(16_777_216.0), low, high, aperture, false).unwrap();
+        if got.data != expected.data {
+            failed.push(aperture);
+        }
+    }
+    assert!(failed.is_empty(), "edges lost at apertures {failed:?}");
+}
+
+/// Images that are not f64 keep the f32 intermediate, so `laplacian` on i16 and u16 (which
+/// widens to f64 internally) and `canny` on i32 and f32 (likewise) give the bits they gave
+/// before #289. This pins purecv, not OpenCV: each value is the 64-bit FNV-1a hash of the
+/// output's little-endian bytes, recorded by running this same test on commit 14bdcf6.
+///
+/// `noise` images mostly saturate; the integer ramps keep the result small enough to show the
+/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31 and
+/// both canny hashes at aperture 7.
+#[test]
+fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
+    /// splitmix64
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> i64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % n) as i64
+        }
+    }
+    fn fnv1a64(bytes: impl Iterator<Item = u8>) -> u64 {
+        bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+    const ROWS: usize = 36;
+    const COLS: usize = 40;
+    // Values in 0..65536: full-range noise, a ramp, and the ramp with 0 or 1 added.
+    let image = |kind: &str, seed: u64| -> Vec<i64> {
+        let mut rng = Rng(seed);
+        let (a, b, base) = (rng.below(700) + 1, rng.below(700) + 1, rng.below(9000));
+        let mut v = Vec::with_capacity(ROWS * COLS);
+        for y in 0..ROWS as i64 {
+            for x in 0..COLS as i64 {
+                v.push(match kind {
+                    "noise" => rng.below(65536),
+                    "ramp" => base + a * x + b * y,
+                    _ => base + a * x + b * y + rng.below(2),
+                });
+            }
+        }
+        v
+    };
+
+    #[rustfmt::skip]
+    let expected: [(&str, i32, u64, u64); 9] = [
+        // (image, ksize, i16 hash, u16 hash)
+        ("noise", 5, 0x5148_ccdc_8da2_f427, 0x2ace_0db4_6944_c024),
+        ("noise", 11, 0x63ee_8749_f866_eaf3, 0x63a5_257a_77f7_71f3),
+        ("noise", 31, 0xbb1b_0b69_cca4_5bfd, 0x8133_6c6b_3df2_91fd),
+        ("ramp", 5, 0xa1e4_c692_3361_6885, 0x7943_316e_7925_d87b),
+        ("ramp", 11, 0x2beb_0a81_0044_d1d1, 0x3066_bf99_0185_79d1),
+        ("ramp", 31, 0xa672_96e2_6de1_e321, 0x3538_5dae_e125_697d),
+        ("noisy ramp", 5, 0xe258_cafa_9c0d_76e2, 0xaa22_60fc_b9f2_0601),
+        ("noisy ramp", 11, 0xc87d_9af3_6af1_5494, 0x5b5d_e53d_10a0_3de6),
+        ("noisy ramp", 31, 0x73b3_4568_c942_58fd, 0xf86a_302a_a5a0_d627),
+    ];
+    let mut failed = Vec::new();
+    for (i, (kind, ksize, i16_hash, u16_hash)) in expected.into_iter().enumerate() {
+        let v = image(kind, 100 + i as u64);
+        let s = v.iter().map(|&v| (v - 32768) as i16).collect();
+        let s = Matrix::from_vec(ROWS, COLS, 1, s);
+        let got = laplacian(&s, ksize, 1.0, 0.0, B101).unwrap();
+        let got = fnv1a64(got.data.iter().flat_map(|v| v.to_le_bytes()));
+        if got != i16_hash {
+            failed.push(format!("laplacian i16 {kind} k{ksize}: {got:#018x}"));
+        }
+        let u = v.iter().map(|&v| v as u16).collect();
+        let u = Matrix::from_vec(ROWS, COLS, 1, u);
+        let got = laplacian(&u, ksize, 1.0, 0.0, B101).unwrap();
+        let got = fnv1a64(got.data.iter().flat_map(|v| v.to_le_bytes()));
+        if got != u16_hash {
+            failed.push(format!("laplacian u16 {kind} k{ksize}: {got:#018x}"));
+        }
+    }
+
+    // canny: 0 or 2 on a 2^24 baseline, exact in i32 and f32; the sums are not exact in f32.
+    for (aperture, i32_hash, f32_hash) in [
+        (5, 0x78e7_f76b_5c14_a3a5, 0x78e7_f76b_5c14_a3a5),
+        (7, 0x7d01_59b1_abca_4c99, 0x7d01_59b1_abca_4c99),
+    ] {
+        let mut rng = Rng(200 + aperture as u64);
+        let v: Vec<i32> = (0..ROWS * COLS)
+            .map(|_| 16_777_216 + 2 * rng.below(2) as i32)
+            .collect();
+        let (low, high) = (30.0 * aperture as f64, 60.0 * aperture as f64);
+        let f = Matrix::from_vec(ROWS, COLS, 1, v.iter().map(|&v| v as f32).collect());
+        let s = Matrix::from_vec(ROWS, COLS, 1, v);
+        let got = fnv1a64(
+            canny(&s, low, high, aperture, false)
+                .unwrap()
+                .data
+                .into_iter(),
+        );
+        if got != i32_hash {
+            failed.push(format!("canny i32 k{aperture}: {got:#018x}"));
+        }
+        let got = fnv1a64(
+            canny(&f, low, high, aperture, false)
+                .unwrap()
+                .data
+                .into_iter(),
+        );
+        if got != f32_hash {
+            failed.push(format!("canny f32 k{aperture}: {got:#018x}"));
+        }
+    }
+    assert!(failed.is_empty(), "changed since 14bdcf6: {failed:#?}");
+}
+
 /// OpenCV: `saturate_cast` to the destination depth (u8 values above 255 become 255; with a
 /// fractional scale the value is rounded).
 #[test]

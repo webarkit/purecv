@@ -41,7 +41,7 @@ use num_traits::Float;
 use crate::core::error::{PureCvError, Result};
 use crate::core::types::BorderTypes;
 use crate::core::Matrix;
-use crate::imgproc::derivatives::sobel;
+use crate::imgproc::derivatives::{sobel, sobel_with_buffer};
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
@@ -58,6 +58,9 @@ use rayon::prelude::*;
 /// * `aperture_size` - Aperture size for the Sobel operator: 3, 5, 7, or -1 for Scharr, as
 ///   in OpenCV. Any other value returns `InvalidInput`.
 /// * `l2_gradient` - A flag, indicating whether a more accurate L2 norm should be used.
+///
+/// OpenCV accepts 8-bit images only. Here an `f64` image is filtered in `f64`, and an image of
+/// any other type through the `f32` intermediate of [`sobel`].
 pub fn canny<T>(
     src: &Matrix<T>,
     threshold1: f64,
@@ -87,25 +90,23 @@ where
     // 1. Convert to f64 to avoid saturation during gradient calculation
     let src_f64 = src.convert_to::<f64>()?;
 
+    // `src_f64` does not tell whether the user's image is f64, and `T` is not `'static`, so
+    // ask `T` whether it holds an f64 exactly: only f64 keeps 1 + epsilon.
+    let one_eps = 1.0 + f64::EPSILON;
+    let is_f64 =
+        <T as NumCast>::from(one_eps).and_then(|v| ToPrimitive::to_f64(&v)) == Some(one_eps);
+    let gradient = |dx: i32, dy: i32| {
+        let border = BorderTypes::Reflect101;
+        if is_f64 {
+            sobel(&src_f64, dx, dy, aperture_size, 1.0, 0.0, border)
+        } else {
+            sobel_with_buffer::<f64, f32>(&src_f64, dx, dy, aperture_size, 1.0, 0.0, border)
+        }
+    };
+
     // 1. Calculate gradients using Sobel
-    let dx = sobel(
-        &src_f64,
-        1,
-        0,
-        aperture_size,
-        1.0,
-        0.0,
-        BorderTypes::Reflect101,
-    )?;
-    let dy = sobel(
-        &src_f64,
-        0,
-        1,
-        aperture_size,
-        1.0,
-        0.0,
-        BorderTypes::Reflect101,
-    )?;
+    let dx = gradient(1, 0)?;
+    let dy = gradient(0, 1)?;
 
     let mut map = Matrix::<f32>::new(rows, cols, 1);
     let mut mag = Matrix::<f32>::new(rows, cols, 1);

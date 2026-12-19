@@ -39,7 +39,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 use crate::core::error::{PureCvError, Result};
 use crate::core::utils::border_interpolate;
 use crate::core::{BorderTypes, Matrix, SaturateCast};
-use num_traits::{FromPrimitive, NumCast, ToPrimitive};
+use num_traits::{AsPrimitive, FromPrimitive, NumAssign, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
 use crate::core::utils::ParIterFallback;
@@ -175,6 +175,15 @@ fn sobel_axis_kernel(ksize: i32, order: i32, normalize: bool) -> Result<Vec<f64>
 
 /// Calculates the first, second, third, or mixed image derivatives using an extended Sobel operator.
 ///
+/// # OpenCV parity
+///
+/// As in OpenCV, an `f64` image is filtered in `f64` and any other image through an `f32`
+/// intermediate (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L427>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L331>).
+/// The output has the type of `src` (there is no `ddepth`). The last bits of a floating-point
+/// output can differ: the products are not added in OpenCV's order, and `scale` multiplies the
+/// filtered sum, where OpenCV multiplies one of the kernels.
+///
 /// # Performance
 ///
 /// For `ksize=3`, uses an optimized `fast_deriv_3x3` path. With `T = f32` and the
@@ -202,6 +211,39 @@ where
         + Sync
         + 'static,
 {
+    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
+        sobel_with_buffer::<T, f64>(src, dx, dy, ksize, scale, delta, border_type)
+    } else {
+        sobel_with_buffer::<T, f32>(src, dx, dy, ksize, scale, delta, border_type)
+    }
+}
+
+/// [`sobel`] with the type `B` of [`sep_filter_2d`]'s intermediate chosen by the caller:
+/// `f64` for a user's `f64` image, `f32` for an `f64` copy of an image of another type.
+/// 3x3 kernels have no intermediate and do not depend on `B`.
+pub(crate) fn sobel_with_buffer<T, B>(
+    src: &Matrix<T>,
+    dx: i32,
+    dy: i32,
+    ksize: i32,
+    scale: f64,
+    delta: f64,
+    border_type: BorderTypes,
+) -> Result<Matrix<T>>
+where
+    T: Default
+        + Clone
+        + ToPrimitive
+        + FromPrimitive
+        + NumCast
+        + SaturateCast
+        + Copy
+        + Send
+        + Sync
+        + 'static,
+    B: FilterBuffer,
+    f64: AsPrimitive<B>,
+{
     let (kx, ky) = get_deriv_kernels(dx, dy, ksize, false)?;
 
     if kx.len() == 3 && ky.len() == 3 {
@@ -211,7 +253,7 @@ where
         ky_arr.copy_from_slice(&ky);
         fast_deriv_3x3(src, kx_arr, ky_arr, scale, delta, border_type)
     } else {
-        sep_filter_2d(src, &kx, &ky, scale, delta, border_type)
+        sep_filter_2d::<T, B>(src, &kx, &ky, scale, delta, border_type)
     }
 }
 
@@ -245,6 +287,15 @@ where
 }
 
 /// Calculates the Laplacian of an image.
+///
+/// As in OpenCV, an `f64` image is filtered in `f64` and any other image through an `f32`
+/// intermediate, and for `ksize >= 5` `scale` and `delta` are applied once, to the sum of the
+/// two second derivatives
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L831-L874>).
+/// The output has the type of `src` (there is no `ddepth`), and its last bits can differ as in
+/// [`sobel`]. For ksize 1 and 3 OpenCV multiplies an `f32` kernel by `scale`, so a `scale` that
+/// is not exact in `f32` (0.3) differs from the one used here by up to 2^-24 of its value, and
+/// an integer output can differ by 1 at a rounding tie.
 pub fn laplacian<T>(
     src: &Matrix<T>,
     ksize: i32,
@@ -309,8 +360,9 @@ where
                 });
             return Ok(dst);
         }
-        // Integer images: both terms in f64, exact for integer inputs like OpenCV's 16S or
-        // 32F work buffer, then converted once.
+        // Integer images: both terms in an f64 work image, so that they do not saturate, then
+        // converted once. The filter keeps the f32 intermediate of OpenCV's 32F work buffer:
+        // the f64 here is not the user's type.
         let src64 = Matrix::from_vec(
             src.rows,
             src.cols,
@@ -320,8 +372,8 @@ where
                 .map(|v| ToPrimitive::to_f64(v).unwrap_or(0.0))
                 .collect(),
         );
-        let lx = sobel(&src64, 2, 0, ksize, 1.0, 0.0, border_type)?;
-        let ly = sobel(&src64, 0, 2, ksize, 1.0, 0.0, border_type)?;
+        let lx = sobel_with_buffer::<f64, f32>(&src64, 2, 0, ksize, 1.0, 0.0, border_type)?;
+        let ly = sobel_with_buffer::<f64, f32>(&src64, 0, 2, ksize, 1.0, 0.0, border_type)?;
         dst.data
             .par_iter_mut()
             .zip(lx.data.par_iter())
@@ -334,8 +386,18 @@ where
     }
 }
 
-// Helper: Separable 2D filter
-fn sep_filter_2d<T>(
+/// Element type of [`sep_filter_2d`]'s intermediate: `f32` or `f64`.
+pub(crate) trait FilterBuffer:
+    NumAssign + NumCast + AsPrimitive<f64> + Default + Send + Sync
+{
+}
+impl FilterBuffer for f32 {}
+impl FilterBuffer for f64 {}
+
+// Helper: Separable 2D filter. The horizontal pass runs in `B`. OpenCV's buffer depth is
+// max(CV_32F, max(sdepth, ddepth)), i.e. f64 for an f64 image only:
+// https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L331-L379
+fn sep_filter_2d<T, B>(
     src: &Matrix<T>,
     kx: &[f64],
     ky: &[f64],
@@ -345,6 +407,8 @@ fn sep_filter_2d<T>(
 ) -> Result<Matrix<T>>
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
+    B: FilterBuffer,
+    f64: AsPrimitive<B>,
 {
     let rows = src.rows;
     let cols = src.cols;
@@ -357,9 +421,8 @@ where
     let anchor_x = kx_len / 2;
     let anchor_y = ky_len / 2;
 
-    // Use f32 for intermediate buffer to halve memory bandwidth vs f64.
-    // Floating point precision is usually sufficient.
-    let mut temp = Matrix::<f32>::new(rows, cols, channels);
+    let mut temp = Matrix::<B>::new(rows, cols, channels);
+    let kx: Vec<B> = kx.iter().map(|&k| k.as_()).collect();
 
     // Horizontal pass
     temp.data
@@ -373,16 +436,16 @@ where
                 let is_x_inside = x_i32 >= anchor_x && x_i32 < cols_i32 - (kx_len - anchor_x - 1);
 
                 for (c, comp) in pixel.iter_mut().enumerate() {
-                    let mut sum = 0.0;
+                    let mut sum = B::zero();
 
                     if is_x_inside {
                         // Fast path without boundary checks
                         let start_x = (x_i32 - anchor_x) as usize;
-                        for i in 0..kx_len {
-                            let src_x = start_x + (i as usize);
-                            let src_idx = row_offset + src_x * channels + c;
-                            let val = ToPrimitive::to_f32(&src.data[src_idx]).unwrap_or(0.0);
-                            sum += val * kx[i as usize] as f32;
+                        let mut src_idx = row_offset + start_x * channels + c;
+                        for &k in &kx {
+                            let val = <B as NumCast>::from(src.data[src_idx]).unwrap_or(B::zero());
+                            sum += val * k;
+                            src_idx += channels;
                         }
                     } else {
                         // Slow path with boundary checks
@@ -391,8 +454,9 @@ where
                                 border_interpolate(x_i32 + i - anchor_x, cols_i32, border_type);
                             if src_x >= 0 {
                                 let src_idx = row_offset + (src_x as usize) * channels + c;
-                                let val = ToPrimitive::to_f32(&src.data[src_idx]).unwrap_or(0.0);
-                                sum += val * kx[i as usize] as f32;
+                                let val =
+                                    <B as NumCast>::from(src.data[src_idx]).unwrap_or(B::zero());
+                                sum += val * kx[i as usize];
                             }
                         }
                     }
@@ -417,10 +481,10 @@ where
                     if is_y_inside {
                         // Fast path without boundary checks
                         let start_y = (y_i32 - anchor_y) as usize;
-                        for i in 0..ky_len {
-                            let src_y = start_y + (i as usize);
-                            let temp_idx = (src_y * cols + x) * channels + c;
-                            sum += temp.data[temp_idx] as f64 * ky[i as usize];
+                        let mut temp_idx = (start_y * cols + x) * channels + c;
+                        for &k in ky {
+                            sum += temp.data[temp_idx].as_() * k;
+                            temp_idx += cols * channels;
                         }
                     } else {
                         // Slow path with boundary checks
@@ -429,7 +493,7 @@ where
                                 border_interpolate(y_i32 + i - anchor_y, rows_i32, border_type);
                             if src_y >= 0 {
                                 let temp_idx = (src_y as usize * cols + x) * channels + c;
-                                sum += temp.data[temp_idx] as f64 * ky[i as usize];
+                                sum += temp.data[temp_idx].as_() * ky[i as usize];
                             }
                         }
                     }
