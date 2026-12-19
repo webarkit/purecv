@@ -175,6 +175,17 @@ def main() -> None:
     rm["u8_src_cols_32767"] = attempt(lambda: cv2.remap(np.zeros((1, 32767), np.uint8), one, one, cv2.INTER_LINEAR))
     rm["u8_map_cols_32767"] = attempt(lambda: cv2.remap(img8, np.zeros((1, 32767), np.float32), np.zeros((1, 32767), np.float32), cv2.INTER_NEAREST))
     rm["u8_empty_map"] = attempt(lambda: cv2.remap(img8, np.zeros((0, 0), np.float32), np.zeros((0, 0), np.float32), cv2.INTER_NEAREST))
+    # nearest: saturate_cast<short>(cvRound(x)). NaN, +-inf and 1e10 do not fit an int and become
+    # INT_MIN, then -32768; 40000 fits and becomes 32767. Every source pixel is different. The
+    # first 8 columns take OpenCV's vector loop, the last ones its scalar tail.
+    distinct = np.arange(10, 30, dtype=np.uint8).reshape(4, 5)
+    far = [np.nan, np.inf, -np.inf, 1e10, -1e10, 40000.0, -40000.0, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5]
+    far_map = np.array([far], np.float32)
+    ones = np.ones_like(far_map)
+    # With a wrapped border 40000 reads column 32767 % 5 and row 32767 % 4, not 40000 % n.
+    for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("replicate", cv2.BORDER_REPLICATE), ("wrap", cv2.BORDER_WRAP)):
+        rm[f"u8_nearest_far_x_{border_name}"] = tolist(cv2.remap(distinct, far_map, ones, cv2.INTER_NEAREST, borderMode=border, borderValue=99))
+        rm[f"u8_nearest_far_y_{border_name}"] = tolist(cv2.remap(distinct, ones, far_map, cv2.INTER_NEAREST, borderMode=border, borderValue=99))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -221,6 +232,28 @@ def main() -> None:
         wp[f"scaled_identity_{s_name}_invert_lu"] = attempt(lambda M=M: cv2.invert(M, flags=cv2.DECOMP_LU)[1])
         for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
             wp[f"u8_5x5_scaled_identity_{s_name}_{interp_name}_constant"] = attempt(lambda M=M, interp=interp: cv2.warpPerspective(img5_rot, M, (5, 5), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # nearest at and next to a tie: the coordinate is rounded from double, so 0.5 +- 1e-9 (a tie
+    # once narrowed to float) is not a tie. Every source pixel is different.
+    row5 = np.array([[1, 2, 3, 4, 5]], np.uint8)
+    for s_name, s in (("0.5", 0.5), ("0.5_plus_1e-9", 0.5 + 1e-9), ("0.5_minus_1e-9", 0.5 - 1e-9)):
+        sx = np.array([[1, 0, s], [0, 1, 0], [0, 0, 1]], np.float64)
+        sy = np.array([[1, 0, 0], [0, 1, s], [0, 0, 1]], np.float64)
+        for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("replicate", cv2.BORDER_REPLICATE)):
+            wp[f"u8_shift_x_{s_name}_nearest_{border_name}"] = tolist(cv2.warpPerspective(row5, sx, (5, 1), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=border, borderValue=99))
+            wp[f"u8_shift_y_{s_name}_nearest_{border_name}"] = tolist(cv2.warpPerspective(row5.T.copy(), sy, (1, 5), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=border, borderValue=99))
+    # far coordinates are clamped to int, then to short: 1e10 becomes 32767 (not -32768 as in remap)
+    for s_name, s in (("1e10", 1e10), ("-1e10", -1e10), ("40000", 4e4)):
+        sx = np.array([[1, 0, s], [0, 1, 0], [0, 0, 1]], np.float64)
+        wp[f"u8_shift_x_{s_name}_nearest_replicate"] = tolist(cv2.warpPerspective(row5, sx, (5, 1), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE))
+    # dst is walked in blocks (here 64 columns): each one starts again from M0 * x + M1 * y + M2,
+    # and the coordinate is (X0 + M0 * x1) * (1 / W). The columns of `ramp` differ from their neighbours.
+    ramp = (np.arange(200) * 7 % 251).astype(np.uint8)
+    ramp = ((ramp[None, :].astype(np.int32) + np.arange(20)[:, None] * 3) % 251).astype(np.uint8)
+    wide = np.array([[0.1, 0.05, 0.25], [0.0, 1.0, 0.0], [0.0, 0.0, 0.1]], np.float64)
+    wp["wide_m"] = tolist(wide)
+    wide_out = cv2.warpPerspective(ramp, wide, (190, 20), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+    assert (wide_out[2:] == 255).all()  # y / W = 10 * y: only the first two rows are inside
+    wp["u8_wide_nearest_constant_rows_0_1"] = tolist(wide_out[:2])
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

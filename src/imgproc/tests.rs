@@ -274,23 +274,11 @@ mod imgproc_tests {
 
         let gray = cvt_color(&rgb_src, ColorConversionCode::COLOR_RGB2GRAY).unwrap();
 
-        // Allow ±1 tolerance: SIMD fixed-point (77/150/29) and scalar float
-        // (0.299/0.587/0.114) differ by at most 1 LSB.
-        assert!(
-            (*gray.at(0, 0, 0).unwrap() as i16 - 76).abs() <= 1,
-            "Red expected ~76, got {}",
-            *gray.at(0, 0, 0).unwrap()
-        );
-        assert!(
-            (*gray.at(0, 1, 0).unwrap() as i16 - 150).abs() <= 1,
-            "Green expected ~150, got {}",
-            *gray.at(0, 1, 0).unwrap()
-        );
-        assert!(
-            (*gray.at(1, 0, 0).unwrap() as i16 - 29).abs() <= 1,
-            "Blue expected ~29, got {}",
-            *gray.at(1, 0, 0).unwrap()
-        );
+        // cv2's values for pure red, green and blue (`imgproc_color_hist.py`, "cvt_color",
+        // "rgb2gray" and "bgr2gray").
+        assert_eq!(*gray.at(0, 0, 0).unwrap(), 76, "Red");
+        assert_eq!(*gray.at(0, 1, 0).unwrap(), 150, "Green");
+        assert_eq!(*gray.at(1, 0, 0).unwrap(), 29, "Blue");
         assert_eq!(*gray.at(1, 1, 0).unwrap(), 0);
 
         let mut bgr_data = vec![0u8; 12];
@@ -300,21 +288,9 @@ mod imgproc_tests {
         let bgr_src = Matrix::from_vec(2, 2, 3, bgr_data);
 
         let gray_bgr = cvt_color(&bgr_src, ColorConversionCode::COLOR_BGR2GRAY).unwrap();
-        assert!(
-            (*gray_bgr.at(0, 0, 0).unwrap() as i16 - 29).abs() <= 1,
-            "Blue expected ~29, got {}",
-            *gray_bgr.at(0, 0, 0).unwrap()
-        );
-        assert!(
-            (*gray_bgr.at(0, 1, 0).unwrap() as i16 - 150).abs() <= 1,
-            "Green expected ~150, got {}",
-            *gray_bgr.at(0, 1, 0).unwrap()
-        );
-        assert!(
-            (*gray_bgr.at(1, 0, 0).unwrap() as i16 - 76).abs() <= 1,
-            "Red expected ~76, got {}",
-            *gray_bgr.at(1, 0, 0).unwrap()
-        );
+        assert_eq!(*gray_bgr.at(0, 0, 0).unwrap(), 29, "Blue");
+        assert_eq!(*gray_bgr.at(0, 1, 0).unwrap(), 150, "Green");
+        assert_eq!(*gray_bgr.at(1, 0, 0).unwrap(), 76, "Red");
         assert_eq!(*gray_bgr.at(1, 1, 0).unwrap(), 0);
     }
 
@@ -542,6 +518,83 @@ mod imgproc_tests {
         assert!(cvt_color_gray_to_bgr(&m).is_err());
         assert!(cvt_color_gray_to_rgba(&m).is_err());
         assert!(cvt_color_gray_to_bgra(&m).is_err());
+    }
+
+    /// A wrong channel count and an empty image are `InvalidInput` in all nine functions, and
+    /// the message names the function. cv2 rejects both (`imgproc_color_hist.py`, "cvt_color",
+    /// "rgb2gray_wrong_channels" and "*_empty_*").
+    #[test]
+    fn test_cvt_color_invalid_input() {
+        type Convert = fn(&Matrix<u8>) -> crate::core::error::Result<Matrix<u8>>;
+        let cases: [(&str, usize, ColorConversionCode, Convert); 8] = [
+            (
+                "cvt_color_rgb_to_gray",
+                3,
+                ColorConversionCode::COLOR_RGB2GRAY,
+                cvt_color_rgb_to_gray,
+            ),
+            (
+                "cvt_color_bgr_to_gray",
+                3,
+                ColorConversionCode::COLOR_BGR2GRAY,
+                cvt_color_bgr_to_gray,
+            ),
+            (
+                "cvt_color_rgba_to_gray",
+                4,
+                ColorConversionCode::COLOR_RGBA2GRAY,
+                cvt_color_rgba_to_gray,
+            ),
+            (
+                "cvt_color_bgra_to_gray",
+                4,
+                ColorConversionCode::COLOR_BGRA2GRAY,
+                cvt_color_bgra_to_gray,
+            ),
+            (
+                "cvt_color_gray_to_rgb",
+                1,
+                ColorConversionCode::COLOR_GRAY2RGB,
+                cvt_color_gray_to_rgb,
+            ),
+            (
+                "cvt_color_gray_to_bgr",
+                1,
+                ColorConversionCode::COLOR_GRAY2BGR,
+                cvt_color_gray_to_bgr,
+            ),
+            (
+                "cvt_color_gray_to_rgba",
+                1,
+                ColorConversionCode::COLOR_GRAY2RGBA,
+                cvt_color_gray_to_rgba,
+            ),
+            (
+                "cvt_color_gray_to_bgra",
+                1,
+                ColorConversionCode::COLOR_GRAY2BGRA,
+                cvt_color_gray_to_bgra,
+            ),
+        ];
+        for (name, channels, code, convert) in cases {
+            for (rows, cols, cn, detail) in [
+                (2, 2, 2, "(got 2)"),
+                (0, 4, channels, "(got 0x4)"),
+                (4, 0, channels, "(got 4x0)"),
+                (0, 0, channels, "(got 0x0)"),
+            ] {
+                let src = Matrix::<u8>::new(rows, cols, cn);
+                for result in [convert(&src), cvt_color(&src, code)] {
+                    match result {
+                        Err(PureCvError::InvalidInput(msg)) => assert!(
+                            msg.starts_with(&format!("{name}: ")) && msg.ends_with(detail),
+                            "{name} {rows}x{cols}x{cn}: {msg}"
+                        ),
+                        other => panic!("{name} {rows}x{cols}x{cn}: {other:?}"),
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1810,10 +1863,7 @@ mod imgproc_tests {
             1.0,
         )
         .unwrap();
-        assert_eq!(
-            bp.data,
-            vec![10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0]
-        );
+        assert_eq!(bp.data, vec![10u8, 10, 20, 20, 30, 30, 40, 40]);
     }
 
     #[test]
@@ -1842,7 +1892,7 @@ mod imgproc_tests {
         // channel 0 (value 1, range [0,2), 2 bins) -> bin 1
         // channel 1 (value 7, range [0,8), 4 bins)  -> bin 3
         // flat index with strides [4, 1] -> 1*4 + 3 = 7 -> hist.data[7] = 80.0
-        assert_eq!(bp.data, vec![80.0]);
+        assert_eq!(bp.data, vec![80u8]);
     }
 
     #[test]
@@ -2274,7 +2324,7 @@ mod imgproc_tests {
             2.0,
         )
         .unwrap();
-        assert_eq!(bp.data, vec![20.0, 40.0, 60.0, 80.0]);
+        assert_eq!(bp.data, vec![20u8, 40, 60, 80]);
     }
 
     #[test]
@@ -2366,15 +2416,18 @@ mod imgproc_tests {
         // convex blend. Check the invariant holds across the coordinate
         // range that actually occurs (coord_f = pixel*inv_tile_extent - 0.5,
         // for pixel in 0..src_extent), for several tile counts.
+        //
+        // The weights are f32, as in OpenCV: `w1 = 1.0 - w2` is rounded, so
+        // `w1 + w2` may miss 1 by one f32 step.
         use crate::imgproc::histogram::tile_interp_weights;
 
         for num_tiles in [1usize, 2, 3, 5] {
             let tile_extent = 4usize; // pixels per tile
-            let inv = 1.0 / tile_extent as f64;
+            let inv = 1.0 / tile_extent as f32;
             let src_extent = num_tiles * tile_extent;
 
             for pixel in 0..src_extent {
-                let coord_f = pixel as f64 * inv - 0.5;
+                let coord_f = pixel as f32 * inv - 0.5;
                 let (idx1, idx2, w1, w2) = tile_interp_weights(coord_f, num_tiles);
 
                 assert!(
@@ -2382,7 +2435,7 @@ mod imgproc_tests {
                     "weights out of [0,1] at pixel={pixel}, num_tiles={num_tiles}: w1={w1}, w2={w2}"
                 );
                 assert!(
-                    (w1 + w2 - 1.0).abs() < 1e-12,
+                    (w1 + w2 - 1.0).abs() <= f32::EPSILON,
                     "weights don't sum to 1 at pixel={pixel}: w1={w1}, w2={w2}"
                 );
                 assert!(idx1 < num_tiles && idx2 < num_tiles);
@@ -2392,7 +2445,7 @@ mod imgproc_tests {
         // The exact case from the bug report: y=0, tile_rows=4 -> tyf=-0.5.
         let (idx1, idx2, w1, w2) = tile_interp_weights(-0.5, 2);
         assert_eq!((idx1, idx2), (0, 0)); // both clamp to the first tile
-        assert!((w1 - 0.5).abs() < 1e-12 && (w2 - 0.5).abs() < 1e-12);
+        assert_eq!((w1, w2), (0.5, 0.5)); // exact in f32
     }
 }
 

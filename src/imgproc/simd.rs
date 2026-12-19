@@ -40,13 +40,16 @@
 //! and 3×3 derivative computation. The core `SimdElement` trait and
 //! element-wise operations remain in `crate::core::simd`.
 
+#[cfg(feature = "simd")]
+use crate::imgproc::color::luma_u8;
+
 // ---------------------------------------------------------------------------
 //  Standalone SIMD helpers for color conversion (u8 fixed-point)
 // ---------------------------------------------------------------------------
 
 /// Converts RGB u8 pixels to grayscale using fixed-point integer arithmetic.
 ///
-/// Coefficients: R×77 + G×150 + B×29 ≈ R×0.299 + G×0.587 + B×0.114 (×256).
+/// Each pixel is `luma_u8`, OpenCV's 15-bit formula, so the result equals the scalar path's.
 /// `rgb_data` must have length `gray_data.len() * 3`.
 ///
 /// # Performance
@@ -59,10 +62,7 @@ pub(crate) fn simd_rgb_to_gray_u8(gray_data: &mut [u8], rgb_data: &[u8]) {
     let arch = pulp::Arch::new();
     arch.dispatch(|| {
         for (out, inp) in gray_data.iter_mut().zip(rgb_data.chunks_exact(3)) {
-            let r = inp[0] as u16;
-            let g = inp[1] as u16;
-            let b = inp[2] as u16;
-            *out = ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8;
+            *out = luma_u8(inp[0], inp[1], inp[2]);
         }
     });
 }
@@ -75,10 +75,7 @@ pub(crate) fn simd_bgr_to_gray_u8(gray_data: &mut [u8], bgr_data: &[u8]) {
     let arch = pulp::Arch::new();
     arch.dispatch(|| {
         for (out, inp) in gray_data.iter_mut().zip(bgr_data.chunks_exact(3)) {
-            let b = inp[0] as u16;
-            let g = inp[1] as u16;
-            let r = inp[2] as u16;
-            *out = ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8;
+            *out = luma_u8(inp[2], inp[1], inp[0]);
         }
     });
 }
@@ -91,10 +88,7 @@ pub(crate) fn simd_rgba_to_gray_u8(gray_data: &mut [u8], rgba_data: &[u8]) {
     let arch = pulp::Arch::new();
     arch.dispatch(|| {
         for (out, inp) in gray_data.iter_mut().zip(rgba_data.chunks_exact(4)) {
-            let r = inp[0] as u16;
-            let g = inp[1] as u16;
-            let b = inp[2] as u16;
-            *out = ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8;
+            *out = luma_u8(inp[0], inp[1], inp[2]);
         }
     });
 }
@@ -107,10 +101,7 @@ pub(crate) fn simd_bgra_to_gray_u8(gray_data: &mut [u8], bgra_data: &[u8]) {
     let arch = pulp::Arch::new();
     arch.dispatch(|| {
         for (out, inp) in gray_data.iter_mut().zip(bgra_data.chunks_exact(4)) {
-            let b = inp[0] as u16;
-            let g = inp[1] as u16;
-            let r = inp[2] as u16;
-            *out = ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8;
+            *out = luma_u8(inp[2], inp[1], inp[0]);
         }
     });
 }
@@ -199,14 +190,16 @@ mod tests {
     #[cfg(feature = "simd")]
     use super::*;
 
+    // Expected gray values: the first three pixels of "src_rgb" and "src_rgba" in
+    // `scripts/opencv_ref/imgproc_color_hist.py`, "cvt_color" ("rgb2gray", "bgr2gray", ...).
     #[cfg(feature = "simd")]
     #[test]
     fn test_simd_rgb_to_gray() {
         let rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255];
         let mut gray = vec![0u8; 3];
         simd_rgb_to_gray_u8(&mut gray, &rgb);
-        assert_eq!(gray[0], 77);
-        assert_eq!(gray[1], 149);
+        assert_eq!(gray[0], 76);
+        assert_eq!(gray[1], 150);
         assert_eq!(gray[2], 29);
     }
 
@@ -216,10 +209,10 @@ mod tests {
         let bgr = vec![255, 0, 0, 0, 255, 0, 0, 0, 255];
         let mut gray = vec![0u8; 3];
         simd_bgr_to_gray_u8(&mut gray, &bgr);
-        // BGR: [255,0,0] => b=255,g=0,r=0 => (0*77 + 0*150 + 255*29 + 128)>>8
+        // BGR: [255,0,0] => b=255,g=0,r=0
         assert_eq!(gray[0], 29);
-        assert_eq!(gray[1], 149);
-        assert_eq!(gray[2], 77);
+        assert_eq!(gray[1], 150);
+        assert_eq!(gray[2], 76);
     }
 
     #[cfg(feature = "simd")]
@@ -228,8 +221,8 @@ mod tests {
         let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
         let mut gray = vec![0u8; 3];
         simd_rgba_to_gray_u8(&mut gray, &rgba);
-        assert_eq!(gray[0], 77);
-        assert_eq!(gray[1], 149);
+        assert_eq!(gray[0], 76);
+        assert_eq!(gray[1], 150);
         assert_eq!(gray[2], 29);
     }
 
@@ -241,8 +234,8 @@ mod tests {
         simd_bgra_to_gray_u8(&mut gray, &bgra);
         // BGRA: [255,0,0,255] => b=255,g=0,r=0
         assert_eq!(gray[0], 29);
-        assert_eq!(gray[1], 149);
-        assert_eq!(gray[2], 77);
+        assert_eq!(gray[1], 150);
+        assert_eq!(gray[2], 76);
     }
 
     #[cfg(feature = "simd")]
@@ -266,6 +259,8 @@ mod tests {
     }
 }
 /// SIMD-friendly (LLVM auto-vectorized) compare_hist methods.
+///
+/// `method` is the `HistCompMethods` discriminant, i.e. OpenCV's `HISTCMP_*` value.
 #[cfg(feature = "simd")]
 pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Option<f64> {
     match method {
@@ -309,8 +304,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result)
         }
-        2 => {
-            // ChiSqrAlt
+        4 => {
+            // ChiSqrAlt (HISTCMP_CHISQR_ALT)
             let mut result = 0.0f64;
             for (a, b) in h1.iter().copied().zip(h2.iter().copied()) {
                 let a = a as f64;
@@ -324,8 +319,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result * 2.0)
         }
-        3 => {
-            // Intersection
+        2 => {
+            // Intersection (HISTCMP_INTERSECT)
             let mut result = 0.0f64;
             for (a, b) in h1.iter().copied().zip(h2.iter().copied()) {
                 let a = a as f64;
@@ -334,8 +329,8 @@ pub(crate) fn simd_compare_hist_f32(h1: &[f32], h2: &[f32], method: u8) -> Optio
             }
             Some(result)
         }
-        4 => {
-            // Bhattacharyya
+        3 => {
+            // Bhattacharyya (HISTCMP_BHATTACHARYYA)
             let mut s1 = 0.0f64;
             let mut s2 = 0.0f64;
             let mut bc = 0.0f64;

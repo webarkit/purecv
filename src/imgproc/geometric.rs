@@ -266,6 +266,22 @@ pub(crate) fn cv_round_f32(v: f32) -> i32 {
     }
 }
 
+/// `saturate_cast<int>(std::max((double)INT_MIN, std::min((double)INT_MAX, v)))`: half to even;
+/// a NaN becomes `INT_MAX`, as `std::min` (and `f64::min`) returns its other argument.
+#[inline]
+fn cv_round_f64_clamped(v: f64) -> i32 {
+    let v = v.min(i32::MAX as f64).max(i32::MIN as f64);
+    // |v| <= 2^31 here: adding and removing 1.5 * 2^52 rounds half to even.
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    ((v + MAGIC) - MAGIC) as i32
+}
+
+/// The width of the blocks in which `WarpPerspectiveInvoker` walks a `width x height` dst
+/// (`BLOCK_SZ = 32`).
+fn warp_block_width(width: usize, height: usize) -> usize {
+    (1024 / height.min(16)).min(width)
+}
+
 /// The fixed-point points of one row of planar `CV_32FC1` maps, as `RemapInvoker`
 /// ([`imgwarp.cpp` L1275-L1283](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1275-L1283)):
 /// `cvRound(x * INTER_TAB_SIZE)`.
@@ -288,13 +304,6 @@ fn quantise_map_row(map_x: &[f32], map_y: &[f32], out: &mut Vec<FixedPoint>) {
 /// `X = saturate_cast<int>(clamp((X0 + M0 * x1) * W))`, so a point with `W = 0` maps to (0, 0).
 fn warp_row_points(m: &[f64; 9], y: usize, width: usize, bw0: usize, out: &mut Vec<FixedPoint>) {
     let yf = y as f64;
-    let scaled = |v: f64| {
-        // std::max(INT_MIN, std::min(INT_MAX, v)): a NaN becomes INT_MAX, as f64::min does.
-        let v = v.min(i32::MAX as f64).max(i32::MIN as f64);
-        // |v| <= 2^31 here: adding and removing 1.5 * 2^52 rounds half to even.
-        const MAGIC: f64 = 6_755_399_441_055_744.0;
-        ((v + MAGIC) - MAGIC) as i32
-    };
     for xb in (0..width).step_by(bw0) {
         let xf = xb as f64;
         let x0 = m[0] * xf + m[1] * yf + m[2];
@@ -308,8 +317,8 @@ fn warp_row_points(m: &[f64; 9], y: usize, width: usize, bw0: usize, out: &mut V
             } else {
                 0.0
             };
-            let sx = scaled((x0 + m[0] * x1f) * w);
-            let sy = scaled((y0 + m[3] * x1f) * w);
+            let sx = cv_round_f64_clamped((x0 + m[0] * x1f) * w);
+            let sy = cv_round_f64_clamped((y0 + m[3] * x1f) * w);
             out.push(FixedPoint::from_scaled(sx, sy));
         }
     }
@@ -561,23 +570,31 @@ fn remap_linear_row<T: Copy, B: LinearBlend<T>>(
     }
 }
 
-/// One dst row of nearest-neighbour remapping. The coordinates are rounded with
-/// `f32::round` (half away from zero; OpenCV rounds half to even, #190). Out-of-range points
-/// read through the border mode, except with `BORDER_TRANSPARENT`, which skips them
+/// The nearest source pixel of a planar `CV_32FC1` map entry, as `RemapInvoker`
+/// ([`imgwarp.cpp` L1191-L1217](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1191-L1217)):
+/// `saturate_cast<short>(x)`, i.e. `cvRound` and a clamp to 16 bits.
+#[inline]
+fn nearest_map_point(x: f32, y: f32) -> (i32, i32) {
+    (
+        saturate_short(cv_round_f32(x)),
+        saturate_short(cv_round_f32(y)),
+    )
+}
+
+/// One dst row of nearest-neighbour remapping; `points` are the source pixels of the row, as
+/// in the `CV_16SC2` map. Out-of-range points read through the border mode, except with
+/// `BORDER_TRANSPARENT`, which skips them
 /// ([`remapNearest`](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L330-L430)).
 fn remap_nearest_row<T: Copy>(
     dst: &mut [T],
     src: &Matrix<T>,
-    map_x: &[f32],
-    map_y: &[f32],
+    points: impl Iterator<Item = (i32, i32)>,
     border_mode: BorderTypes,
     border_value: &Scalar<T>,
 ) {
     let cn = src.channels;
     let (cols, rows) = (src.cols as i32, src.rows as i32);
-    for ((d, &x), &y) in dst.chunks_exact_mut(cn).zip(map_x).zip(map_y) {
-        let ix = x.round() as i32;
-        let iy = y.round() as i32;
+    for (d, (ix, iy)) in dst.chunks_exact_mut(cn).zip(points) {
         let (sx, sy) = if ix >= 0 && ix < cols && iy >= 0 && iy < rows {
             (ix, iy)
         } else if border_mode == BorderTypes::Transparent {
@@ -722,7 +739,9 @@ fn check_short_side(name: &str, what: &str, cols: usize, rows: usize) -> Result<
 /// (`cvRound(x * 32)`), `u8` blends with 15-bit fixed-point weights and rounds with
 /// `(v + (1 << 14)) >> 15`, `u16` and `i16` blend in `f32` and round half to even, `f32` blends
 /// in `f32` and `f64` in `f64`; float outputs are not rounded. `Nearest` rounds the map
-/// coordinates half away from zero (OpenCV rounds half to even, #190).
+/// coordinates half to even (`cvRound`) and clamps them to 16 bits. A coordinate that does not
+/// fit an `i32` (NaN, an infinity, 1e10) counts as far before the first pixel, whatever its
+/// sign, as in OpenCV on x86.
 ///
 /// Only planar `CV_32FC1` maps are supported: OpenCV's other map formats, a two-channel
 /// `CV_32FC2` map or the fixed-point `CV_16SC2` map (with or without its `CV_16UC1`
@@ -838,14 +857,11 @@ where
         _ => {
             for_each_row(&mut dst.data, row_len, |r, row| {
                 let maps = r * cols..(r + 1) * cols;
-                remap_nearest_row(
-                    row,
-                    src,
-                    &map1.data[maps.clone()],
-                    &map2.data[maps],
-                    border_mode,
-                    &border_value,
-                );
+                let points = map1.data[maps.clone()]
+                    .iter()
+                    .zip(&map2.data[maps])
+                    .map(|(&x, &y)| nearest_map_point(x, y));
+                remap_nearest_row(row, src, points, border_mode, &border_value);
             });
         }
     }
@@ -965,9 +981,9 @@ where
 /// `Linear` computes the source coordinates in fixed point as OpenCV
 /// (`saturate_cast<int>(x * 32 / W)`, a point with `W = 0` maps to (0, 0)) and blends like
 /// [`remap`]: `u8` with 15-bit fixed-point weights, `u16` and `i16` in `f32` rounded half to
-/// even, `f32` in `f32` and `f64` in `f64`, unrounded. `Nearest` computes `x / W` in `f64`,
-/// narrows it to `f32` and rounds half away from zero (OpenCV rounds half to even, #190); a
-/// point with `|W| <= 1e-10` is out of the image.
+/// even, `f32` in `f32` and `f64` in `f64`, unrounded. `Nearest` computes `x * (1 / W)` in `f64`
+/// and rounds it half to even, as OpenCV; unlike OpenCV, a point with `|W| <= 1e-10` is out of
+/// the image (OpenCV maps `W = 0` to (0, 0), #293).
 ///
 /// [`BorderTypes::Transparent`] leaves a dst pixel untouched when its source point is outside
 /// the image (for `Linear`, outside `[0, w-1] x [0, h-1]`; a point on the last row or column is
@@ -1059,11 +1075,9 @@ where
         invert_3x3(&m0)
     };
 
+    let bw0 = warp_block_width(width, height);
     match interpolation {
         InterpolationFlags::Linear => {
-            // WarpPerspectiveInvoker's blocks: BLOCK_SZ = 32.
-            let bh0 = height.min(16);
-            let bw0 = (1024 / bh0).min(width);
             let points =
                 |r: usize, out: &mut Vec<FixedPoint>| warp_row_points(&mi, r, width, bw0, out);
             linear_rows(
@@ -1078,30 +1092,41 @@ where
         }
         _ => {
             for_each_row(&mut dst.data, row_len, |r, row| {
-                let (map_x, map_y) = nearest_warp_maps(&mi, r, width);
-                remap_nearest_row(row, src, &map_x, &map_y, border_mode, &border_value);
+                let points = nearest_warp_points(&mi, r, width, bw0);
+                remap_nearest_row(row, src, points.into_iter(), border_mode, &border_value);
             });
         }
     }
     Ok(dst)
 }
 
-/// The `f32` source coordinates of dst row `y` for `Nearest`: `x / W` in `f64`, or -1 (out of
-/// the image) when `|W| <= 1e-10`. Unchanged from earlier releases (OpenCV's rounding is #190).
-fn nearest_warp_maps(m: &[f64; 9], y: usize, width: usize) -> (Vec<f32>, Vec<f32>) {
-    let dst_y = y as f64;
-    let mut map_x = Vec::with_capacity(width);
-    let mut map_y = Vec::with_capacity(width);
-    for col in 0..width {
-        let dst_x = col as f64;
-        let w = m[6] * dst_x + m[7] * dst_y + m[8];
-        if w.abs() > 1e-10 {
-            map_x.push(((m[0] * dst_x + m[1] * dst_y + m[2]) / w) as f32);
-            map_y.push(((m[3] * dst_x + m[4] * dst_y + m[5]) / w) as f32);
-        } else {
-            map_x.push(-1.0);
-            map_y.push(-1.0);
-        }
+/// The source pixels of dst row `y` for `Nearest`, as `WarpPerspectiveInvoker`
+/// ([`imgwarp.cpp` L3220-L3245](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3220-L3245)):
+/// the coordinates stay in `f64` until they are rounded, with the blocks of [`warp_row_points`],
+/// `W = 1 / W` and `saturate_cast<short>(saturate_cast<int>((X0 + M0 * x1) * W))`.
+///
+/// A point with `|W| <= 1e-10` is (-1, -1), out of the image; OpenCV maps `W = 0` to (0, 0) and
+/// divides by any other `W` (#293).
+fn nearest_warp_points(m: &[f64; 9], y: usize, width: usize, bw0: usize) -> Vec<(i32, i32)> {
+    let yf = y as f64;
+    let mut out = Vec::with_capacity(width);
+    for xb in (0..width).step_by(bw0) {
+        let xf = xb as f64;
+        let x0 = m[0] * xf + m[1] * yf + m[2];
+        let y0 = m[3] * xf + m[4] * yf + m[5];
+        let w0 = m[6] * xf + m[7] * yf + m[8];
+        out.extend((0..bw0.min(width - xb)).map(|x1| {
+            let x1f = x1 as f64;
+            let w = w0 + m[6] * x1f;
+            if w.abs() <= 1e-10 {
+                return (-1, -1);
+            }
+            let w = 1.0 / w;
+            (
+                saturate_short(cv_round_f64_clamped((x0 + m[0] * x1f) * w)),
+                saturate_short(cv_round_f64_clamped((y0 + m[3] * x1f) * w)),
+            )
+        }));
     }
-    (map_x, map_y)
+    out
 }

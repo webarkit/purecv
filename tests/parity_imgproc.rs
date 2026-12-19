@@ -51,7 +51,7 @@
 //! `docs/parity/AGENTS.md`).
 
 use purecv::core::types::{BorderTypes, Point2i, Scalar, Size, Size2i, TermCriteria, TermType};
-use purecv::core::{Matrix, Point2f, PureCvError};
+use purecv::core::{Matrix, Point2f, PureCvError, SaturateCast};
 use purecv::imgproc::*;
 
 use ocv::*;
@@ -934,21 +934,247 @@ fn laplacian_applies_scale_and_delta_once_like_opencv() {
     );
     let got = laplacian(&s, 7, 0.003, 3.5, B101).unwrap();
     assert_eq!(got.data, LAPLACIAN_I16_K7_S0_003_D3_5.to_vec(), "i16 k7");
+}
 
-    // ksize 3: OpenCV runs filter2D with the kernel times (float) scale, then adds delta;
-    // purecv sums the two sobel terms and converts once. f32 agrees to 1e-4. u8 differs in
-    // one pixel of 240 (sum 520: 156.5 in purecv rounds to 156; OpenCV's 0.3f kernel gives
-    // just over 156.5, so 157), as before this change; not pinned here.
-    let got = laplacian(&u, 3, 0.3, 0.5, B101).unwrap();
-    let differ = got
-        .data
+/// For ksize 1 and 3 OpenCV's `Laplacian` is one `filter2D` whose `f32` kernel is multiplied
+/// by `scale`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L815-L829>).
+/// The sum starts from `delta` and is kept in `f32`, or in `f64` for an `f64` image
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L3103-L3175>),
+/// so the order of its terms decides the last bits and the ties: at (0, 15) of the u8 case
+/// with ksize 3, scale 0.3 and delta 0.5 it is exactly 156.5, which gives 156.
+/// Values: `scripts/opencv_ref/imgproc_deriv_precision.py`, key `laplacian_scale_delta`,
+/// measured on OpenCV's generic path.
+#[test]
+fn laplacian_ksize_1_and_3_match_opencv() {
+    use ocv_deriv_precision::*;
+    fn check<T>(
+        what: &str,
+        src: &Matrix<T>,
+        border: BorderTypes,
+        cases: &[(i32, f64, f64, [T; 240])],
+        failed: &mut Vec<String>,
+    ) where
+        T: Default
+            + Copy
+            + PartialEq
+            + num_traits::ToPrimitive
+            + num_traits::FromPrimitive
+            + num_traits::NumCast
+            + SaturateCast
+            + Send
+            + Sync
+            + 'static,
+    {
+        for (ksize, scale, delta, expected) in cases {
+            let got = laplacian(src, *ksize, *scale, *delta, border).unwrap();
+            assert_eq!(got.data.len(), expected.len());
+            let differ = got.data.iter().zip(expected).filter(|(a, b)| a != b);
+            let differ = differ.count();
+            if differ != 0 {
+                failed.push(format!(
+                    "{what} k{ksize} scale {scale} delta {delta}: {differ} of 240"
+                ));
+            }
+        }
+    }
+    let p: Vec<i32> = (0..10 * 24)
+        .map(|i| {
+            let (y, x) = (i / 24, i % 24);
+            ((x * x + 7 * y * x + 3 * y) * 37) % 256
+        })
+        .collect();
+
+    let mut failed = Vec::new();
+    let u = Matrix::from_vec(10, 24, 1, p.iter().map(|&v| v as u8).collect());
+    check("u8", &u, B101, &LAPLACIAN_K1_K3_U8, &mut failed);
+    let s = p.iter().map(|&v| (v * 100 - 12000) as i16).collect();
+    let s = Matrix::from_vec(10, 24, 1, s);
+    check("i16", &s, B101, &LAPLACIAN_K1_K3_I16, &mut failed);
+    let f = Matrix::from_vec(10, 24, 1, p.iter().map(|&v| v as f32).collect());
+    check("f32", &f, B101, &LAPLACIAN_K1_K3_F32, &mut failed);
+    let d = p.iter().map(|&v| f64::from(v) / 7.0).collect();
+    let d = Matrix::from_vec(10, 24, 1, d);
+    check("f64", &d, B101, &LAPLACIAN_K1_K3_F64, &mut failed);
+    let w = p.iter().map(|&v| (v * 200) as u16).collect();
+    let w = Matrix::from_vec(10, 8, 3, w);
+    let replicate = BorderTypes::Replicate;
+    check("u16c3", &w, replicate, &LAPLACIAN_K1_K3_U16C3, &mut failed);
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// An f64 image is filtered in f64, kernels and intermediate rows included
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L427>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L331>):
+/// a unit step on a 2^24 baseline survives. An f32 intermediate loses it.
+/// Values: `scripts/opencv_ref/imgproc_deriv_precision.py`, key `f64_step`; the six rows of
+/// each output are equal, so one is stored.
+#[test]
+fn sobel_scharr_laplacian_f64_keep_a_unit_step_on_a_large_baseline() {
+    const BASE: f64 = 16_777_216.0;
+    let data: Vec<f64> = (0..6 * 12)
+        .map(|i| if i % 12 < 6 { BASE } else { BASE + 1.0 })
+        .collect();
+    let src = Matrix::from_vec(6, 12, 1, data);
+    let sobel_dx = |ksize| sobel(&src, 1, 0, ksize, 1.0, 0.0, B101).unwrap();
+    let lap = |ksize| laplacian(&src, ksize, 1.0, 0.0, B101).unwrap();
+    #[rustfmt::skip]
+    let cases: [(&str, Matrix<f64>, [f64; 12]); 9] = [
+        ("sobel_dx1_k1", sobel_dx(1), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k3", sobel_dx(3), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k5", sobel_dx(5), [0.0, 0.0, 0.0, 0.0, 16.0, 48.0, 48.0, 16.0, 0.0, 0.0, 0.0, 0.0]),
+        ("sobel_dx1_k7", sobel_dx(7), [0.0, 0.0, 0.0, 64.0, 320.0, 640.0, 640.0, 320.0, 64.0, 0.0, 0.0, 0.0]),
+        ("scharr_dx1", scharr(&src, 1, 0, 1.0, 0.0, B101).unwrap(), [0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k1", lap(1), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k3", lap(3), [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k5", lap(5), [0.0, 0.0, 0.0, 0.0, 16.0, 16.0, -16.0, -16.0, 0.0, 0.0, 0.0, 0.0]),
+        ("laplacian_k7", lap(7), [0.0, 0.0, 0.0, 64.0, 192.0, 128.0, -128.0, -192.0, -64.0, 0.0, 0.0, 0.0]),
+    ];
+    let failed: Vec<String> = cases
         .iter()
-        .zip(LAPLACIAN_U8_K3_S0_3_D0_5.iter())
-        .filter(|(a, b)| a != b)
-        .count();
-    assert!(differ <= 1, "u8 k3: {differ} pixels differ");
-    let got = laplacian(&f, 3, 0.3, 0.5, B101).unwrap();
-    assert_close(&got.data, &LAPLACIAN_F32_K3_S0_3_D0_5, 1e-4, "f32 k3");
+        .filter(|(_, got, row)| got.data != row.repeat(6))
+        .map(|(name, got, _)| format!("{name}: first row {:?}", &got.data[..12]))
+        .collect();
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// `canny` filters an f64 image in f64 too: a unit step gives the same edges on a 2^24
+/// baseline as on 0. OpenCV's `Canny` takes 8-bit images only, so this compares purecv with
+/// itself.
+#[test]
+fn canny_f64_finds_a_unit_step_on_a_large_baseline() {
+    let step = |base: f64| {
+        let data: Vec<f64> = (0..12 * 12)
+            .map(|i| if i % 12 < 6 { base } else { base + 1.0 })
+            .collect();
+        Matrix::from_vec(12, 12, 1, data)
+    };
+    let mut failed = Vec::new();
+    for (aperture, low, high) in [
+        (-1, 5.0, 10.0),
+        (3, 1.0, 3.0),
+        (5, 20.0, 40.0),
+        (7, 200.0, 500.0),
+    ] {
+        let expected = canny(&step(0.0), low, high, aperture, false).unwrap();
+        assert!(expected.data.contains(&255), "aperture {aperture}: no edge");
+        let got = canny(&step(16_777_216.0), low, high, aperture, false).unwrap();
+        if got.data != expected.data {
+            failed.push(aperture);
+        }
+    }
+    assert!(failed.is_empty(), "edges lost at apertures {failed:?}");
+}
+
+/// Images that are not f64 keep the f32 intermediate, so `laplacian` on i16 and u16 (which
+/// widens to f64 internally) and `canny` on i32 and f32 (likewise) give the bits they gave
+/// before #289. This pins purecv, not OpenCV: each value is the 64-bit FNV-1a hash of the
+/// output's little-endian bytes, recorded by running this same test on commit 14bdcf6.
+///
+/// `noise` images mostly saturate; the integer ramps keep the result small enough to show the
+/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31 and
+/// both canny hashes at aperture 7.
+#[test]
+fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
+    /// splitmix64
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> i64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % n) as i64
+        }
+    }
+    fn fnv1a64(bytes: impl Iterator<Item = u8>) -> u64 {
+        bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+    const ROWS: usize = 36;
+    const COLS: usize = 40;
+    // Values in 0..65536: full-range noise, a ramp, and the ramp with 0 or 1 added.
+    let image = |kind: &str, seed: u64| -> Vec<i64> {
+        let mut rng = Rng(seed);
+        let (a, b, base) = (rng.below(700) + 1, rng.below(700) + 1, rng.below(9000));
+        let mut v = Vec::with_capacity(ROWS * COLS);
+        for y in 0..ROWS as i64 {
+            for x in 0..COLS as i64 {
+                v.push(match kind {
+                    "noise" => rng.below(65536),
+                    "ramp" => base + a * x + b * y,
+                    _ => base + a * x + b * y + rng.below(2),
+                });
+            }
+        }
+        v
+    };
+
+    #[rustfmt::skip]
+    let expected: [(&str, i32, u64, u64); 9] = [
+        // (image, ksize, i16 hash, u16 hash)
+        ("noise", 5, 0x5148_ccdc_8da2_f427, 0x2ace_0db4_6944_c024),
+        ("noise", 11, 0x63ee_8749_f866_eaf3, 0x63a5_257a_77f7_71f3),
+        ("noise", 31, 0xbb1b_0b69_cca4_5bfd, 0x8133_6c6b_3df2_91fd),
+        ("ramp", 5, 0xa1e4_c692_3361_6885, 0x7943_316e_7925_d87b),
+        ("ramp", 11, 0x2beb_0a81_0044_d1d1, 0x3066_bf99_0185_79d1),
+        ("ramp", 31, 0xa672_96e2_6de1_e321, 0x3538_5dae_e125_697d),
+        ("noisy ramp", 5, 0xe258_cafa_9c0d_76e2, 0xaa22_60fc_b9f2_0601),
+        ("noisy ramp", 11, 0xc87d_9af3_6af1_5494, 0x5b5d_e53d_10a0_3de6),
+        ("noisy ramp", 31, 0x73b3_4568_c942_58fd, 0xf86a_302a_a5a0_d627),
+    ];
+    let mut failed = Vec::new();
+    for (i, (kind, ksize, i16_hash, u16_hash)) in expected.into_iter().enumerate() {
+        let v = image(kind, 100 + i as u64);
+        let s = v.iter().map(|&v| (v - 32768) as i16).collect();
+        let s = Matrix::from_vec(ROWS, COLS, 1, s);
+        let got = laplacian(&s, ksize, 1.0, 0.0, B101).unwrap();
+        let got = fnv1a64(got.data.iter().flat_map(|v| v.to_le_bytes()));
+        if got != i16_hash {
+            failed.push(format!("laplacian i16 {kind} k{ksize}: {got:#018x}"));
+        }
+        let u = v.iter().map(|&v| v as u16).collect();
+        let u = Matrix::from_vec(ROWS, COLS, 1, u);
+        let got = laplacian(&u, ksize, 1.0, 0.0, B101).unwrap();
+        let got = fnv1a64(got.data.iter().flat_map(|v| v.to_le_bytes()));
+        if got != u16_hash {
+            failed.push(format!("laplacian u16 {kind} k{ksize}: {got:#018x}"));
+        }
+    }
+
+    // canny: 0 or 2 on a 2^24 baseline, exact in i32 and f32; the sums are not exact in f32.
+    for (aperture, i32_hash, f32_hash) in [
+        (5, 0x78e7_f76b_5c14_a3a5, 0x78e7_f76b_5c14_a3a5),
+        (7, 0x7d01_59b1_abca_4c99, 0x7d01_59b1_abca_4c99),
+    ] {
+        let mut rng = Rng(200 + aperture as u64);
+        let v: Vec<i32> = (0..ROWS * COLS)
+            .map(|_| 16_777_216 + 2 * rng.below(2) as i32)
+            .collect();
+        let (low, high) = (30.0 * aperture as f64, 60.0 * aperture as f64);
+        let f = Matrix::from_vec(ROWS, COLS, 1, v.iter().map(|&v| v as f32).collect());
+        let s = Matrix::from_vec(ROWS, COLS, 1, v);
+        let got = fnv1a64(
+            canny(&s, low, high, aperture, false)
+                .unwrap()
+                .data
+                .into_iter(),
+        );
+        if got != i32_hash {
+            failed.push(format!("canny i32 k{aperture}: {got:#018x}"));
+        }
+        let got = fnv1a64(
+            canny(&f, low, high, aperture, false)
+                .unwrap()
+                .data
+                .into_iter(),
+        );
+        if got != f32_hash {
+            failed.push(format!("canny f32 k{aperture}: {got:#018x}"));
+        }
+    }
+    assert!(failed.is_empty(), "changed since 14bdcf6: {failed:#?}");
 }
 
 /// OpenCV: `saturate_cast` to the destination depth (u8 values above 255 become 255; with a
@@ -1842,7 +2068,6 @@ fn remap_integer_maps_match_opencv() {
 
 /// OpenCV rounds map coordinates with `cvRound` (ties to even): 0.5 -> 0, 2.5 -> 2.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn remap_nearest_rounds_half_to_even() {
     let src = pattern_u8(8, 8, 1);
     let mx = map8(|x, _| x + 0.5);
@@ -1857,6 +2082,85 @@ fn remap_nearest_rounds_half_to_even() {
     )
     .unwrap();
     assert_eq!(dst.data, OCV_REMAP_U8_NEAREST_HALF_CONSTANT.to_vec());
+}
+
+/// Map coordinates that do not fit an `int` (NaN, the infinities, 1e10) become `INT_MIN` in
+/// `cvRound` and -32768 as `short`, so they read before the first pixel, also for +inf and
+/// 1e10; 40000 fits an `int` and saturates to 32767. Every source pixel is different.
+#[test]
+fn remap_nearest_far_and_nan_coordinates_match_opencv() {
+    let src = Matrix::from_vec(4, 5, 1, (10u8..30).collect());
+    let far = vec![
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e10,
+        -1e10,
+        40000.0,
+        -40000.0,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        -0.5,
+        -1.5,
+    ];
+    let far = Matrix::from_vec(1, 13, 1, far);
+    let ones = Matrix::from_vec(1, 13, 1, vec![1.0f32; 13]);
+    // imgproc_geom.py: "remap", u8_nearest_far_{x,y}_{constant,replicate,wrap}
+    let cases = [
+        (
+            "x constant",
+            &far,
+            &ones,
+            BorderTypes::Constant,
+            [99, 99, 99, 99, 99, 99, 99, 15, 17, 17, 19, 15, 99],
+        ),
+        (
+            "y constant",
+            &ones,
+            &far,
+            BorderTypes::Constant,
+            [99, 99, 99, 99, 99, 99, 99, 11, 21, 21, 99, 11, 99],
+        ),
+        (
+            "x replicate",
+            &far,
+            &ones,
+            BorderTypes::Replicate,
+            [15, 15, 15, 15, 15, 19, 15, 15, 17, 17, 19, 15, 15],
+        ),
+        (
+            "y replicate",
+            &ones,
+            &far,
+            BorderTypes::Replicate,
+            [11, 11, 11, 11, 11, 26, 11, 11, 21, 21, 26, 11, 11],
+        ),
+        (
+            "x wrap",
+            &far,
+            &ones,
+            BorderTypes::Wrap,
+            [17, 17, 17, 17, 17, 17, 17, 15, 17, 17, 19, 15, 18],
+        ),
+        (
+            "y wrap",
+            &ones,
+            &far,
+            BorderTypes::Wrap,
+            [11, 11, 11, 11, 11, 26, 11, 11, 21, 21, 11, 11, 21],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, mx, my, border, expected) in cases {
+        let nn = InterpolationFlags::Nearest;
+        let dst = remap(&src, mx, my, nn, border, Scalar::all(99)).unwrap();
+        if dst.data != expected {
+            wrong.push(format!("{what}: {:?} vs OpenCV {expected:?}", dst.data));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// OpenCV quantises map coordinates to 1/32 pixel (INTER_BITS = 5) and, for 8U, blends with
@@ -1951,7 +2255,6 @@ fn warp_perspective_linear_matches_opencv() {
 
 /// Half-pixel shift with INTER_NEAREST: OpenCV rounds the coordinate half to even.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn warp_perspective_nearest_rounds_half_to_even() {
     let src = pattern_u8(8, 8, 1);
     let shift = m3([1.0, 0.0, 0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0]);
@@ -1968,6 +2271,89 @@ fn warp_perspective_nearest_rounds_half_to_even() {
         dst.data,
         OCV_WARP_PERSPECTIVE_U8_SHIFT_NEAREST_CONSTANT.to_vec()
     );
+}
+
+/// Nearest with `WARP_INVERSE_MAP` and a constant border value.
+fn warp_nearest_inverse(
+    src: &Matrix<u8>,
+    m: [f64; 9],
+    (width, height): (i32, i32),
+    border: BorderTypes,
+    value: u8,
+) -> Vec<u8> {
+    let flags = WarpFlags::default().with_inverse_map(true);
+    let nn = InterpolationFlags::Nearest;
+    let size = Size2i::new(width, height);
+    warp_perspective_with(src, &m3(m), size, nn, flags, border, Scalar::all(value))
+        .unwrap()
+        .data
+}
+
+/// The coordinate is rounded from `f64`: 0.5 is a tie, 0.5 + 1e-9 and 0.5 - 1e-9 are not,
+/// although all three are equal as `f32`.
+#[test]
+fn warp_perspective_nearest_rounds_the_f64_coordinate() {
+    let row = Matrix::from_vec(1, 5, 1, vec![1u8, 2, 3, 4, 5]);
+    let col = Matrix::from_vec(5, 1, 1, vec![1u8, 2, 3, 4, 5]);
+    let (c, r) = (BorderTypes::Constant, BorderTypes::Replicate);
+    // imgproc_geom.py: "warp_perspective", u8_shift_{x,y}_{0.5,0.5_plus_1e-9,0.5_minus_1e-9}_
+    // nearest_{constant,replicate}; the x and y results are equal.
+    let cases: [(f64, [u8; 5], [u8; 5]); 3] = [
+        (0.5, [1, 3, 3, 5, 5], [1, 3, 3, 5, 5]),
+        (0.5 + 1e-9, [2, 3, 4, 5, 99], [2, 3, 4, 5, 5]),
+        (0.5 - 1e-9, [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
+    ];
+    let mut wrong = Vec::new();
+    for (s, constant, replicate) in cases {
+        let mx = [1.0, 0.0, s, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let my = [1.0, 0.0, 0.0, 0.0, 1.0, s, 0.0, 0.0, 1.0];
+        for (border, expected) in [(c, constant), (r, replicate)] {
+            let x = warp_nearest_inverse(&row, mx, (5, 1), border, 99);
+            let y = warp_nearest_inverse(&col, my, (1, 5), border, 99);
+            if x != expected || y != expected {
+                wrong.push(format!(
+                    "{s:?} {border:?}: x {x:?}, y {y:?} vs OpenCV {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A coordinate past `int` is clamped before it is rounded, so 1e10 reads the last column with
+/// a replicate border (`remap` reads the first one).
+#[test]
+fn warp_perspective_nearest_clamps_far_coordinates() {
+    let row = Matrix::from_vec(1, 5, 1, vec![1u8, 2, 3, 4, 5]);
+    // imgproc_geom.py: "warp_perspective", u8_shift_x_{1e10,-1e10,40000}_nearest_replicate
+    let cases: [(f64, [u8; 5]); 3] = [
+        (1e10, [5, 5, 5, 5, 5]),
+        (-1e10, [1, 1, 1, 1, 1]),
+        (4e4, [5, 5, 5, 5, 5]),
+    ];
+    for (s, expected) in cases {
+        let m = [1.0, 0.0, s, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let dst = warp_nearest_inverse(&row, m, (5, 1), BorderTypes::Replicate, 0);
+        assert_eq!(dst, expected, "{s:?}");
+    }
+}
+
+/// OpenCV walks dst in blocks (64 columns here) and multiplies by `1 / W`. With `W = 0.1` many
+/// coordinates are within an ulp of a tie, and both choices decide the side.
+#[test]
+fn warp_perspective_nearest_accumulates_per_block() {
+    let ramp = (0..20 * 200)
+        .map(|i| ((i % 200 * 7 % 251 + i / 200 * 3) % 251) as u8)
+        .collect();
+    let ramp = Matrix::from_vec(20, 200, 1, ramp);
+    // imgproc_geom.py: "warp_perspective", wide_m, u8_wide_nearest_constant_rows_0_1
+    let m = [0.1, 0.05, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1];
+    let dst = warp_nearest_inverse(&ramp, m, (190, 20), BorderTypes::Constant, 255);
+    assert_eq!(
+        dst[..380],
+        OCV_WARP_PERSPECTIVE_U8_WIDE_NEAREST_CONSTANT_ROWS_0_1
+    );
+    assert!(dst[380..].iter().all(|&v| v == 255));
 }
 
 /// The scripts' `img8.astype(np.int16) * 129 - 16000` and `img8.astype(np.uint16) * 257`.
@@ -2476,7 +2862,7 @@ fn warp_perspective_with_inverse_map_matches_opencv() {
 }
 
 /// `BORDER_TRANSPARENT` in warp_perspective: the same skip rule as remap, for linear and
-/// nearest (the nearest coordinates themselves are #190's).
+/// nearest.
 #[test]
 fn warp_perspective_transparent_skips_outside_points() {
     let src = pattern_u8(8, 8, 1);
@@ -2943,9 +3329,8 @@ fn pyr_up_float_matches_opencv() {
 }
 
 /// Signed i16 values: OpenCV's `FixPtCast` (`(x + 32) >> 6`) rounds the 11 negative ties of
-/// this input up; purecv's `round()` rounds them away from zero.
+/// this input up, not away from zero.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn pyr_up_i16_signed_matches_opencv() {
     // imgproc_geom.py: pyramids.up_i16_signed
     let src = Matrix::from_vec(
@@ -3033,10 +3418,9 @@ fn build_pyramid_rejects_constant_border() {
     }
 }
 
-/// OpenCV's `FixPtCast` (`(x + 128) >> 8`, an arithmetic shift) rounds -36.5 to -36; purecv's
-/// `round()` gives -37.
+/// OpenCV's `FixPtCast` (`(x + 128) >> 8`, an arithmetic shift) rounds -36.5 to -36,
+/// not to -37.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn pyr_down_i16_negative_ties_round_up() {
     let src = Matrix::from_vec(
         8,
@@ -3053,7 +3437,7 @@ fn pyr_down_i16_negative_ties_round_up() {
 }
 
 // ---------------------------------------------------------------------------------------
-// cvt_color (imgproc_color_hist.py, "cvt_color", "rgb2gray_exhaustive")
+// cvt_color (imgproc_color_hist.py, "cvt_color", "*2gray_exhaustive")
 // ---------------------------------------------------------------------------------------
 
 #[test]
@@ -3081,26 +3465,60 @@ fn cvt_color_gray_to_color_matches_opencv() {
     }
 }
 
-/// OpenCV 4.10.0 `RGB2Gray<uchar>`: `(9798 R + 19235 G + 3735 B + 16384) >> 15`. The script
-/// checks that this formula equals `cv2.cvtColor` on all 2^24 triples. purecv differs on 21,247
-/// triples without `simd` (f32 coefficients) and on 2,231,218 with `simd` (8-bit 77/150/29).
-#[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #191"]
-fn cvt_color_rgb_to_gray_exhaustive() {
-    let mut src = Matrix::<u8>::new(4096, 4096, 3);
-    for i in 0..(1usize << 24) {
-        src.data[i * 3] = (i >> 16) as u8;
-        src.data[i * 3 + 1] = (i >> 8) as u8;
-        src.data[i * 3 + 2] = i as u8;
-    }
-    let gray = cvt_color(&src, ColorConversionCode::COLOR_RGB2GRAY).unwrap();
-    let mut mismatches = 0usize;
-    for i in 0..(1usize << 24) {
+/// Converts all 2^24 (r, g, b) triples, stored at the channel offsets `rgb_at` of a
+/// `channels`-channel image, and counts the pixels that differ from OpenCV 4.10.0's
+/// `RGB2Gray<uchar>`: `(9798 R + 19235 G + 3735 B + 16384) >> 15`. The script checks that this
+/// formula equals `cv2.cvtColor` on every triple, for the four channel orders. A fourth
+/// channel holds `(r + g + b) % 256`, as in the script, and must be ignored.
+fn gray_mismatches(code: ColorConversionCode, channels: usize, rgb_at: [usize; 3]) -> usize {
+    let mut src = Matrix::<u8>::new(4096, 4096, channels);
+    for (i, px) in src.data.chunks_exact_mut(channels).enumerate() {
         let (r, g, b) = (i >> 16 & 255, i >> 8 & 255, i & 255);
-        let expected = ((r * 9798 + g * 19235 + b * 3735 + (1 << 14)) >> 15) as u8;
-        mismatches += usize::from(gray.data[i] != expected);
+        if channels == 4 {
+            px[3] = (r + g + b) as u8;
+        }
+        px[rgb_at[0]] = r as u8;
+        px[rgb_at[1]] = g as u8;
+        px[rgb_at[2]] = b as u8;
     }
-    assert_eq!(mismatches, 0);
+    let gray = cvt_color(&src, code).unwrap();
+    assert_eq!(gray.data.len(), 1 << 24);
+    gray.data
+        .iter()
+        .enumerate()
+        .filter(|&(i, &v)| {
+            let (r, g, b) = (i >> 16 & 255, i >> 8 & 255, i & 255);
+            v != ((r * 9798 + g * 19235 + b * 3735 + (1 << 14)) >> 15) as u8
+        })
+        .count()
+}
+
+/// `imgproc_color_hist.py`, "rgb2gray_exhaustive".
+#[test]
+fn cvt_color_rgb_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_RGB2GRAY;
+    assert_eq!(gray_mismatches(code, 3, [0, 1, 2]), 0);
+}
+
+/// `imgproc_color_hist.py`, "bgr2gray_exhaustive".
+#[test]
+fn cvt_color_bgr_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_BGR2GRAY;
+    assert_eq!(gray_mismatches(code, 3, [2, 1, 0]), 0);
+}
+
+/// `imgproc_color_hist.py`, "rgba2gray_exhaustive".
+#[test]
+fn cvt_color_rgba_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_RGBA2GRAY;
+    assert_eq!(gray_mismatches(code, 4, [0, 1, 2]), 0);
+}
+
+/// `imgproc_color_hist.py`, "bgra2gray_exhaustive".
+#[test]
+fn cvt_color_bgra_to_gray_exhaustive() {
+    let code = ColorConversionCode::COLOR_BGRA2GRAY;
+    assert_eq!(gray_mismatches(code, 4, [2, 1, 0]), 0);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3214,6 +3632,11 @@ fn calc_hist_uniform_matches_opencv() {
     );
 }
 
+/// The values of any depth as `f32`; exact for `u8`, `u16` and `f32`.
+fn values<T: Into<f32> + Copy>(m: &Matrix<T>) -> Vec<f32> {
+    m.data.iter().map(|&v| v.into()).collect()
+}
+
 #[test]
 fn calc_back_project_matches_opencv() {
     let img = pattern_u8(8, 8, 1);
@@ -3231,65 +3654,180 @@ fn calc_back_project_matches_opencv() {
         None,
     )
     .unwrap();
-    let cases: [(&str, Matrix<f32>, &[f32]); 6] = [
+    let cases: [(&str, Vec<f32>, &[f32]); 6] = [
         (
             "scale 1",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 1.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE1,
         ),
         (
             "scale 0.5",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 0.5).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 0.5).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE0_5,
         ),
         (
             "scale 50",
-            calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 50.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[8], &h8, &[r256()], 50.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE50_SATURATES,
         ),
         (
             "out of range",
-            calc_back_project(&[&img], &[0], &[4], &h4, &[uni(50.0, 200.0)], 1.0).unwrap(),
+            values(&calc_back_project(&[&img], &[0], &[4], &h4, &[uni(50.0, 200.0)], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_U8_4BINS_50_200_OUT_OF_RANGE_ZERO,
         ),
         (
             "f32 src",
-            calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[r256()], 1.0).unwrap(),
+            values(&calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[r256()], 1.0).unwrap()),
             &OCV_CALC_BACK_PROJECT_F32_8BINS_SCALE1,
         ),
         (
             "2-D",
-            calc_back_project(&[&img3], &[0, 2], &[4, 4], &h2, &[r256(), r256()], 1.0).unwrap(),
+            values(
+                &calc_back_project(&[&img3], &[0, 2], &[4, 4], &h2, &[r256(), r256()], 1.0)
+                    .unwrap(),
+            ),
             &OCV_CALC_BACK_PROJECT_U8C3_CH0_CH2_SCALE1,
         ),
     ];
     for (what, bp, expected) in cases {
-        assert_close(&bp.data, expected, 0.0, what);
+        assert_close(&bp, expected, 0.0, what);
     }
 }
 
 /// OpenCV writes the back projection in the images' depth: u8 images get
 /// `saturate_cast<uchar>(h * scale)` (rounded), f32 images get the unclamped product.
-/// purecv always returns f32, unrounded, clamped to [0, 255].
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #240"]
 fn calc_back_project_output_depth() {
     let img = pattern_u8(8, 8, 1);
     let h8 = calc_hist(&[&img], &[0], None, &[8], &[uni(0.0, 256.0)], false, None).unwrap();
     let u = calc_back_project(&[&img], &[0], &[8], &h8, &[uni(0.0, 256.0)], 0.3).unwrap();
     assert_close(
-        &u.data,
+        &values(&u),
         &OCV_CALC_BACK_PROJECT_U8_8BINS_SCALE0_3,
         0.0,
         "u8 rounds",
     );
     let f = calc_back_project(&[&to_f32(&img)], &[0], &[8], &h8, &[uni(0.0, 256.0)], 50.0).unwrap();
     assert_close(
-        &f.data,
+        &values(&f),
         &OCV_CALC_BACK_PROJECT_F32_8BINS_SCALE50,
         0.0,
         "f32 not clamped",
     );
+}
+
+/// Projects `hist` (8 bins over [0, 8)) onto a one-row image of `pixels`; pixel value `i`
+/// reads bin `i` and 8 is out of range (`project` in `imgproc_color_hist.py`).
+fn project_row<T>(pixels: &[i64], hist: [f32; 8], scale: f32) -> Result<Matrix<T>, PureCvError>
+where
+    T: SaturateCast + num_traits::ToPrimitive + Default + Send + Sync + 'static,
+{
+    let row = pixels.iter().map(|&v| T::saturate_from_i64(v)).collect();
+    let img = Matrix::from_vec(1, pixels.len(), 1, row);
+    let hist = Matrix::from_vec(8, 1, 1, hist.to_vec());
+    calc_back_project(&[&img], &[0], &[8], &hist, &[uni(0.0, 8.0)], scale)
+}
+
+/// The script's 1x9 image `px9`: every bin once, then the out-of-range value.
+const RAMP: [i64; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_ties_negative` and `u16_ties_saturates`.
+/// `saturate_cast` rounds ties to even and clamps to the range of the images' depth.
+#[test]
+fn calc_back_project_rounds_and_saturates_to_the_image_depth() {
+    let u8_hist = [0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0];
+    assert_close(
+        &values(&project_row::<u8>(&RAMP, u8_hist, 1.0).unwrap()),
+        &[0.0, 2.0, 2.0, 4.0, 0.0, 0.0, 254.0, 255.0, 0.0],
+        0.0,
+        "u8",
+    );
+    let u16_hist = [2.5, 3.5, 300.0, 65534.5, 65535.5, 70000.0, -3.0, 0.4];
+    assert_close(
+        &values(&project_row::<u16>(&RAMP, u16_hist, 1.0).unwrap()),
+        &[2.0, 4.0, 300.0, 65534.0, 65535.0, 65535.0, 0.0, 0.0, 0.0],
+        0.0,
+        "u16",
+    );
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_ties_negative_1x4` and
+/// `u16_ties_saturates_1x4`. The same conversion when the image has fewer pixels than the
+/// histogram has bins, where purecv converts per pixel instead of per bin.
+#[test]
+fn calc_back_project_with_fewer_pixels_than_bins() {
+    let pixels = [2, 5, 7, 8];
+    let u8_hist = [0.5, 1.5, 2.5, 3.5, -0.5, -3.0, 254.5, 300.0];
+    let u8_bp = project_row::<u8>(&pixels, u8_hist, 1.0).unwrap();
+    assert_close(&values(&u8_bp), &[2.0, 0.0, 255.0, 0.0], 0.0, "u8");
+    let u16_hist = [2.5, 3.5, 300.0, 65534.5, 65535.5, 70000.0, -3.0, 0.4];
+    let u16_bp = project_row::<u16>(&pixels, u16_hist, 1.0).unwrap();
+    assert_close(&values(&u16_bp), &[300.0, 65535.0, 0.0, 0.0], 0.0, "u16");
+}
+
+/// The documented difference, `imgproc_color_hist.py`, "calc_back_project":
+/// `u8_product_2pow31` and `u16_product_2pow31`. For the products of 2^31 or more (pixels 1,
+/// 2 and 3) OpenCV's `cvRound` overflows and gives 0; purecv clamps to the maximum, see
+/// `SaturateCast`. The other pixels are OpenCV's.
+#[test]
+fn calc_back_project_clamps_products_of_2_pow_31() {
+    let hist = [2147483520.0, 2147483648.0, 3e9, 1e12, -3e9, 1.0, 2.0, 3.0];
+    for (bp, max) in [
+        (values(&project_row::<u8>(&RAMP, hist, 1.0).unwrap()), 255.0),
+        (
+            values(&project_row::<u16>(&RAMP, hist, 1.0).unwrap()),
+            65535.0,
+        ),
+    ] {
+        let expected = [max, max, max, max, 0.0, 1.0, 2.0, 3.0, 0.0];
+        assert_close(&bp, &expected, 0.0, "clamped");
+    }
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `u8_float_product` and `u16_float_product`.
+/// `25 * 0.1f` is the tie 2.5 in `f32` (-> 2) and lies above it in `f64` (-> 3).
+#[test]
+fn calc_back_project_multiplies_in_f32() {
+    let hist = [25.0, 35.0, 45.0, 65.0, 85.0, 5.0, 15.0, 24.0];
+    let expected = [2.0, 4.0, 4.0, 6.0, 8.0, 0.0, 2.0, 2.0, 0.0];
+    let u8_bp = project_row::<u8>(&RAMP, hist, 0.1).unwrap();
+    assert_close(&values(&u8_bp), &expected, 0.0, "u8");
+    let u16_bp = project_row::<u16>(&RAMP, hist, 0.1).unwrap();
+    assert_close(&values(&u16_bp), &expected, 0.0, "u16");
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `f32_negative`. `f32` images get the plain
+/// product: negative values and values above 255 are kept.
+#[test]
+fn calc_back_project_f32_is_not_clamped() {
+    let hist = [-2.5, 0.25, 300.5, -1000.0, 0.1, 70000.0, 1.0, -0.75];
+    assert_close(
+        &values(&project_row::<f32>(&RAMP, hist, 1.5).unwrap()),
+        &[
+            -3.75, 0.375, 450.75, -1500.0, 0.15, 105000.0, 1.5, -1.125, 0.0,
+        ],
+        0.0,
+        "f32",
+    );
+}
+
+/// `imgproc_color_hist.py`, "calc_back_project": `rejected_int8`, `rejected_int16`,
+/// `rejected_int32` and `rejected_float64`, all error -210 (`StsUnsupportedFormat`).
+#[test]
+fn calc_back_project_rejects_other_depths() {
+    fn rejected<T>() -> bool
+    where
+        T: SaturateCast + num_traits::ToPrimitive + Default + Send + Sync + 'static,
+    {
+        matches!(
+            project_row::<T>(&RAMP, [1.0; 8], 1.0),
+            Err(PureCvError::InvalidInput(_))
+        )
+    }
+    assert!(rejected::<i8>(), "i8");
+    assert!(rejected::<i16>(), "i16");
+    assert!(rejected::<i32>(), "i32");
+    assert!(rejected::<f64>(), "f64");
 }
 
 #[test]
@@ -3317,11 +3855,13 @@ fn compare_hist_matches_opencv() {
 
 /// OpenCV: HISTCMP_INTERSECT = 2, HISTCMP_BHATTACHARYYA = 3, HISTCMP_CHISQR_ALT = 4.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #239"]
 fn hist_comp_methods_discriminants_match_opencv() {
+    assert_eq!(HistCompMethods::Correl as i32, 0);
+    assert_eq!(HistCompMethods::ChiSqr as i32, 1);
     assert_eq!(HistCompMethods::Intersection as i32, 2);
     assert_eq!(HistCompMethods::Bhattacharyya as i32, 3);
     assert_eq!(HistCompMethods::ChiSqrAlt as i32, 4);
+    assert_eq!(HistCompMethods::KullbackLeibler as i32, 5);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3354,13 +3894,30 @@ fn equalize_hist_matches_opencv() {
 
 /// LUT value 42.5 (and 212.5): OpenCV's `saturate_cast<uchar>(float)` rounds to even.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn equalize_hist_ties_round_half_to_even() {
     let src = Matrix::from_vec(1, 7, 1, vec![0u8, 10, 20, 30, 40, 50, 60]);
     assert_eq!(
         equalize_hist(&src).unwrap().data,
         OCV_EQUALIZE_HIST_U8_TIE_HALF_EVEN.to_vec()
     );
+}
+
+/// The scale is a `float`: `7 * (255 / 14)` is just below 127.5 in `f32` and the tie itself in
+/// `f64`; `25 * (255 / 50)` is the tie in `f32` and just below it in `f64`.
+#[test]
+fn equalize_hist_scales_in_f32() {
+    // imgproc_color_hist.py: "equalize_hist", u8_float_scale_{14,50}: the value of the pixels
+    // equal to 100 (0 stays 0 and 200 becomes 255)
+    for (n, expected) in [(14, 127u8), (50, 128)] {
+        let mut src = vec![0u8];
+        src.extend(vec![100; n / 2]);
+        src.extend(vec![200; n / 2]);
+        let mut out = vec![0u8];
+        out.extend(vec![expected; n / 2]);
+        out.extend(vec![255; n / 2]);
+        let dst = equalize_hist(&Matrix::from_vec(1, n + 1, 1, src)).unwrap();
+        assert_eq!(dst.data, out, "{n}");
+    }
 }
 
 #[test]
@@ -3401,7 +3958,6 @@ fn clahe_matches_opencv() {
 /// OpenCV pads *both* dimensions when either is not divisible by the tile grid; a divisible
 /// dimension then gets a whole extra tile (`tilesY - h % tilesY` = `tilesY`).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #241"]
 fn clahe_pads_like_opencv() {
     let c = Clahe::new(0.0, Size2i::new(2, 2));
     assert_eq!(
@@ -3410,14 +3966,87 @@ fn clahe_pads_like_opencv() {
     );
 }
 
+/// The padding in each combination of divisible sides, imgproc_color_hist.py: "clahe",
+/// u8_{30x30,29x30,29x31,3x2,1x7}_*. 30x30/2x2 divides on both sides (no padding, a pin);
+/// 29x30/2x2 divides only on the columns and 1x7/4x1 only on the rows (they get a whole extra
+/// tile); 29x31/3x4, 3x2/8x8 and 1x7/4x4 divide on neither (pins). In the last two the padding is
+/// larger than the image, so the reflection folds more than once (and a single row repeats).
+#[test]
+fn clahe_u8_padding_sides_match_opencv() {
+    #[allow(clippy::type_complexity)]
+    let cases: [(usize, usize, f64, (i32, i32), &[u8]); 6] = [
+        (30, 30, 0.0, (2, 2), &OCV_CLAHE_U8_30X30_CLIP0_0_TILES2X2),
+        (29, 30, 0.0, (2, 2), &OCV_CLAHE_U8_29X30_CLIP0_0_TILES2X2),
+        (29, 31, 2.0, (3, 4), &OCV_CLAHE_U8_29X31_CLIP2_0_TILES3X4),
+        (3, 2, 0.0, (8, 8), &OCV_CLAHE_U8_3X2_CLIP0_0_TILES8X8),
+        (1, 7, 0.0, (4, 4), &OCV_CLAHE_U8_1X7_CLIP0_0_TILES4X4),
+        (1, 7, 2.0, (4, 1), &OCV_CLAHE_U8_1X7_CLIP2_0_TILES4X1),
+    ];
+    for (rows, cols, clip, (tx, ty), expected) in cases {
+        let c = Clahe::new(clip, Size2i::new(tx, ty));
+        assert_eq!(
+            c.apply_u8(&pattern_quad(rows, cols)).unwrap().data,
+            expected.to_vec(),
+            "{rows}x{cols} clip {clip} tiles {tx}x{ty}"
+        );
+    }
+}
+
+/// The same for 16U (the padding is shared): imgproc_color_hist.py: "clahe", u16_*. The first
+/// divides only on the columns, the other two on neither.
+#[test]
+fn clahe_u16_padding_sides_match_opencv() {
+    #[allow(clippy::type_complexity)]
+    let cases: [(usize, usize, f64, (i32, i32), &[u16]); 3] = [
+        (29, 30, 0.0, (2, 2), &OCV_CLAHE_U16_29X30_CLIP0_0_TILES2X2),
+        (29, 31, 2.0, (3, 4), &OCV_CLAHE_U16_29X31_CLIP2_0_TILES3X4),
+        (3, 2, 0.0, (8, 8), &OCV_CLAHE_U16_3X2_CLIP0_0_TILES8X8),
+    ];
+    for (rows, cols, clip, (tx, ty), expected) in cases {
+        let wide = pattern_quad(rows, cols)
+            .data
+            .iter()
+            .map(|&v| u16::from(v) * 200)
+            .collect();
+        let c = Clahe::new(clip, Size2i::new(tx, ty));
+        assert_eq!(
+            c.apply_u16(&Matrix::from_vec(rows, cols, 1, wide))
+                .unwrap()
+                .data,
+            expected.to_vec(),
+            "{rows}x{cols} clip {clip} tiles {tx}x{ty}"
+        );
+    }
+}
+
 /// OpenCV computes the LUT and the bilinear blend in `float` and rounds half to even.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #190"]
 fn clahe_rounding_matches_opencv() {
     let c = Clahe::new(2.0, Size2i::new(4, 4));
     assert_eq!(
         c.apply_u8(&pattern_quad(32, 32)).unwrap().data,
         OCV_CLAHE_U8_32X32_CLIP2_0_TILES4X4.to_vec()
+    );
+    // imgproc_color_hist.py: "clahe", u8_32x32_clip0.0_tiles2x2
+    let c = Clahe::new(0.0, Size2i::new(2, 2));
+    assert_eq!(
+        c.apply_u8(&pattern_quad(32, 32)).unwrap().data,
+        OCV_CLAHE_U8_32X32_CLIP0_0_TILES2X2.to_vec()
+    );
+}
+
+/// The same for 16U, whose LUT has 65536 entries.
+#[test]
+fn clahe_u16_rounding_matches_opencv() {
+    // imgproc_color_hist.py: "clahe", u16_32x32_clip40_tiles8x8
+    let q32 = pattern_quad(32, 32);
+    let wide = q32.data.iter().map(|&v| u16::from(v) * 200).collect();
+    let c = Clahe::new(40.0, Size2i::new(8, 8));
+    assert_eq!(
+        c.apply_u16(&Matrix::from_vec(32, 32, 1, wide))
+            .unwrap()
+            .data,
+        OCV_CLAHE_U16_32X32_CLIP40_TILES8X8.to_vec()
     );
 }
 
@@ -3777,15 +4406,37 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_CLAHE_U16_16X16_CLIP2_TILES4X4: [u16; 256] = [8192, 16384, 45055, 27648, 28672, 49151, 24576, 13312, 20480, 50175, 28672, 31744, 55295, 27648, 20480, 32768, 32768, 45055, 12288, 53247, 55295, 9216, 53247, 41983, 49151, 13312, 61439, 64511, 12288, 60415, 49151, 65535, 61439, 12288, 36863, 19456, 20480, 36863, 12288, 65535, 12288, 41983, 20480, 23552, 40959, 16384, 8192, 24576, 26624, 34815, 64511, 46079, 47103, 62463, 39935, 30720, 40447, 3328, 53247, 54783, 5120, 47615, 39935, 56319, 51199, 63487, 26624, 8704, 9216, 28672, 63487, 56831, 65535, 29696, 12288, 13824, 36864, 10240, 4096, 16384, 14336, 25600, 53247, 33536, 35327, 52735, 31744, 22528, 30208, 59647, 44031, 46847, 63999, 44031, 34815, 50175, 40959, 53247, 16384, 63487, 63487, 16384, 53247, 46079, 57343, 24576, 4096, 8192, 26624, 3072, 61439, 12288, 7168, 15360, 45055, 26368, 27136, 42239, 19456, 11264, 22016, 50431, 36863, 38911, 55295, 32768, 25600, 41983, 32768, 45055, 8192, 54271, 53247, 8704, 43007, 37375, 47103, 12288, 61439, 62975, 20480, 59391, 53247, 65535, 62463, 8192, 35839, 15360, 16384, 33024, 11264, 65535, 11776, 42239, 27648, 29952, 46591, 26112, 16384, 31744, 24576, 36863, 65535, 46079, 45055, 59391, 32768, 26624, 38911, 7168, 53247, 56319, 8192, 49151, 40959, 57343, 56319, 64511, 28672, 9472, 9728, 24320, 62463, 55295, 3584, 31999, 18432, 20224, 36351, 13568, 6144, 22528, 16384, 28672, 57343, 37887, 36863, 54783, 26624, 19968, 28672, 57343, 40959, 43007, 1024, 40447, 34816, 47103, 46079, 57343, 19456, 63999, 64511, 18176, 58367, 49151, 56831, 21760, 5120, 8704, 26624, 7424, 64511, 14336, 8192, 20480, 49151, 30720, 30720, 46079, 20480, 11264, 20480, 50175, 28672, 33792, 53247, 30720, 24576, 40959, 40959, 49151, 12288, 59391, 59391, 9216, 49151, 38911, 49151, 12288, 61439, 65535, 16384, 60415, 53247, 8192];
     #[rustfmt::skip]
+    pub const OCV_CLAHE_U16_29X30_CLIP0_0_TILES2X2: [u16; 870] = [273, 9284, 38775, 19934, 21026, 41779, 13926, 6280, 17203, 47223, 30583, 33212, 54407, 28586, 21913, 35140, 546, 51302, 55261, 11844, 54544, 49151, 63145, 30839, 17203, 21845, 46967, 24303, 20753, 36863, 28945, 38775, 1092, 49151, 50244, 3823, 43417, 35225, 46421, 9045, 58948, 61558, 16520, 57070, 50756, 63385, 29218, 13926, 17749, 40686, 16794, 11640, 26248, 58982, 45601, 50517, 9557, 53247, 49697, 64989, 57343, 1092, 29764, 11196, 12288, 32768, 5461, 63350, 8192, 38229, 21538, 24371, 45533, 19387, 13107, 26368, 57480, 42956, 46455, 3294, 45396, 40413, 54920, 21572, 8192, 13380, 38229, 15838, 12561, 28125, 19934, 29764, 58162, 40413, 41779, 61166, 34406, 26214, 37410, 580, 50449, 53315, 7714, 48434, 42291, 55040, 19934, 5307, 8738, 32050, 7851, 3123, 17476, 50261, 36863, 42052, 1092, 44509, 41232, 56797, 49151, 58162, 21026, 2458, 3823, 24030, 62531, 54886, 65262, 29252, 12595, 15462, 36726, 10649, 4540, 17476, 48878, 33945, 37615, 60262, 36454, 31846, 45976, 13073, 64989, 4642, 29764, 7100, 4096, 19114, 11196, 21026, 50244, 31402, 32768, 52974, 25395, 17203, 28125, 57633, 41984, 44577, 64648, 39696, 33553, 46335, 11196, 62070, 65535, 22937, 64511, 60023, 8465, 41796, 28125, 33314, 57889, 35498, 32768, 47786, 40413, 50244, 12288, 59801, 61166, 15018, 54066, 46421, 56524, 20207, 4096, 6724, 27579, 1996, 61678, 8465, 40140, 25088, 28672, 51882, 27579, 22664, 37204, 4352, 56797, 61439, 20207, 63624, 60893, 10376, 2458, 12288, 41779, 22664, 24030, 44236, 16111, 8192, 18841, 49407, 33246, 35788, 56046, 30856, 24644, 37444, 2594, 53912, 57241, 14301, 56183, 51609, 65296, 33058, 19114, 24576, 49151, 26760, 23483, 39048, 31402, 41724, 3814, 51564, 52883, 6253, 45273, 37392, 48041, 11522, 61562, 63714, 18381, 59160, 53545, 65405, 31397, 16270, 19594, 43206, 18536, 14168, 28390, 61197, 47822, 53511, 11778, 55678, 52410, 1920, 59692, 3796, 32659, 13899, 14909, 35088, 7318, 65235, 10158, 40637, 24378, 26586, 47411, 22019, 15831, 28386, 59624, 45087, 48465, 5669, 47370, 42938, 57009, 23881, 10485, 16138, 40440, 18322, 15018, 30556, 22664, 32586, 60848, 43098, 43872, 63077, 36408, 28170, 39276, 2910, 53071, 55099, 9739, 50756, 44634, 56871, 22505, 7512, 10985, 34193, 9921, 5546, 19529, 52775, 39139, 44736, 3277, 46694, 43554, 58754, 51290, 60720, 23775, 5270, 6089, 26023, 64252, 56524, 1765, 31705, 15353, 17682, 38800, 13254, 7004, 19453, 51272, 36207, 39712, 62200, 38686, 34006, 48236, 15484, 1975, 7437, 31821, 9348, 6280, 21554, 13844, 23702, 52155, 33996, 34816, 54476, 27142, 19169, 30583, 59856, 44072, 46327, 1283, 42117, 35754, 48182, 14008, 64136, 2294, 25344, 1283, 61995, 10840, 44055, 30501, 35853, 59992, 37956, 34597, 50216, 42716, 51973, 14618, 61930, 62749, 17203, 55405, 47859, 58681, 22950, 6533, 8662, 29937, 4588, 63677, 10683, 42657, 27049, 30939, 54133, 29937, 25198, 39418, 6834, 58808, 63797, 22964, 519, 62504, 13134, 5106, 14545, 43290, 25040, 25859, 45711, 18259, 10340, 21809, 51217, 35400, 37558, 58189, 33279, 26620, 39393, 5324, 55570, 59166, 16841, 58408, 53837, 2160, 35205, 21772, 26678, 51727, 29017, 25704, 41506, 33724, 43144, 5870, 53247, 54203, 8192, 46967, 39184, 50107, 13977, 63316, 65484, 21265, 61260, 55039, 2108, 33792, 18602, 22391, 45251, 21470, 16666, 30720, 63222, 50380, 55432, 14608, 57616, 54476, 4232, 61603, 5816, 34452, 16111, 17203, 37100, 9630, 1947, 12716, 42520, 26266, 28717, 49643, 24514, 18108, 30722, 61657, 47212, 50838, 8056, 49989, 45058, 59079, 26219, 13298, 18604, 42871, 20708, 17512, 32768, 24876, 34360, 62313, 44291, 45383, 65089, 38229, 30583, 41360, 5175, 54434, 57038, 12486, 52736, 46324, 58863, 24949, 9912, 13731, 36628, 12882, 7951, 22242, 54949, 41506, 46967, 5980, 49297, 45947, 60893, 52919, 62203, 25641, 6991, 8192, 28316, 928, 58408, 4287, 33684, 17619, 20152, 40925, 15766, 9253, 22229, 53261, 38336, 41970, 64481, 41130, 36469, 50732, 18275, 4287, 9748, 34242, 12152, 8956, 24057, 16111, 25586, 53839, 35753, 36991, 56524, 29637, 21991, 32685, 61520, 45600, 48280, 3839, 43812, 37825, 50436, 16352, 801, 4773, 27514, 3871, 64274, 13640, 46500, 32768, 38229, 61985, 40286, 37492, 52637, 43963, 53748, 17203, 63760, 65034, 19752, 57616, 49834, 60347, 24968, 8590, 11332, 32142, 6701, 222, 13354, 44395, 29340, 33178, 55952, 32255, 27221, 41728, 9364, 60893, 409, 25350, 2731, 65216, 15701, 6882, 17203, 44946, 26815, 28371, 47568, 20944, 12807, 23838, 52928, 37269, 39611, 59869, 35216, 28934, 41517, 7387, 57908, 61183, 19405, 60224, 55789, 4611, 37859, 24221, 28781, 53820, 31156, 28125, 43690, 35534, 44837, 8192, 54913, 56524, 10631, 48632, 40995, 51409, 16435, 65501, 2606, 23365, 63190, 57445, 4628, 35921, 21444, 24645, 47804, 23620, 19415, 33009, 65535, 52692, 57889, 17176, 59792, 56797, 7073, 63624, 8192, 36863, 18568, 19934, 39048, 12015, 4369, 14745, 44065, 28842, 31027, 50926, 26214, 20958, 32887, 63760, 49527, 52735, 10666, 51746, 47803, 61064, 28432, 15838, 21572, 45328, 23483, 20480, 35498, 26760, 36863, 64989, 46694, 47513, 2184, 40140, 32494, 42598, 7202, 57036, 58811, 14472, 54510, 48844, 60705, 26624, 12629, 16077, 38792, 15019, 10547, 24508, 57070, 43690, 49970, 8465, 51882, 48878, 63077, 54886, 64989, 28398, 10103, 10649, 30583, 3550, 60074, 6007, 35856, 20480, 22664, 42530, 18193, 12049, 24269, 55159, 40601, 43997, 1092, 42939, 38673, 52803, 20736, 7100, 12834, 36863, 14745, 11469, 25941, 18568, 28398, 56524, 38229, 39048, 58162, 31675, 23756, 34679, 63948, 48161, 50398, 5939, 45943, 40072, 52206, 18978, 3550, 7134, 29764, 6349, 870, 16009, 49083, 35498, 40686, 64443, 42598, 39594, 54612, 46694, 56524, 19934, 1092, 2184, 22118, 59255, 51336, 62804, 27323, 11469, 13704, 34542, 9369, 3072, 15650, 47240, 31829, 35634, 58555, 34816, 29542, 44065, 11981, 63077, 3277, 27306, 6007, 2184, 18295, 10103, 19934, 47513, 29764, 30583, 49697, 22937, 14745, 25941, 55227, 39594, 41557, 62053, 37768, 31300, 43468, 10240, 59716, 63419, 22050, 62190, 58281, 7202, 39850, 25941, 31402, 55978, 34133, 30310, 46421];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U16_29X31_CLIP2_0_TILES3X4: [u16; 899] = [1489, 10426, 37981, 19363, 20852, 40215, 14150, 7244, 16959, 45428, 29619, 32768, 52706, 26810, 21190, 34359, 1489, 49185, 54804, 12152, 53146, 47662, 61066, 29179, 16384, 21428, 45428, 23120, 20107, 35746, 5213, 28299, 37981, 2979, 46172, 47662, 4468, 41704, 34799, 43938, 9444, 57208, 59578, 16384, 55650, 48576, 62251, 28299, 14116, 17771, 39876, 16147, 11306, 25692, 56768, 43938, 49558, 9580, 51385, 48407, 61811, 33512, 54364, 2979, 29789, 11915, 12660, 32767, 6668, 60525, 8598, 37236, 21427, 23458, 43634, 18618, 13405, 25422, 57919, 41670, 45326, 3791, 43701, 38861, 53620, 20547, 7447, 13405, 37236, 14218, 11171, 27554, 58833, 19363, 29789, 55854, 39470, 40215, 58833, 34223, 25862, 36322, 1997, 48542, 50640, 7752, 45935, 40959, 54059, 19363, 5890, 8937, 30364, 7210, 2810, 17128, 48542, 35746, 40959, 1489, 41772, 39470, 53620, 25320, 46172, 55854, 20852, 3724, 4468, 23831, 59679, 52333, 62319, 28807, 13100, 15639, 35746, 10663, 5382, 17128, 46883, 33478, 37134, 58731, 35272, 29789, 44683, 12660, 62522, 4637, 28942, 5992, 2234, 17873, 52130, 11636, 20386, 47196, 30812, 32395, 49617, 24305, 16785, 26539, 55748, 40303, 42961, 62772, 38099, 32759, 44543, 11192, 61291, 64485, 22316, 63094, 57635, 8099, 40084, 26949, 32530, 55545, 34024, 30440, 45986, 15825, 38539, 46731, 12102, 56598, 58274, 15080, 51072, 43481, 53323, 19422, 4866, 6795, 26133, 2353, 60043, 8107, 38717, 24381, 27766, 50057, 26437, 21927, 36119, 3656, 54212, 58782, 19549, 60449, 57529, 10426, 43008, 2886, 11822, 39098, 21690, 22714, 41798, 15538, 8493, 18080, 46392, 31964, 34304, 53886, 29074, 23641, 36135, 2975, 51995, 56251, 14188, 54614, 49388, 63301, 31579, 18152, 23975, 47179, 25701, 22062, 37422, 6981, 29416, 38726, 3724, 47662, 48779, 6330, 42144, 35425, 44937, 11408, 58545, 60880, 17789, 56632, 50302, 63741, 29772, 15267, 19261, 41941, 18127, 13778, 26996, 58545, 45546, 51098, 11221, 52587, 49152, 1862, 33884, 55481, 3537, 30906, 12288, 14243, 32674, 6990, 62052, 9368, 38141, 22892, 25227, 45132, 21220, 14708, 27245, 57970, 43604, 46913, 5789, 45449, 41184, 55109, 22836, 9952, 15356, 38121, 17585, 14336, 28578, 61998, 20294, 30534, 57157, 38912, 40401, 59205, 34138, 25896, 36085, 2843, 49160, 52130, 8861, 47755, 42686, 54991, 22959, 7252, 10985, 33436, 9174, 5247, 18990, 49930, 36982, 42043, 3165, 43651, 40401, 56226, 25692, 46544, 56877, 21224, 4747, 5492, 24110, 61169, 52540, 1633, 29264, 14069, 16151, 36208, 11687, 6575, 18923, 49033, 35530, 38454, 60127, 36821, 32408, 46126, 14674, 1933, 7134, 29878, 8907, 5865, 20759, 53527, 11171, 20852, 47662, 30533, 31278, 50641, 24711, 17331, 27318, 56565, 41129, 43566, 1185, 38759, 34325, 46511, 12592, 63199, 2979, 24812, 1489, 59273, 10426, 41569, 28536, 33275, 57445, 35070, 31278, 46917, 18618, 38074, 47569, 13312, 57995, 58833, 14987, 51609, 44336, 54335, 21267, 5865, 8192, 27978, 3787, 62027, 9673, 40206, 27165, 29793, 52050, 28688, 24119, 37655, 6415, 56387, 61333, 22105, 1371, 59670, 13405, 44310, 4282, 13219, 39656, 22341, 24017, 41890, 16790, 9148, 19684, 47746, 32971, 35560, 55118, 31557, 25930, 37752, 4637, 54296, 57563, 16367, 56235, 51673, 2513, 33301, 21284, 25431, 48398, 27943, 24390, 39842, 9867, 30812, 39749, 5213, 49617, 50641, 7913, 43562, 36068, 46494, 12478, 60022, 63300, 19506, 58460, 53222, 2171, 32945, 17353, 22413, 44150, 20691, 15829, 29463, 60931, 47903, 53108, 14087, 55325, 51664, 4468, 36584, 57716, 5213, 32022, 14150, 15266, 34630, 8581, 1862, 11340, 40299, 24880, 27182, 47188, 22866, 16502, 29264, 59848, 45411, 49372, 7735, 48169, 43786, 56971, 25320, 12931, 17907, 41061, 19735, 17128, 31650, 1862, 22341, 32209, 58833, 40959, 42170, 61346, 35734, 28723, 38399, 4794, 52210, 54690, 11607, 50226, 44603, 57284, 24208, 9156, 13388, 35810, 12279, 7447, 21923, 52926, 40016, 45394, 6017, 47573, 44311, 58554, 29416, 49337, 58833, 24390, 6144, 7633, 26438, 1328, 55118, 3682, 32302, 16011, 18525, 38675, 14353, 8624, 21419, 53247, 37592, 40663, 63741, 39462, 35213, 49244, 17001, 4172, 9758, 33351, 11196, 8006, 23831, 55854, 14150, 24483, 50641, 34164, 34909, 52782, 28684, 20624, 31282, 59006, 43464, 46079, 3098, 41802, 36783, 49223, 15482, 2022, 5141, 26840, 3661, 62810, 13591, 45059, 32310, 37503, 60237, 38547, 36212, 50362, 22062, 40959, 50641, 15639, 60322, 61067, 18618, 54533, 47222, 57275, 24068, 8192, 11170, 31413, 5721, 1320, 13202, 43092, 29078, 33512, 55177, 31786, 26370, 40960, 9072, 59070, 1489, 25862, 2979, 61811, 14894, 49151, 5958, 15360, 42170, 25693, 26531, 44404, 19130, 11936, 21622, 50856, 35695, 38074, 57703, 33470, 27927, 39758, 6757, 57140, 59742, 18144, 58667, 53844, 4747, 36411, 23547, 28934, 52024, 30698, 27182, 42728, 12567, 33512, 41890, 7261, 51199, 52130, 9681, 45182, 38615, 48009, 14996, 62057, 2513, 21580, 60610, 55219, 4367, 34401, 20141, 23746, 46232, 22578, 17915, 32209, 62387, 50074, 54847, 15690, 56472, 53061, 7075, 39284, 58926, 7168, 34443, 16477, 17501, 36677, 10951, 3762, 13422, 41856, 26551, 29183, 48504, 24584, 19003, 31523, 61503, 47556, 51513, 10299, 49693, 45461, 58181, 27267, 14556, 20289, 43058, 22130, 18804, 33606, 3445, 24576, 34257, 59950, 42821, 43566, 2234, 37998, 30584, 40096, 7058, 53112, 55295, 13608, 51301, 46037, 57783, 25286, 12254, 15588, 36610, 14404, 9901, 22900, 53772, 41213, 46545, 7447, 48423, 45056, 58460, 30161, 49803, 59671, 25414, 8471, 9681, 27927, 3199, 55883, 5319, 33275, 17983, 20294, 40164, 16426, 11217, 22515, 51936, 38230, 41895, 2022, 40418, 35738, 49524, 18974, 6250, 11699, 33643, 13706, 9960, 24203, 56226, 15081, 25134, 50641, 34816, 36118, 53434, 28731, 20733, 31693, 59357, 44328, 46731, 5315, 42796, 37007, 48872, 18457, 4045, 7049, 27630, 5712, 1371, 15080, 44988, 32090, 37050, 59087, 38929, 35188, 50454, 21597, 41983, 50268, 16011, 1489, 2234, 18245, 54005, 46599, 57237, 24554, 10502, 12334, 31252, 8048, 3462, 15085, 44027, 29797, 32226, 54115, 31379, 26594, 40820, 10502, 57508, 3127, 24931, 4680, 1582, 17128, 47941, 8192, 15639, 42449, 26065, 26810, 44683, 19498, 12965, 22105, 49862, 36186, 38353, 57174, 33512, 28130, 40756, 9613, 55786, 58630, 20514, 57377, 52875, 6330, 35746, 23323, 27893, 51385, 29789, 26065, 41704, 14150];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U16_32X32_CLIP40_TILES8X8: [u16; 1024] = [8192, 16384, 40959, 24576, 26624, 48127, 24576, 13312, 20480, 50175, 28672, 31744, 55295, 27648, 20480, 34816, 2048, 55295, 61439, 18432, 55295, 47103, 65535, 32768, 20480, 27648, 57343, 29696, 20480, 36863, 4096, 57343, 32768, 40959, 12288, 53247, 55295, 9216, 53247, 41983, 49151, 13312, 61439, 64511, 12288, 60415, 49151, 65535, 32768, 20480, 28672, 43007, 20480, 13312, 28672, 62463, 47103, 58367, 12288, 61439, 51199, 65535, 32768, 20480, 57343, 12288, 36863, 19456, 20480, 36863, 12288, 65535, 12288, 41983, 20480, 23552, 40959, 16384, 8192, 26624, 63487, 46079, 53247, 7168, 45055, 37887, 57343, 24576, 8192, 15360, 40959, 18432, 10240, 29696, 61439, 49151, 22528, 34815, 60415, 43007, 45055, 61439, 39935, 30720, 40447, 3328, 53247, 54783, 5120, 47615, 39935, 56063, 22528, 8192, 13312, 35327, 8704, 3328, 18432, 49663, 35328, 42495, 3072, 45823, 40959, 56063, 25600, 13312, 51199, 59391, 22528, 8704, 9216, 28672, 63487, 56831, 65535, 29696, 12288, 13824, 36864, 10240, 4096, 16896, 48127, 34304, 36864, 60927, 33792, 29184, 43007, 11776, 64511, 4096, 32768, 6144, 2048, 18432, 53247, 43007, 14336, 21504, 53247, 33536, 35327, 51711, 31744, 22528, 30208, 59647, 44031, 46847, 63999, 44031, 34815, 47615, 11776, 62207, 65535, 19968, 62463, 57855, 8192, 40191, 26112, 34303, 56319, 38143, 32256, 48895, 18432, 6144, 36863, 53247, 16384, 60415, 61439, 16384, 53247, 46079, 57343, 24576, 4096, 8192, 26624, 3072, 61439, 10240, 43007, 21504, 24576, 46079, 20480, 15360, 36863, 3072, 51199, 57343, 16384, 62463, 57343, 14336, 49151, 36863, 7168, 15360, 40959, 26368, 27136, 42239, 19456, 11264, 22016, 50431, 36863, 38911, 55295, 32768, 25600, 39167, 3072, 51711, 54271, 12288, 52735, 48895, 65535, 30720, 15872, 22528, 48127, 26880, 23552, 40191, 11264, 64511, 32768, 40959, 8192, 51199, 51199, 8704, 43007, 37375, 47103, 12288, 61439, 62975, 20480, 59391, 53247, 65023, 29696, 14848, 16384, 41471, 15360, 11776, 26624, 60927, 48127, 53247, 16384, 55295, 51199, 2048, 36863, 26624, 58367, 8192, 35839, 15360, 16384, 32000, 11264, 65535, 11776, 42239, 27648, 29952, 46591, 26112, 16384, 29696, 59903, 45311, 49151, 4096, 47103, 43007, 59391, 26368, 12800, 21504, 44031, 24320, 16896, 32000, 65535, 53247, 24576, 36863, 61439, 43007, 45055, 58367, 32768, 26624, 38911, 7168, 53247, 56319, 8192, 49151, 40959, 57343, 26624, 7168, 12288, 33792, 8192, 3072, 24576, 57343, 40959, 48127, 8192, 51199, 43007, 62463, 28672, 16384, 52223, 60415, 28672, 9472, 9728, 24320, 62463, 55295, 3584, 31999, 18432, 20224, 36351, 13568, 6144, 21248, 52223, 36863, 40959, 64511, 39423, 35583, 52223, 17408, 2560, 9216, 34815, 12032, 7168, 22272, 57343, 45055, 16384, 28672, 53247, 34815, 34815, 53759, 26624, 19968, 28672, 57343, 40959, 43007, 1024, 40447, 34816, 47615, 13312, 65023, 2048, 27136, 1024, 62975, 12288, 45567, 31744, 35839, 63487, 36863, 32768, 49151, 18432, 8192, 41983, 53247, 19456, 60927, 62463, 17152, 58367, 49151, 56831, 21760, 5120, 8704, 26624, 7424, 64511, 12800, 43519, 29440, 33791, 54271, 31744, 27648, 44031, 8960, 58879, 65535, 20480, 2304, 61951, 13056, 48127, 35839, 8192, 20480, 49151, 30720, 30720, 46079, 20480, 11264, 20480, 50175, 28672, 33792, 53247, 30720, 24576, 40959, 10240, 56319, 61439, 17408, 57343, 52223, 8192, 37887, 18432, 22528, 45055, 25600, 20480, 43007, 12288, 65535, 34815, 47103, 11264, 54783, 56319, 10752, 50175, 40703, 50175, 12800, 62463, 65535, 17408, 61439, 55295, 4864, 35840, 20480, 24576, 47871, 22528, 18432, 34815, 63999, 47615, 52735, 11264, 55807, 52735, 4096, 40959, 28672, 59391, 10240, 34816, 17920, 19456, 39935, 14336, 6144, 13312, 40447, 22528, 25088, 49151, 23552, 18432, 31232, 62463, 48639, 51199, 10240, 49151, 45055, 59391, 27136, 13312, 17408, 45055, 18944, 15360, 32256, 2048, 57343, 26624, 33792, 61439, 46335, 48639, 65535, 46079, 36095, 43007, 7168, 55295, 58623, 10752, 56831, 48127, 61951, 27136, 13056, 17408, 37119, 13824, 8960, 24576, 56575, 42495, 50687, 7168, 53759, 47103, 62975, 31744, 19456, 49151, 61439, 28672, 12288, 14336, 31744, 8192, 61439, 8192, 37887, 16384, 20480, 38911, 15360, 8192, 24576, 59391, 39935, 45055, 65535, 38911, 32768, 53247, 20480, 4096, 11264, 36863, 15360, 8192, 28672, 61439, 49151, 15360, 27648, 53247, 36607, 39423, 56575, 35839, 26624, 36352, 63743, 49151, 51455, 2560, 45823, 38911, 53503, 18432, 2560, 6144, 28928, 3072, 63999, 14336, 45823, 31744, 39167, 65535, 43263, 38911, 54527, 24576, 12288, 45055, 53247, 16384, 64511, 65535, 23040, 59391, 52735, 61439, 25600, 8192, 10240, 33792, 7680, 2048, 13824, 44031, 29184, 30720, 55295, 28672, 24576, 38911, 8192, 61439, 1536, 30720, 4096, 65535, 16384, 51199, 40959, 9216, 16384, 48127, 28672, 30720, 47359, 27648, 18432, 26112, 55551, 39935, 43007, 60415, 40703, 31744, 44031, 7680, 57599, 60415, 15104, 57855, 53503, 4096, 36863, 23552, 32511, 55295, 36607, 30208, 46335, 15360, 3072, 32768, 49151, 12288, 56319, 57343, 12288, 49151, 41983, 53247, 20480, 65535, 4096, 22528, 64511, 57343, 6144, 38912, 17408, 20480, 41983, 16384, 11264, 32768, 65535, 49151, 56319, 16384, 61439, 55295, 11264, 45055, 32768, 64511, 11264, 36863, 19456, 21504, 37887, 16384, 7680, 17920, 45823, 31744, 34303, 51199, 29184, 22528, 36095, 65535, 48639, 51199, 9216, 49663, 45823, 62463, 27904, 13312, 20224, 46079, 24320, 20480, 36607, 7168, 60415, 28672, 36863, 65535, 47615, 48127, 6144, 40959, 34304, 43007, 7168, 55295, 57855, 16384, 56319, 51199, 62975, 27648, 12800, 14336, 39423, 13312, 9728, 24576, 58367, 45055, 49663, 12288, 51199, 47103, 63487, 32768, 22528, 54271, 65535, 31744, 12032, 13824, 30208, 10240, 62975, 7680, 36607, 20480, 24320, 42495, 23552, 15360, 28672, 58879, 44287, 48127, 3072, 46079, 41983, 58367, 24064, 9216, 16640, 37887, 18688, 11776, 27392, 61439, 49151, 16384, 32768, 57343, 39935, 40959, 57343, 32768, 24576, 34816, 65535, 45055, 50175, 4096, 47103, 40959, 57343, 26624, 7168, 12288, 33792, 8192, 3072, 24576, 55295, 36864, 41983, 65535, 44031, 36863, 57343, 24576, 12288, 49151, 57343, 21504, 7168, 8192, 23552, 62463, 53759, 63999, 27392, 12288, 15104, 32256, 10496, 4096, 19456, 50687, 35583, 39935, 63231, 37887, 33791, 50175, 14080, 63487, 3328, 27648, 5632, 1536, 17408, 53247, 40959, 14336, 22528, 51199, 33280, 33792, 53247, 26624, 18944, 26624, 54271, 36863, 38911, 62463, 36351, 30720, 44031, 10240, 62463, 65535, 24576, 63487, 59391, 8192, 40959, 26624, 30208, 57343, 31232, 27648, 44543, 14336, 4096, 40959, 52223, 18432, 60159, 61951, 16896, 58367, 48639, 55807, 20224, 3072, 5632, 22528, 2304, 58367, 7424, 38911, 25600, 30720, 50431, 27136, 22272, 37887, 3072, 53247, 60159, 15360, 62975, 57343, 8704, 44031, 31744, 8192, 20480, 45055, 27648, 30720, 45055, 20480, 11264, 20480, 50175, 28672, 31744, 49151, 24576, 16384, 33792, 4096, 51199, 57343, 12288, 51199, 45055, 65535, 30720, 12288, 17408, 40959, 21504, 16384, 38911, 8192, 61439, 36863, 45055, 12288, 56319, 57343, 9216, 49151, 38911, 49151, 12288, 61439, 63487, 12288, 54271, 45055, 64511, 30720, 14336, 20480, 44031, 16384, 11264, 28672, 57343, 38911, 45055, 4096, 50175, 47103, 65535, 36863, 24576];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U16_3X2_CLIP0_0_TILES8X8: [u16; 6] = [65535, 65535, 65535, 65535, 65535, 16384];
+    #[rustfmt::skip]
     pub const OCV_CLAHE_U8_16X16_CLIP2_TILES4X4: [u8; 256] = [32, 64, 175, 108, 112, 191, 96, 52, 80, 195, 112, 124, 215, 108, 80, 128, 128, 175, 48, 207, 215, 36, 207, 163, 191, 52, 239, 251, 48, 235, 191, 255, 239, 48, 143, 76, 80, 143, 48, 255, 48, 163, 80, 92, 159, 64, 32, 96, 104, 135, 251, 179, 183, 243, 155, 120, 157, 13, 207, 213, 20, 185, 155, 219, 199, 247, 104, 34, 36, 112, 247, 221, 255, 116, 48, 54, 144, 40, 16, 64, 56, 100, 207, 131, 137, 205, 124, 88, 118, 232, 171, 182, 249, 171, 135, 195, 159, 207, 64, 247, 247, 64, 207, 179, 223, 96, 16, 32, 104, 12, 239, 48, 28, 60, 175, 103, 106, 164, 76, 44, 86, 196, 143, 151, 215, 128, 100, 163, 128, 175, 32, 211, 207, 34, 167, 145, 183, 48, 239, 245, 80, 231, 207, 255, 243, 32, 139, 60, 64, 129, 44, 255, 46, 164, 108, 117, 181, 102, 64, 124, 96, 143, 255, 179, 175, 231, 128, 104, 151, 28, 207, 219, 32, 191, 159, 223, 219, 251, 112, 37, 38, 95, 243, 215, 14, 124, 72, 79, 141, 53, 24, 88, 64, 112, 223, 147, 143, 213, 104, 78, 112, 223, 159, 167, 4, 157, 136, 183, 179, 223, 76, 249, 251, 71, 227, 191, 221, 85, 20, 34, 104, 29, 251, 56, 32, 80, 191, 120, 120, 179, 80, 44, 80, 195, 112, 132, 207, 120, 96, 159, 159, 191, 48, 231, 231, 36, 191, 151, 191, 48, 239, 255, 64, 235, 207, 32];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_1X7_CLIP0_0_TILES4X4: [u8; 7] = [128, 255, 255, 128, 128, 255, 64];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_1X7_CLIP2_0_TILES4X1: [u8; 7] = [128, 191, 255, 128, 128, 255, 96];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_29X30_CLIP0_0_TILES2X2: [u8; 870] = [1, 36, 151, 78, 82, 163, 54, 24, 67, 184, 119, 130, 211, 111, 85, 137, 2, 200, 215, 46, 212, 191, 245, 120, 67, 85, 183, 95, 81, 143, 113, 151, 4, 191, 196, 15, 169, 137, 181, 35, 230, 239, 64, 222, 198, 247, 114, 54, 69, 158, 66, 46, 102, 230, 177, 197, 37, 207, 193, 253, 223, 4, 116, 44, 48, 128, 21, 246, 32, 149, 84, 95, 177, 75, 51, 103, 224, 167, 181, 13, 176, 157, 214, 84, 32, 52, 149, 62, 49, 109, 78, 116, 226, 157, 163, 238, 134, 102, 146, 2, 197, 207, 30, 188, 165, 215, 78, 20, 34, 124, 31, 12, 68, 196, 143, 164, 4, 173, 160, 221, 191, 226, 82, 10, 15, 94, 243, 214, 254, 114, 49, 60, 142, 41, 18, 68, 190, 132, 147, 235, 142, 124, 178, 51, 253, 18, 116, 28, 16, 74, 44, 82, 196, 122, 128, 206, 99, 67, 109, 224, 164, 173, 252, 154, 131, 180, 44, 241, 255, 89, 251, 234, 33, 163, 109, 130, 225, 138, 128, 186, 157, 196, 48, 233, 238, 58, 210, 181, 220, 79, 16, 26, 107, 7, 240, 33, 156, 98, 112, 202, 107, 88, 144, 17, 221, 239, 79, 248, 237, 40, 10, 48, 163, 88, 94, 172, 63, 32, 73, 192, 130, 139, 218, 120, 96, 146, 10, 209, 223, 55, 219, 201, 254, 129, 74, 96, 191, 104, 91, 152, 122, 163, 15, 201, 206, 24, 176, 146, 187, 45, 239, 248, 71, 231, 208, 255, 122, 64, 76, 168, 72, 55, 110, 238, 186, 208, 46, 217, 204, 7, 232, 15, 128, 54, 58, 136, 29, 254, 39, 158, 95, 103, 185, 86, 62, 110, 232, 175, 188, 22, 184, 167, 222, 93, 40, 63, 157, 71, 58, 119, 88, 127, 237, 168, 171, 245, 141, 109, 153, 12, 206, 215, 38, 198, 173, 221, 87, 30, 42, 133, 38, 21, 76, 205, 152, 174, 13, 182, 170, 228, 200, 236, 93, 20, 23, 101, 250, 220, 6, 123, 60, 69, 151, 52, 28, 75, 200, 141, 154, 242, 151, 133, 188, 61, 7, 29, 124, 36, 24, 84, 54, 92, 203, 132, 136, 212, 105, 74, 119, 233, 171, 180, 5, 164, 139, 187, 54, 250, 9, 99, 5, 241, 42, 171, 119, 139, 234, 148, 135, 195, 166, 202, 57, 241, 244, 67, 216, 186, 229, 89, 26, 34, 117, 18, 248, 41, 166, 105, 120, 210, 117, 98, 153, 27, 229, 249, 89, 2, 243, 51, 20, 56, 169, 98, 101, 178, 71, 40, 85, 200, 138, 146, 226, 130, 103, 153, 20, 217, 231, 66, 227, 209, 8, 137, 85, 104, 201, 113, 100, 162, 132, 168, 22, 207, 211, 32, 183, 152, 195, 54, 246, 255, 83, 238, 214, 8, 132, 72, 87, 176, 84, 65, 120, 246, 196, 216, 56, 224, 212, 16, 240, 22, 134, 63, 67, 144, 37, 7, 50, 166, 102, 112, 193, 96, 70, 120, 240, 184, 198, 32, 195, 175, 230, 102, 52, 72, 167, 81, 68, 128, 97, 134, 242, 172, 177, 253, 149, 119, 161, 20, 212, 222, 49, 205, 180, 229, 97, 38, 53, 142, 50, 31, 86, 214, 162, 183, 23, 192, 179, 237, 206, 242, 100, 28, 32, 110, 3, 227, 17, 131, 69, 78, 159, 62, 36, 86, 207, 149, 164, 251, 160, 142, 198, 71, 17, 38, 133, 48, 35, 94, 63, 100, 209, 139, 144, 220, 116, 86, 127, 239, 177, 188, 15, 170, 148, 196, 64, 3, 18, 107, 15, 250, 53, 181, 128, 149, 241, 157, 146, 205, 171, 209, 67, 248, 253, 77, 224, 194, 235, 97, 33, 44, 125, 26, 1, 52, 173, 114, 130, 218, 125, 106, 163, 36, 237, 1, 99, 11, 254, 61, 27, 67, 175, 104, 110, 185, 82, 50, 92, 206, 145, 154, 233, 137, 113, 162, 29, 225, 238, 76, 235, 217, 18, 148, 95, 112, 209, 121, 109, 170, 138, 174, 32, 214, 220, 41, 189, 159, 200, 64, 255, 10, 91, 245, 223, 18, 140, 84, 96, 186, 92, 75, 129, 255, 205, 225, 67, 233, 221, 28, 248, 32, 143, 72, 78, 152, 47, 17, 57, 171, 112, 121, 198, 102, 82, 128, 248, 193, 205, 41, 202, 186, 238, 110, 62, 84, 176, 91, 80, 138, 104, 143, 253, 182, 185, 8, 156, 126, 166, 28, 222, 229, 56, 212, 190, 236, 104, 49, 63, 151, 59, 41, 96, 222, 170, 194, 33, 202, 190, 245, 214, 253, 110, 39, 41, 119, 14, 234, 23, 139, 80, 88, 166, 71, 47, 95, 215, 158, 171, 4, 167, 151, 205, 81, 28, 50, 143, 57, 45, 101, 72, 110, 220, 149, 152, 226, 123, 92, 135, 249, 187, 197, 23, 179, 156, 203, 74, 14, 28, 116, 25, 3, 63, 191, 138, 158, 251, 166, 154, 212, 182, 220, 78, 4, 8, 86, 231, 200, 244, 106, 45, 53, 134, 36, 12, 61, 184, 124, 138, 228, 136, 115, 171, 47, 245, 13, 106, 23, 8, 71, 39, 78, 185, 116, 119, 193, 89, 57, 101, 215, 154, 162, 241, 147, 122, 169, 40, 233, 247, 86, 242, 226, 28, 155, 101, 122, 218, 133, 118, 181];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_29X31_CLIP2_0_TILES3X4: [u8; 899] = [6, 43, 159, 81, 90, 168, 61, 31, 71, 188, 122, 132, 213, 109, 84, 138, 6, 197, 217, 48, 213, 190, 248, 118, 67, 88, 187, 96, 81, 145, 20, 119, 159, 12, 194, 203, 20, 177, 146, 182, 40, 236, 244, 66, 224, 197, 249, 113, 55, 72, 159, 64, 45, 104, 232, 178, 203, 38, 212, 197, 252, 136, 229, 12, 125, 49, 52, 136, 26, 251, 36, 153, 87, 96, 178, 76, 53, 102, 229, 168, 180, 14, 175, 156, 216, 82, 31, 54, 153, 58, 46, 113, 243, 81, 125, 235, 165, 168, 246, 142, 106, 151, 8, 200, 209, 30, 186, 167, 215, 78, 23, 38, 123, 29, 11, 70, 198, 144, 167, 6, 174, 162, 223, 104, 194, 235, 90, 14, 20, 99, 249, 216, 254, 119, 53, 62, 146, 43, 21, 70, 185, 133, 148, 237, 142, 121, 180, 51, 252, 18, 118, 26, 12, 75, 214, 48, 88, 201, 131, 135, 211, 103, 70, 111, 231, 165, 175, 252, 154, 130, 178, 43, 244, 255, 88, 251, 234, 33, 163, 110, 131, 227, 141, 128, 190, 65, 162, 199, 50, 240, 244, 62, 212, 182, 221, 80, 19, 28, 107, 9, 242, 32, 154, 95, 111, 202, 106, 88, 145, 16, 222, 239, 79, 249, 236, 43, 176, 11, 49, 164, 90, 94, 174, 66, 36, 75, 193, 130, 141, 218, 118, 94, 145, 12, 206, 223, 56, 219, 200, 254, 126, 75, 96, 191, 106, 92, 154, 30, 126, 162, 17, 200, 208, 28, 178, 148, 187, 46, 241, 248, 73, 230, 204, 252, 119, 60, 78, 167, 74, 55, 111, 237, 186, 209, 46, 215, 203, 8, 140, 236, 16, 129, 54, 58, 139, 30, 254, 39, 157, 94, 104, 184, 84, 58, 110, 232, 173, 187, 22, 183, 165, 222, 93, 41, 64, 156, 71, 59, 117, 253, 85, 128, 240, 166, 169, 248, 141, 109, 152, 13, 204, 213, 38, 194, 172, 218, 90, 28, 43, 134, 39, 20, 78, 202, 151, 173, 12, 179, 166, 230, 106, 196, 239, 88, 18, 24, 100, 252, 220, 7, 123, 56, 68, 147, 47, 26, 77, 197, 141, 154, 242, 148, 130, 186, 59, 8, 30, 125, 35, 23, 84, 223, 49, 87, 203, 128, 133, 212, 104, 72, 114, 234, 168, 178, 5, 159, 138, 185, 49, 249, 12, 100, 6, 240, 44, 170, 116, 137, 237, 145, 130, 194, 78, 162, 203, 55, 243, 246, 64, 217, 185, 226, 87, 24, 35, 114, 14, 247, 41, 162, 109, 119, 208, 116, 98, 153, 27, 229, 250, 91, 6, 246, 55, 184, 16, 54, 166, 96, 100, 178, 71, 39, 81, 197, 136, 146, 225, 126, 105, 151, 18, 214, 231, 65, 226, 208, 10, 136, 85, 104, 199, 114, 101, 164, 42, 129, 166, 23, 208, 212, 34, 184, 153, 193, 52, 246, 255, 81, 237, 213, 9, 131, 70, 88, 176, 83, 64, 119, 247, 196, 216, 57, 226, 213, 20, 151, 242, 23, 136, 61, 66, 146, 37, 8, 46, 165, 103, 112, 193, 92, 68, 118, 239, 180, 199, 31, 195, 176, 232, 103, 52, 72, 168, 82, 70, 129, 8, 96, 137, 246, 174, 179, 253, 151, 120, 159, 20, 214, 223, 46, 205, 179, 230, 95, 39, 52, 144, 47, 30, 87, 214, 162, 186, 23, 193, 181, 240, 120, 207, 246, 100, 27, 33, 112, 5, 230, 14, 134, 67, 76, 157, 57, 37, 84, 210, 150, 164, 253, 158, 142, 200, 69, 18, 39, 135, 46, 34, 98, 229, 61, 101, 212, 142, 148, 223, 120, 85, 128, 243, 179, 188, 13, 169, 148, 199, 61, 8, 20, 108, 15, 251, 54, 182, 130, 153, 247, 158, 147, 208, 89, 174, 212, 67, 249, 252, 78, 229, 197, 238, 99, 35, 44, 126, 23, 5, 52, 171, 116, 133, 220, 127, 106, 166, 37, 240, 6, 106, 12, 252, 61, 203, 26, 66, 180, 109, 112, 188, 80, 49, 92, 211, 148, 157, 238, 137, 114, 163, 27, 232, 242, 75, 239, 220, 20, 151, 97, 120, 216, 129, 113, 180, 50, 141, 179, 32, 218, 222, 41, 193, 162, 204, 63, 255, 11, 90, 247, 228, 17, 141, 83, 96, 190, 93, 75, 133, 255, 211, 230, 68, 240, 228, 28, 166, 249, 32, 147, 71, 75, 158, 46, 15, 56, 178, 113, 123, 205, 104, 80, 131, 251, 197, 215, 44, 210, 192, 244, 116, 62, 86, 184, 96, 81, 145, 16, 106, 146, 254, 184, 186, 9, 162, 129, 172, 29, 226, 236, 57, 218, 195, 243, 107, 50, 67, 155, 61, 43, 98, 232, 179, 202, 33, 211, 197, 250, 132, 215, 254, 109, 38, 41, 121, 13, 240, 23, 144, 78, 88, 172, 72, 49, 97, 223, 165, 181, 8, 175, 155, 216, 84, 26, 50, 148, 60, 43, 109, 245, 67, 108, 221, 152, 157, 230, 126, 92, 137, 252, 194, 203, 23, 186, 162, 213, 79, 16, 30, 123, 24, 6, 67, 201, 143, 167, 254, 175, 160, 230, 99, 183, 220, 71, 6, 9, 79, 235, 204, 247, 107, 44, 55, 138, 36, 13, 66, 197, 132, 144, 241, 141, 120, 183, 48, 251, 14, 115, 20, 9, 77, 221, 38, 70, 185, 113, 119, 197, 85, 57, 98, 222, 160, 170, 248, 152, 128, 184, 43, 246, 255, 92, 251, 241, 29, 164, 109, 130, 240, 139, 125, 194, 67];
     #[rustfmt::skip]
     pub const OCV_CLAHE_U8_30X29_CLIP0_0_TILES2X2: [u8; 870] = [1, 37, 148, 76, 81, 159, 54, 26, 68, 182, 117, 127, 209, 109, 85, 135, 2, 197, 213, 46, 208, 189, 244, 119, 65, 85, 181, 94, 80, 110, 148, 4, 188, 192, 15, 166, 136, 178, 36, 228, 238, 65, 221, 195, 245, 112, 52, 68, 157, 64, 45, 101, 230, 174, 193, 36, 203, 190, 222, 4, 114, 44, 48, 125, 21, 246, 34, 146, 84, 95, 174, 74, 50, 102, 224, 164, 178, 13, 173, 156, 211, 83, 30, 49, 148, 58, 47, 76, 114, 225, 154, 159, 237, 133, 102, 143, 2, 194, 205, 30, 186, 161, 212, 77, 20, 34, 123, 29, 13, 67, 192, 141, 160, 4, 169, 158, 188, 225, 81, 10, 15, 94, 243, 214, 254, 112, 49, 60, 141, 41, 17, 68, 187, 131, 144, 235, 140, 123, 176, 48, 252, 17, 115, 26, 15, 44, 81, 192, 120, 125, 204, 99, 68, 108, 223, 160, 171, 252, 152, 128, 177, 43, 240, 255, 89, 251, 234, 32, 159, 107, 128, 226, 137, 125, 154, 192, 48, 232, 237, 60, 209, 178, 220, 78, 16, 27, 106, 7, 239, 33, 154, 97, 110, 199, 106, 88, 143, 16, 219, 238, 79, 248, 236, 10, 48, 159, 88, 94, 170, 64, 34, 73, 189, 128, 137, 218, 118, 96, 143, 11, 206, 222, 54, 218, 198, 254, 126, 73, 95, 189, 103, 90, 120, 159, 15, 199, 204, 26, 174, 143, 185, 45, 238, 248, 71, 230, 205, 254, 121, 62, 75, 165, 72, 53, 109, 237, 183, 204, 45, 215, 200, 232, 15, 125, 54, 60, 136, 30, 254, 40, 155, 95, 102, 183, 85, 61, 109, 232, 172, 186, 21, 182, 164, 221, 91, 38, 60, 156, 70, 55, 88, 125, 237, 166, 170, 245, 140, 108, 151, 12, 205, 214, 38, 196, 171, 220, 87, 29, 42, 132, 38, 20, 75, 202, 150, 171, 13, 180, 166, 199, 236, 93, 21, 25, 101, 251, 220, 7, 122, 60, 68, 150, 51, 27, 74, 198, 140, 153, 241, 150, 132, 186, 57, 6, 28, 123, 35, 22, 54, 93, 203, 132, 135, 212, 105, 74, 118, 233, 171, 179, 5, 162, 138, 186, 53, 250, 9, 98, 5, 241, 41, 169, 117, 138, 233, 147, 133, 166, 202, 58, 241, 244, 67, 216, 186, 229, 89, 26, 34, 116, 18, 248, 41, 165, 104, 119, 208, 115, 97, 152, 25, 227, 249, 88, 2, 242, 20, 58, 168, 98, 100, 177, 70, 41, 85, 200, 137, 145, 226, 129, 103, 152, 20, 215, 230, 65, 226, 207, 7, 136, 82, 103, 199, 112, 98, 132, 168, 24, 207, 211, 33, 182, 152, 195, 55, 247, 255, 82, 238, 213, 7, 131, 71, 85, 175, 82, 64, 118, 245, 193, 213, 55, 222, 209, 240, 24, 134, 63, 67, 144, 38, 8, 50, 166, 102, 111, 193, 95, 69, 119, 240, 183, 196, 31, 193, 174, 229, 100, 50, 70, 166, 78, 66, 97, 134, 243, 173, 177, 254, 149, 120, 162, 21, 212, 221, 49, 205, 180, 229, 96, 38, 52, 142, 49, 31, 84, 211, 160, 182, 22, 189, 177, 206, 243, 100, 28, 32, 110, 4, 229, 17, 132, 68, 77, 160, 61, 35, 85, 206, 149, 163, 252, 159, 141, 196, 68, 15, 37, 133, 46, 33, 63, 99, 210, 139, 144, 221, 116, 85, 129, 240, 178, 188, 15, 171, 147, 196, 63, 3, 18, 106, 15, 251, 52, 180, 125, 148, 241, 156, 144, 172, 210, 66, 250, 254, 78, 225, 196, 237, 97, 33, 44, 126, 26, 1, 52, 174, 113, 129, 216, 125, 105, 163, 35, 235, 2, 96, 10, 254, 28, 66, 176, 105, 111, 187, 82, 51, 93, 207, 146, 155, 235, 138, 112, 163, 29, 223, 238, 73, 235, 215, 17, 146, 90, 110, 208, 119, 107, 139, 176, 31, 214, 221, 42, 192, 163, 203, 64, 255, 10, 90, 246, 222, 17, 140, 81, 94, 186, 89, 72, 128, 255, 203, 220, 66, 230, 217, 249, 31, 144, 71, 79, 154, 48, 18, 58, 174, 113, 121, 201, 102, 80, 129, 250, 192, 205, 41, 202, 185, 237, 108, 60, 79, 178, 87, 74, 105, 144, 254, 183, 188, 10, 159, 130, 169, 29, 222, 230, 56, 211, 191, 237, 103, 49, 63, 152, 58, 41, 92, 218, 170, 192, 33, 201, 188, 214, 254, 112, 39, 42, 122, 15, 237, 23, 140, 80, 87, 168, 69, 47, 92, 212, 159, 174, 4, 169, 151, 205, 75, 26, 49, 143, 57, 44, 71, 112, 221, 152, 154, 230, 126, 92, 136, 250, 190, 198, 23, 180, 158, 204, 70, 14, 28, 115, 24, 3, 63, 189, 137, 158, 252, 167, 153, 183, 221, 79, 5, 10, 86, 234, 203, 245, 107, 46, 54, 135, 35, 12, 60, 184, 124, 139, 224, 136, 114, 174, 46, 246, 12, 105, 22, 6, 39, 79, 188, 118, 122, 197, 89, 58, 102, 216, 156, 165, 243, 148, 122, 172, 40, 233, 248, 83, 244, 222, 29, 155, 99, 121, 215, 133, 116, 152, 188, 42, 226, 230, 52, 199, 169, 210, 72, 11, 19, 98, 1, 231, 26, 151, 88, 102, 195, 97, 81, 138, 7, 209, 231, 72, 241, 225];
     #[rustfmt::skip]
     pub const OCV_CLAHE_U8_30X29_CLIP40_0_TILES8X8: [u8; 870] = [16, 64, 191, 104, 104, 195, 80, 40, 72, 195, 112, 124, 215, 108, 80, 136, 8, 215, 239, 72, 215, 183, 255, 128, 80, 108, 223, 128, 96, 128, 191, 48, 219, 223, 24, 207, 151, 191, 48, 239, 251, 48, 235, 191, 255, 128, 80, 112, 167, 80, 52, 112, 243, 183, 227, 48, 255, 223, 239, 48, 159, 72, 72, 136, 32, 255, 40, 159, 80, 92, 159, 64, 32, 104, 247, 179, 207, 28, 175, 147, 223, 96, 32, 60, 159, 80, 48, 104, 151, 251, 185, 189, 243, 143, 111, 151, 9, 207, 213, 20, 185, 155, 218, 88, 32, 52, 137, 34, 13, 72, 193, 138, 165, 12, 184, 161, 207, 247, 112, 30, 28, 108, 247, 221, 255, 114, 48, 54, 144, 40, 16, 66, 187, 134, 144, 237, 132, 114, 167, 46, 251, 16, 128, 26, 12, 56, 112, 223, 141, 143, 205, 120, 76, 116, 232, 171, 182, 249, 171, 135, 185, 46, 242, 255, 78, 243, 225, 32, 156, 102, 133, 219, 154, 134, 159, 223, 80, 247, 247, 56, 207, 179, 223, 92, 16, 32, 104, 12, 239, 40, 167, 84, 96, 179, 80, 60, 143, 12, 199, 223, 64, 243, 215, 24, 72, 171, 106, 110, 163, 64, 35, 80, 196, 143, 151, 215, 128, 100, 152, 12, 201, 211, 48, 205, 190, 255, 120, 62, 88, 187, 107, 86, 128, 167, 32, 205, 203, 28, 167, 145, 183, 46, 239, 245, 80, 231, 207, 253, 116, 58, 64, 161, 60, 46, 104, 237, 187, 207, 64, 217, 203, 231, 32, 143, 62, 64, 126, 40, 255, 44, 164, 108, 117, 181, 102, 64, 116, 233, 176, 191, 16, 183, 167, 231, 103, 50, 84, 171, 105, 82, 80, 143, 255, 167, 167, 231, 128, 104, 151, 24, 207, 219, 32, 191, 159, 223, 104, 28, 48, 132, 32, 12, 96, 223, 159, 187, 32, 207, 175, 203, 251, 96, 30, 34, 88, 243, 215, 6, 123, 72, 79, 141, 53, 24, 83, 203, 143, 159, 251, 153, 138, 203, 68, 10, 36, 135, 52, 28, 56, 96, 215, 133, 132, 211, 96, 72, 108, 223, 159, 167, 4, 157, 136, 185, 52, 253, 8, 106, 4, 245, 48, 177, 124, 139, 247, 143, 128, 163, 219, 76, 249, 251, 58, 227, 182, 221, 82, 20, 34, 104, 29, 251, 50, 169, 115, 131, 211, 124, 108, 171, 35, 229, 255, 80, 12, 243, 16, 80, 191, 104, 104, 167, 64, 32, 72, 191, 112, 132, 207, 120, 96, 159, 40, 219, 239, 68, 223, 203, 32, 147, 72, 88, 175, 96, 64, 135, 183, 28, 219, 225, 26, 183, 149, 189, 46, 243, 255, 68, 239, 215, 19, 140, 80, 96, 186, 88, 72, 135, 249, 185, 205, 44, 215, 191, 239, 24, 143, 66, 68, 151, 40, 12, 44, 155, 88, 98, 191, 92, 72, 122, 243, 189, 199, 40, 191, 175, 231, 106, 52, 68, 175, 72, 56, 88, 143, 255, 179, 187, 255, 175, 128, 165, 24, 215, 228, 42, 221, 187, 241, 106, 51, 68, 144, 54, 35, 96, 220, 165, 197, 28, 215, 191, 191, 255, 112, 32, 40, 112, 16, 239, 24, 143, 64, 80, 151, 60, 32, 96, 231, 155, 175, 255, 151, 128, 207, 80, 16, 44, 143, 64, 32, 60, 108, 207, 148, 159, 220, 128, 95, 136, 248, 191, 200, 10, 178, 151, 208, 72, 10, 24, 113, 12, 249, 56, 178, 124, 152, 255, 171, 147, 167, 207, 72, 251, 255, 86, 231, 205, 239, 98, 32, 40, 132, 30, 8, 54, 171, 114, 120, 215, 112, 96, 151, 32, 239, 6, 120, 16, 255, 20, 76, 187, 111, 118, 184, 104, 60, 100, 216, 155, 167, 235, 158, 124, 171, 30, 224, 235, 59, 225, 208, 16, 143, 92, 126, 215, 147, 124, 128, 191, 48, 219, 223, 36, 191, 163, 207, 76, 255, 16, 88, 251, 223, 24, 152, 68, 80, 163, 64, 44, 128, 255, 191, 219, 64, 239, 207, 247, 40, 139, 79, 88, 146, 52, 21, 64, 178, 124, 133, 199, 114, 88, 140, 255, 189, 199, 36, 193, 178, 243, 109, 52, 79, 179, 97, 74, 96, 136, 255, 179, 183, 14, 159, 134, 167, 26, 215, 225, 64, 219, 199, 245, 108, 50, 56, 153, 52, 38, 96, 227, 175, 193, 48, 201, 187, 199, 255, 112, 37, 46, 115, 36, 245, 28, 142, 80, 95, 165, 92, 60, 112, 229, 172, 187, 12, 179, 163, 227, 94, 36, 65, 147, 83, 62, 48, 112, 223, 143, 151, 223, 128, 96, 136, 255, 175, 195, 16, 183, 159, 223, 104, 28, 48, 132, 32, 12, 96, 215, 144, 163, 255, 179, 151, 179, 227, 76, 15, 24, 79, 243, 206, 249, 112, 48, 64, 130, 47, 20, 83, 201, 133, 151, 241, 143, 128, 203, 62, 249, 16, 108, 36, 8, 48, 88, 199, 122, 128, 193, 96, 64, 104, 215, 151, 167, 243, 153, 128, 185, 48, 237, 255, 84, 247, 231, 40, 169, 100, 122, 215, 140, 112, 167, 211, 68, 240, 241, 47, 203, 168, 211, 73, 12, 25, 94, 9, 227, 35, 157, 85, 96, 190, 94, 78, 147, 12, 195, 225, 60, 239, 219];
     #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_30X30_CLIP0_0_TILES2X2: [u8; 900] = [1, 37, 152, 78, 83, 163, 56, 26, 69, 184, 120, 130, 212, 111, 85, 136, 2, 199, 214, 46, 210, 190, 245, 118, 65, 84, 180, 92, 79, 141, 113, 152, 5, 192, 196, 16, 170, 139, 182, 36, 230, 240, 65, 222, 197, 246, 112, 54, 69, 158, 64, 45, 100, 229, 175, 195, 35, 204, 192, 252, 223, 5, 117, 44, 49, 129, 23, 248, 34, 150, 84, 95, 177, 76, 51, 102, 223, 166, 180, 13, 174, 156, 212, 83, 29, 51, 146, 59, 48, 107, 78, 117, 227, 158, 163, 239, 136, 104, 147, 2, 196, 208, 31, 188, 164, 214, 77, 20, 34, 124, 29, 12, 67, 194, 141, 162, 3, 170, 159, 219, 192, 227, 83, 10, 16, 95, 245, 215, 255, 114, 50, 61, 143, 42, 18, 68, 190, 131, 145, 235, 139, 122, 177, 50, 252, 17, 113, 25, 15, 73, 44, 83, 196, 124, 129, 207, 101, 69, 111, 224, 163, 174, 252, 154, 131, 180, 43, 241, 255, 89, 250, 233, 32, 161, 107, 127, 224, 135, 125, 184, 158, 196, 49, 233, 239, 60, 212, 182, 221, 79, 17, 27, 108, 8, 240, 33, 156, 97, 111, 201, 105, 87, 143, 16, 219, 238, 78, 246, 236, 39, 10, 49, 163, 90, 95, 173, 65, 34, 75, 193, 130, 140, 218, 120, 96, 145, 10, 208, 222, 56, 216, 199, 254, 126, 73, 93, 190, 101, 90, 150, 124, 163, 16, 202, 207, 26, 178, 147, 188, 45, 240, 248, 72, 230, 208, 254, 122, 62, 76, 168, 71, 54, 109, 237, 184, 205, 45, 214, 202, 7, 233, 16, 128, 56, 59, 138, 30, 255, 41, 158, 95, 103, 184, 86, 61, 110, 232, 174, 188, 22, 182, 165, 221, 91, 39, 60, 156, 69, 57, 117, 89, 128, 238, 168, 171, 247, 142, 110, 153, 11, 207, 214, 38, 197, 173, 221, 87, 28, 42, 131, 37, 20, 75, 203, 150, 171, 12, 179, 167, 228, 200, 237, 93, 22, 25, 102, 251, 221, 7, 124, 60, 69, 150, 51, 27, 75, 198, 139, 153, 242, 149, 130, 186, 58, 7, 26, 122, 34, 22, 82, 55, 92, 203, 133, 136, 212, 106, 75, 119, 234, 172, 180, 5, 163, 138, 186, 54, 249, 9, 97, 5, 241, 41, 169, 117, 137, 232, 145, 132, 193, 166, 203, 57, 242, 245, 68, 216, 187, 229, 89, 26, 34, 116, 18, 247, 41, 165, 104, 119, 209, 115, 97, 152, 25, 228, 247, 87, 1, 243, 49, 20, 57, 168, 97, 100, 178, 71, 41, 85, 200, 136, 145, 226, 129, 103, 152, 20, 215, 230, 64, 226, 207, 8, 135, 83, 103, 199, 112, 98, 160, 130, 167, 23, 207, 210, 33, 182, 152, 195, 55, 246, 255, 82, 239, 213, 8, 130, 70, 86, 174, 82, 63, 118, 246, 194, 214, 54, 222, 210, 15, 240, 23, 133, 62, 67, 142, 38, 8, 51, 164, 102, 111, 192, 94, 69, 118, 240, 181, 196, 30, 192, 174, 229, 102, 49, 69, 164, 78, 66, 126, 95, 132, 243, 172, 176, 254, 147, 118, 160, 20, 212, 221, 48, 204, 179, 229, 96, 38, 52, 141, 48, 29, 85, 212, 159, 180, 20, 188, 176, 236, 205, 242, 98, 28, 33, 109, 4, 229, 16, 129, 67, 77, 158, 60, 35, 85, 206, 147, 162, 251, 158, 140, 195, 68, 15, 36, 132, 44, 32, 92, 61, 97, 208, 136, 141, 219, 113, 84, 126, 240, 176, 187, 14, 169, 145, 195, 62, 3, 18, 107, 13, 251, 51, 179, 126, 146, 242, 154, 143, 202, 170, 208, 66, 248, 253, 76, 224, 194, 236, 95, 33, 43, 123, 25, 1, 51, 171, 113, 128, 217, 124, 107, 161, 35, 236, 1, 98, 9, 254, 58, 26, 65, 173, 103, 108, 184, 80, 51, 91, 204, 142, 152, 233, 134, 111, 160, 27, 223, 238, 74, 233, 216, 17, 145, 93, 112, 207, 120, 110, 168, 134, 172, 32, 213, 219, 42, 188, 158, 199, 62, 255, 9, 88, 246, 222, 16, 137, 80, 95, 184, 90, 73, 128, 255, 202, 222, 65, 230, 219, 24, 247, 32, 139, 70, 76, 150, 46, 16, 57, 170, 110, 118, 197, 101, 79, 126, 248, 189, 203, 41, 198, 184, 238, 111, 58, 79, 175, 88, 76, 136, 102, 139, 253, 179, 184, 8, 154, 124, 164, 28, 221, 229, 55, 211, 187, 236, 104, 46, 60, 150, 56, 40, 95, 220, 168, 189, 31, 198, 186, 246, 213, 253, 108, 39, 42, 117, 12, 235, 23, 136, 78, 85, 163, 68, 45, 92, 214, 155, 169, 5, 164, 150, 204, 77, 24, 45, 142, 53, 42, 102, 70, 108, 219, 146, 150, 228, 120, 90, 130, 248, 186, 194, 22, 177, 153, 201, 71, 11, 26, 115, 22, 3, 60, 187, 136, 155, 252, 163, 152, 211, 179, 219, 76, 5, 8, 84, 231, 198, 244, 104, 44, 52, 130, 35, 10, 58, 181, 121, 136, 226, 133, 114, 170, 43, 246, 10, 108, 19, 6, 67, 39, 76, 184, 113, 117, 193, 86, 57, 99, 214, 152, 159, 242, 144, 119, 167, 39, 232, 247, 84, 244, 224, 26, 153, 102, 121, 216, 131, 117, 178, 146, 184, 42, 224, 228, 51, 195, 164, 209, 71, 10, 17, 97, 1, 230, 24, 147, 89, 103, 192, 99, 82, 137, 8, 211, 231, 74, 241, 227, 34];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_32X32_CLIP0_0_TILES2X2: [u8; 1024] = [1, 37, 147, 77, 81, 159, 54, 25, 67, 181, 117, 127, 209, 110, 85, 134, 2, 197, 213, 45, 209, 188, 244, 119, 66, 86, 179, 94, 79, 142, 22, 229, 111, 147, 4, 188, 192, 15, 165, 134, 177, 36, 228, 237, 64, 221, 195, 245, 112, 53, 68, 156, 65, 44, 101, 228, 175, 194, 35, 203, 189, 253, 132, 84, 222, 4, 114, 44, 48, 125, 21, 245, 33, 145, 84, 94, 174, 75, 50, 102, 222, 164, 178, 12, 174, 155, 211, 83, 31, 50, 146, 59, 46, 109, 242, 193, 77, 114, 225, 154, 159, 236, 131, 101, 142, 2, 194, 204, 30, 185, 161, 212, 77, 20, 34, 123, 30, 11, 67, 192, 142, 161, 3, 169, 157, 219, 99, 49, 188, 225, 81, 10, 15, 93, 242, 212, 253, 112, 49, 60, 140, 41, 17, 68, 187, 130, 144, 233, 140, 122, 176, 48, 253, 17, 114, 26, 13, 74, 209, 160, 44, 81, 192, 120, 125, 203, 98, 67, 108, 223, 160, 170, 251, 152, 128, 177, 43, 240, 255, 90, 251, 233, 32, 159, 109, 128, 224, 136, 125, 183, 65, 16, 154, 192, 48, 231, 236, 59, 208, 177, 219, 78, 16, 26, 106, 8, 239, 33, 154, 97, 111, 199, 107, 89, 143, 15, 219, 238, 78, 247, 235, 39, 174, 127, 10, 48, 159, 88, 93, 169, 63, 33, 73, 189, 127, 136, 217, 118, 95, 143, 10, 206, 221, 55, 217, 198, 254, 126, 74, 95, 188, 103, 91, 150, 30, 237, 120, 159, 15, 198, 203, 25, 173, 142, 184, 45, 238, 247, 71, 229, 205, 254, 120, 62, 76, 165, 72, 54, 110, 236, 183, 204, 44, 213, 200, 6, 140, 94, 231, 15, 125, 54, 59, 134, 29, 253, 40, 155, 94, 103, 182, 85, 61, 109, 231, 172, 185, 22, 181, 164, 220, 92, 39, 60, 155, 69, 56, 117, 251, 203, 88, 125, 236, 165, 168, 245, 139, 108, 150, 11, 204, 213, 38, 195, 171, 220, 88, 28, 42, 132, 38, 20, 75, 202, 150, 170, 11, 178, 166, 227, 107, 59, 198, 236, 92, 21, 24, 100, 250, 219, 7, 122, 60, 68, 148, 51, 27, 75, 197, 138, 152, 242, 148, 130, 184, 58, 6, 27, 123, 34, 22, 83, 217, 169, 54, 92, 202, 130, 133, 211, 105, 74, 118, 233, 170, 178, 5, 162, 137, 185, 53, 249, 8, 99, 5, 241, 40, 168, 118, 137, 233, 145, 132, 192, 73, 26, 164, 202, 57, 241, 244, 66, 216, 185, 228, 89, 26, 34, 115, 18, 248, 41, 164, 105, 120, 209, 116, 98, 151, 24, 227, 248, 89, 2, 243, 48, 182, 136, 20, 57, 168, 97, 100, 177, 71, 41, 84, 199, 136, 144, 226, 128, 103, 151, 20, 215, 230, 64, 226, 207, 7, 135, 83, 104, 198, 113, 100, 159, 38, 247, 130, 167, 23, 207, 211, 33, 181, 151, 195, 55, 246, 255, 82, 239, 214, 8, 130, 71, 86, 174, 82, 62, 119, 246, 193, 214, 54, 223, 210, 15, 149, 103, 241, 23, 132, 62, 66, 142, 37, 8, 50, 165, 102, 110, 192, 95, 69, 119, 241, 181, 196, 30, 192, 172, 229, 102, 49, 70, 164, 78, 65, 126, 6, 214, 96, 132, 244, 172, 176, 254, 147, 118, 161, 20, 213, 221, 48, 205, 179, 229, 97, 37, 52, 140, 48, 29, 85, 213, 159, 179, 20, 187, 174, 237, 117, 69, 207, 244, 99, 28, 32, 109, 4, 229, 17, 130, 68, 77, 158, 60, 35, 85, 207, 147, 162, 251, 158, 139, 195, 68, 15, 35, 131, 43, 31, 93, 226, 178, 62, 99, 210, 138, 143, 220, 115, 85, 127, 241, 178, 187, 14, 170, 145, 195, 62, 4, 18, 107, 14, 250, 51, 177, 127, 146, 242, 154, 142, 203, 83, 34, 172, 210, 66, 249, 254, 76, 225, 196, 237, 97, 33, 44, 125, 26, 2, 51, 172, 115, 128, 218, 126, 107, 161, 33, 237, 2, 98, 10, 253, 58, 193, 145, 28, 65, 176, 104, 109, 186, 81, 51, 93, 207, 144, 154, 235, 136, 112, 161, 28, 225, 239, 74, 236, 217, 17, 144, 93, 113, 208, 122, 110, 168, 49, 1, 138, 176, 32, 215, 220, 43, 192, 161, 203, 62, 255, 10, 91, 247, 223, 17, 138, 81, 95, 183, 92, 73, 128, 255, 204, 223, 63, 232, 220, 24, 159, 112, 249, 32, 143, 72, 77, 153, 47, 17, 57, 173, 111, 121, 201, 103, 79, 128, 249, 191, 206, 40, 202, 183, 239, 111, 59, 80, 173, 88, 76, 135, 15, 222, 104, 143, 254, 182, 187, 9, 157, 127, 168, 29, 222, 231, 56, 213, 189, 238, 105, 46, 60, 150, 56, 39, 95, 221, 168, 189, 29, 198, 185, 246, 126, 79, 215, 254, 109, 38, 43, 119, 13, 237, 24, 139, 79, 87, 166, 70, 45, 94, 216, 156, 170, 6, 166, 149, 205, 77, 24, 45, 140, 54, 41, 102, 236, 188, 72, 109, 220, 149, 153, 229, 124, 92, 134, 250, 188, 198, 22, 179, 155, 204, 72, 13, 26, 117, 22, 5, 60, 186, 135, 155, 251, 163, 151, 212, 92, 44, 182, 220, 77, 5, 9, 85, 234, 203, 245, 105, 44, 53, 132, 35, 12, 59, 182, 124, 137, 227, 133, 116, 169, 42, 246, 12, 108, 19, 8, 67, 202, 154, 38, 77, 187, 116, 119, 196, 89, 57, 101, 216, 154, 163, 244, 146, 123, 169, 38, 234, 248, 83, 244, 225, 25, 152, 102, 123, 218, 130, 119, 176, 57, 11, 149, 187, 43, 226, 229, 51, 200, 168, 212, 73, 11, 19, 99, 2, 233, 25, 148, 90, 104, 194, 100, 82, 136, 9, 212, 233, 74, 242, 228, 32, 166, 122, 5, 43, 153, 82, 85, 161, 54, 24, 68, 183, 122, 128, 210, 113, 88, 135, 4, 200, 214, 49, 210, 191, 247, 120, 67, 89, 183, 98, 85, 143, 22, 232, 116, 153, 9, 192, 196, 17, 165, 134, 178, 39, 232, 239, 66, 223, 199, 246, 116, 55, 71, 159, 65, 47, 104, 230, 176, 199, 39, 208, 195, 254, 133, 88];
+    #[rustfmt::skip]
     pub const OCV_CLAHE_U8_32X32_CLIP2_0_TILES4X4: [u8; 1024] = [8, 48, 159, 88, 92, 170, 61, 28, 72, 188, 122, 129, 211, 110, 86, 132, 4, 193, 212, 48, 203, 181, 244, 116, 68, 88, 183, 98, 84, 147, 24, 231, 124, 159, 12, 195, 199, 22, 173, 144, 183, 42, 234, 240, 60, 226, 198, 246, 110, 54, 71, 152, 64, 44, 99, 227, 173, 198, 39, 212, 199, 255, 139, 88, 227, 12, 128, 52, 56, 137, 26, 250, 36, 155, 86, 94, 175, 76, 52, 98, 225, 162, 174, 16, 163, 148, 210, 82, 32, 57, 148, 64, 48, 120, 247, 203, 88, 128, 231, 163, 171, 242, 140, 108, 149, 8, 200, 207, 28, 188, 164, 212, 76, 22, 36, 120, 28, 12, 69, 189, 139, 165, 7, 173, 163, 223, 108, 52, 195, 231, 92, 16, 24, 102, 249, 216, 255, 119, 51, 58, 143, 43, 20, 68, 183, 129, 142, 235, 131, 117, 171, 50, 251, 20, 120, 28, 12, 76, 219, 167, 50, 90, 198, 133, 137, 206, 103, 73, 111, 228, 164, 171, 250, 156, 129, 177, 42, 240, 255, 89, 248, 232, 33, 159, 110, 130, 226, 140, 128, 190, 68, 16, 159, 196, 52, 237, 241, 63, 211, 181, 222, 82, 18, 26, 105, 12, 240, 34, 152, 95, 108, 198, 103, 88, 140, 16, 220, 240, 80, 249, 236, 44, 178, 129, 12, 50, 165, 92, 96, 172, 66, 35, 76, 191, 128, 137, 216, 122, 96, 144, 12, 203, 221, 57, 216, 196, 253, 127, 76, 97, 191, 110, 93, 154, 32, 239, 126, 163, 18, 199, 203, 26, 175, 144, 186, 47, 238, 246, 72, 230, 204, 253, 122, 61, 78, 166, 74, 55, 110, 237, 185, 208, 46, 218, 203, 10, 141, 96, 234, 16, 127, 54, 58, 137, 30, 253, 43, 157, 96, 103, 180, 90, 62, 110, 231, 172, 188, 24, 184, 166, 221, 94, 40, 65, 158, 74, 62, 122, 254, 210, 85, 125, 237, 163, 167, 248, 138, 107, 150, 14, 201, 210, 40, 194, 170, 218, 92, 30, 43, 138, 36, 21, 78, 203, 152, 175, 14, 180, 168, 233, 113, 67, 196, 236, 86, 18, 22, 99, 250, 219, 8, 122, 61, 70, 144, 54, 30, 79, 197, 143, 158, 245, 153, 136, 191, 59, 8, 30, 125, 36, 24, 84, 226, 172, 48, 84, 199, 124, 131, 210, 102, 74, 114, 231, 164, 172, 8, 160, 138, 188, 52, 252, 13, 107, 4, 242, 41, 174, 120, 140, 238, 144, 128, 191, 80, 28, 160, 199, 53, 243, 247, 62, 214, 185, 224, 90, 26, 36, 116, 22, 248, 44, 163, 109, 124, 212, 118, 101, 155, 26, 231, 250, 91, 7, 244, 53, 185, 133, 17, 54, 164, 91, 99, 175, 68, 42, 82, 197, 134, 142, 222, 130, 108, 153, 20, 215, 229, 65, 225, 210, 8, 137, 86, 108, 198, 117, 100, 166, 42, 248, 127, 164, 22, 207, 211, 33, 182, 151, 193, 56, 245, 255, 84, 240, 215, 11, 131, 70, 87, 176, 82, 62, 120, 246, 195, 219, 59, 230, 216, 23, 152, 108, 243, 22, 135, 62, 66, 143, 40, 9, 52, 166, 105, 114, 191, 99, 72, 120, 240, 178, 196, 30, 191, 172, 228, 102, 50, 74, 168, 85, 74, 132, 12, 221, 96, 136, 247, 174, 178, 254, 150, 120, 162, 24, 216, 223, 50, 209, 181, 228, 96, 36, 51, 139, 44, 28, 84, 213, 160, 184, 25, 195, 185, 244, 125, 78, 207, 247, 105, 31, 35, 113, 7, 229, 19, 136, 71, 80, 161, 64, 37, 85, 208, 145, 158, 252, 148, 135, 193, 67, 18, 40, 135, 49, 38, 103, 237, 191, 66, 106, 211, 142, 146, 223, 121, 88, 132, 245, 183, 193, 16, 175, 149, 196, 60, 5, 18, 103, 8, 248, 50, 175, 126, 150, 247, 163, 150, 210, 98, 43, 175, 211, 72, 251, 255, 83, 228, 199, 239, 104, 36, 44, 131, 30, 6, 53, 167, 112, 125, 216, 112, 98, 154, 35, 237, 8, 106, 18, 255, 68, 207, 155, 32, 71, 179, 111, 115, 188, 86, 56, 96, 213, 149, 158, 238, 143, 116, 162, 27, 224, 238, 71, 229, 214, 16, 142, 94, 118, 215, 130, 118, 182, 56, 8, 142, 179, 35, 216, 224, 46, 192, 166, 204, 67, 255, 12, 92, 250, 226, 19, 137, 79, 92, 180, 85, 70, 125, 255, 204, 227, 68, 238, 226, 34, 168, 120, 251, 34, 146, 73, 81, 157, 48, 20, 60, 177, 114, 124, 202, 108, 82, 129, 249, 188, 205, 40, 200, 180, 238, 112, 62, 84, 178, 95, 82, 142, 21, 228, 108, 145, 255, 185, 189, 12, 161, 130, 172, 33, 224, 232, 58, 216, 190, 238, 107, 46, 62, 151, 58, 39, 94, 222, 171, 192, 32, 202, 191, 249, 130, 84, 218, 255, 111, 42, 46, 122, 14, 240, 27, 141, 82, 88, 165, 75, 47, 96, 216, 157, 173, 9, 168, 151, 206, 80, 26, 48, 142, 61, 46, 104, 240, 193, 70, 110, 226, 152, 156, 233, 127, 95, 136, 253, 187, 195, 25, 179, 155, 204, 77, 16, 29, 124, 22, 7, 64, 189, 138, 161, 252, 166, 150, 219, 95, 49, 186, 226, 77, 8, 12, 85, 239, 205, 249, 107, 47, 56, 130, 39, 15, 64, 182, 130, 144, 232, 140, 124, 177, 44, 247, 16, 111, 21, 9, 69, 207, 156, 40, 76, 191, 116, 120, 201, 92, 60, 102, 218, 149, 156, 243, 144, 124, 173, 38, 238, 254, 94, 247, 230, 28, 161, 104, 126, 223, 129, 112, 175, 64, 12, 151, 191, 44, 231, 235, 52, 204, 173, 211, 77, 12, 20, 100, 7, 233, 30, 149, 97, 113, 201, 108, 90, 144, 13, 217, 236, 75, 243, 227, 36, 167, 116, 8, 44, 155, 80, 84, 165, 56, 28, 68, 182, 117, 125, 203, 113, 93, 140, 6, 202, 217, 56, 215, 198, 250, 126, 72, 91, 182, 97, 80, 143, 24, 231, 116, 155, 12, 195, 203, 23, 167, 136, 175, 42, 230, 240, 68, 224, 197, 251, 118, 58, 79, 172, 76, 52, 109, 234, 181, 203, 40, 214, 195, 255, 131, 84];
     #[rustfmt::skip]
     pub const OCV_CLAHE_U8_32X32_CLIP40_0_TILES8X8: [u8; 1024] = [16, 64, 191, 104, 104, 195, 80, 40, 72, 195, 112, 124, 215, 108, 80, 136, 8, 215, 239, 72, 215, 183, 255, 128, 80, 108, 223, 116, 80, 143, 16, 223, 128, 191, 48, 219, 223, 24, 207, 151, 191, 48, 239, 251, 48, 235, 191, 255, 128, 80, 112, 167, 80, 52, 112, 243, 183, 227, 48, 239, 199, 255, 128, 80, 239, 48, 159, 72, 72, 136, 32, 255, 40, 159, 80, 92, 159, 64, 32, 104, 247, 179, 207, 28, 175, 147, 223, 96, 32, 60, 159, 72, 40, 116, 239, 191, 104, 151, 251, 185, 189, 243, 143, 111, 151, 9, 207, 213, 20, 185, 155, 218, 88, 32, 52, 137, 34, 13, 72, 193, 138, 165, 12, 178, 159, 218, 100, 52, 207, 247, 112, 30, 28, 108, 247, 221, 255, 114, 48, 54, 144, 40, 16, 66, 187, 134, 144, 237, 132, 114, 167, 46, 251, 16, 128, 24, 8, 72, 207, 167, 56, 112, 223, 141, 143, 205, 120, 76, 116, 232, 171, 182, 249, 171, 135, 185, 46, 242, 255, 78, 243, 225, 32, 156, 102, 133, 219, 148, 126, 190, 72, 24, 159, 223, 80, 247, 247, 56, 207, 179, 223, 92, 16, 32, 104, 12, 239, 40, 167, 84, 96, 179, 80, 60, 143, 12, 199, 223, 64, 243, 223, 56, 191, 143, 24, 72, 171, 106, 110, 163, 64, 35, 80, 196, 143, 151, 215, 128, 100, 152, 12, 201, 211, 48, 205, 190, 255, 120, 62, 88, 187, 105, 92, 156, 44, 251, 128, 167, 32, 205, 203, 28, 167, 145, 183, 46, 239, 245, 80, 231, 207, 253, 116, 58, 64, 161, 60, 46, 104, 237, 187, 207, 64, 215, 199, 8, 143, 104, 231, 32, 143, 62, 64, 126, 40, 255, 44, 164, 108, 117, 181, 102, 64, 116, 233, 176, 191, 16, 183, 167, 231, 103, 50, 84, 171, 95, 66, 125, 255, 207, 80, 143, 255, 167, 167, 231, 128, 104, 151, 24, 207, 219, 32, 191, 159, 223, 104, 28, 48, 132, 32, 12, 96, 223, 159, 187, 32, 199, 167, 243, 112, 64, 203, 251, 96, 30, 34, 88, 243, 215, 6, 123, 72, 79, 141, 53, 24, 83, 203, 143, 159, 251, 153, 138, 203, 68, 10, 36, 135, 47, 28, 87, 223, 175, 56, 96, 215, 133, 132, 211, 96, 72, 108, 223, 159, 167, 4, 157, 136, 185, 52, 253, 8, 106, 4, 245, 48, 177, 124, 139, 247, 143, 128, 191, 72, 32, 163, 219, 76, 249, 251, 58, 227, 182, 221, 82, 20, 34, 104, 29, 251, 50, 169, 115, 131, 211, 124, 108, 171, 35, 229, 255, 80, 9, 241, 51, 187, 139, 16, 80, 191, 104, 104, 167, 64, 32, 72, 191, 112, 132, 207, 120, 96, 159, 40, 219, 239, 68, 223, 203, 32, 147, 72, 88, 175, 100, 80, 167, 48, 255, 135, 183, 28, 219, 225, 26, 183, 149, 189, 46, 243, 255, 68, 239, 215, 19, 140, 80, 96, 186, 88, 72, 135, 249, 185, 205, 44, 217, 205, 16, 159, 112, 239, 24, 143, 66, 68, 151, 40, 12, 44, 155, 88, 98, 191, 92, 72, 122, 243, 189, 199, 40, 191, 175, 231, 106, 52, 68, 175, 74, 60, 126, 8, 223, 88, 143, 255, 179, 187, 255, 175, 128, 165, 24, 215, 228, 42, 221, 187, 241, 106, 51, 68, 144, 54, 35, 96, 220, 165, 197, 28, 209, 183, 245, 124, 76, 191, 255, 112, 32, 40, 112, 16, 239, 24, 143, 64, 80, 151, 60, 32, 96, 231, 155, 175, 255, 151, 128, 207, 80, 16, 44, 143, 60, 32, 112, 239, 191, 60, 108, 207, 148, 159, 220, 128, 95, 136, 248, 191, 200, 10, 178, 151, 208, 72, 10, 24, 113, 12, 249, 56, 178, 124, 152, 255, 168, 151, 212, 96, 48, 167, 207, 72, 251, 255, 86, 231, 205, 239, 98, 32, 40, 132, 30, 8, 54, 171, 114, 120, 215, 112, 96, 151, 32, 239, 6, 120, 16, 255, 64, 199, 159, 20, 76, 187, 111, 118, 184, 104, 60, 100, 216, 155, 167, 235, 158, 124, 171, 30, 224, 235, 59, 225, 208, 16, 143, 92, 126, 215, 142, 118, 180, 60, 12, 128, 191, 48, 219, 223, 36, 191, 163, 207, 76, 255, 16, 88, 251, 223, 24, 152, 68, 80, 163, 64, 44, 128, 255, 191, 219, 64, 239, 215, 44, 175, 128, 247, 40, 139, 79, 88, 146, 52, 21, 64, 178, 124, 133, 199, 114, 88, 140, 255, 189, 199, 36, 193, 178, 243, 109, 52, 79, 179, 95, 80, 142, 28, 235, 96, 136, 255, 179, 183, 14, 159, 134, 167, 26, 215, 225, 64, 219, 199, 245, 108, 50, 56, 153, 52, 38, 96, 227, 175, 193, 48, 199, 183, 247, 128, 88, 199, 255, 112, 37, 46, 115, 36, 245, 28, 142, 80, 95, 165, 92, 60, 112, 229, 172, 187, 12, 179, 163, 227, 94, 36, 65, 147, 73, 46, 107, 239, 191, 48, 112, 223, 143, 151, 223, 128, 96, 136, 255, 175, 195, 16, 183, 159, 223, 104, 28, 48, 132, 32, 12, 96, 215, 144, 163, 255, 171, 143, 223, 96, 48, 179, 227, 72, 12, 22, 82, 243, 209, 249, 106, 48, 59, 126, 41, 16, 76, 197, 138, 155, 246, 147, 131, 195, 55, 247, 13, 108, 22, 6, 68, 207, 159, 40, 80, 199, 122, 124, 207, 96, 68, 100, 211, 143, 151, 243, 141, 120, 171, 40, 243, 255, 96, 247, 231, 32, 159, 104, 118, 223, 122, 108, 173, 56, 16, 155, 211, 68, 243, 247, 56, 227, 180, 217, 76, 12, 22, 88, 9, 227, 29, 151, 100, 120, 196, 106, 87, 147, 12, 207, 234, 60, 245, 223, 34, 171, 124, 16, 80, 191, 104, 104, 167, 64, 32, 72, 191, 112, 124, 191, 96, 64, 132, 16, 199, 223, 48, 199, 175, 255, 120, 48, 68, 159, 84, 64, 151, 32, 239, 143, 191, 32, 227, 231, 20, 175, 139, 183, 44, 239, 247, 48, 211, 175, 251, 120, 56, 80, 171, 64, 44, 112, 223, 151, 175, 16, 195, 183, 255, 143, 96];
+    #[rustfmt::skip]
+    pub const OCV_CLAHE_U8_3X2_CLIP0_0_TILES8X8: [u8; 6] = [255, 255, 255, 255, 255, 64];
     #[rustfmt::skip]
     pub const OCV_CORNERS_EIGEN_VALS_VECS_F32_B3_K3: [f32; 1536] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 555.55566, 0.0, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 3238.0151, 95.3183, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 7402.5317, 375.24713, 0.16018224, 0.9870875, 0.9870875, -0.16018224, 11451.043, 215.6255, 0.074376225, 0.99723023, 0.99723023, -0.074376225, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 11451.043, 215.6255, -0.074376225, 0.99723023, -0.99723023, -0.074376225, 7402.5317, 375.24713, -0.16018224, 0.9870875, -0.9870875, -0.16018224, 3238.0151, 95.3183, -0.38268346, 0.9238795, -0.9238795, -0.38268346, 555.55566, 0.0, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3238.0156, 95.31828, 0.9238795, 0.38268343, 0.38268343, -0.9238795, 10000.001, 1111.1113, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 16285.3955, 3714.6074, 0.38268343, 0.9238795, 0.9238795, -0.38268343, 23318.707, 2236.8528, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23318.707, 2236.8528, -0.16018222, 0.9870875, -0.9870875, -0.16018222, 16285.3955, 3714.6074, -0.38268343, 0.9238795, -0.9238795, -0.38268343, 10000.001, 1111.1113, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 3238.0156, 95.31828, -0.9238795, 0.38268343, -0.38268343, -0.9238795, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7402.532, 375.24713, 0.9870874, 0.16018224, 0.16018224, -0.9870874, 16285.396, 3714.6067, 0.92387956, 0.3826834, 0.3826834, -0.92387956, 18888.893, 10000.002, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 23461.973, 6538.0312, 0.20106585, 0.9795777, 0.9795777, -0.20106585, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23461.973, 6538.0312, -0.20106585, 0.9795777, -0.9795777, -0.20106585, 18888.893, 10000.002, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 16285.396, 3714.6067, -0.92387956, 0.3826834, -0.3826834, -0.92387956, 7402.532, 375.24713, -0.9870874, 0.16018224, -0.16018224, -0.9870874, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11451.043, 215.62549, 0.99723023, 0.074376225, 0.074376225, -0.99723023, 23318.707, 2236.8523, 0.9870875, 0.16018224, 0.16018224, -0.9870875, 23461.975, 6538.031, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 13888.891, 8888.891, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13888.891, 8888.891, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 23461.975, 6538.031, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 23318.707, 2236.8523, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 11451.043, 215.62549, -0.99723023, 0.074376225, -0.074376225, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11451.043, 215.62549, -0.99723023, 0.074376225, -0.074376225, -0.99723023, 23318.707, 2236.8523, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 23461.975, 6538.031, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 13888.891, 8888.891, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13888.891, 8888.891, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 23461.975, 6538.031, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 23318.707, 2236.8523, 0.9870875, 0.16018224, 0.16018224, -0.9870875, 11451.043, 215.62549, 0.99723023, 0.074376225, 0.074376225, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7402.532, 375.24713, -0.9870874, 0.16018224, -0.16018224, -0.9870874, 16285.396, 3714.6067, -0.92387956, 0.3826834, -0.3826834, -0.92387956, 18888.893, 10000.002, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 23461.973, 6538.0312, -0.20106585, 0.9795777, -0.9795777, -0.20106585, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23461.973, 6538.0312, 0.20106585, 0.9795777, 0.9795777, -0.20106585, 18888.893, 10000.002, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 16285.396, 3714.6067, 0.92387956, 0.3826834, 0.3826834, -0.92387956, 7402.532, 375.24713, 0.9870874, 0.16018224, 0.16018224, -0.9870874, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3238.0156, 95.31828, -0.9238795, 0.38268343, -0.38268343, -0.9238795, 10000.001, 1111.1113, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 16285.3955, 3714.6074, -0.38268343, 0.9238795, -0.9238795, -0.38268343, 23318.707, 2236.8528, -0.16018222, 0.9870875, -0.9870875, -0.16018222, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23318.707, 2236.8528, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 16285.3955, 3714.6074, 0.38268343, 0.9238795, 0.9238795, -0.38268343, 10000.001, 1111.1113, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 3238.0156, 95.31828, 0.9238795, 0.38268343, 0.38268343, -0.9238795, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 555.55566, 0.0, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 3238.0151, 95.3183, -0.38268346, 0.9238795, -0.9238795, -0.38268346, 7402.5317, 375.24713, -0.16018224, 0.9870875, -0.9870875, -0.16018224, 11451.043, 215.6255, -0.074376225, 0.99723023, -0.99723023, -0.074376225, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 11451.043, 215.6255, 0.074376225, 0.99723023, 0.99723023, -0.074376225, 7402.5317, 375.24713, 0.16018224, 0.9870875, 0.9870875, -0.16018224, 3238.0151, 95.3183, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 555.55566, 0.0, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     #[rustfmt::skip]
@@ -4239,6 +4890,8 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_SHIFT_NEAREST_CONSTANT: [u8; 64] = [0, 0, 194, 194, 132, 132, 70, 70, 3, 3, 197, 197, 135, 135, 73, 73, 6, 6, 200, 200, 138, 138, 76, 76, 9, 9, 203, 203, 141, 141, 79, 79, 12, 12, 206, 206, 144, 144, 82, 82, 15, 15, 209, 209, 147, 147, 85, 85, 18, 18, 212, 212, 150, 150, 88, 88, 21, 21, 215, 215, 153, 153, 91, 91];
     #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_WIDE_NEAREST_CONSTANT_ROWS_0_1: [u8; 380] = [14, 28, 28, 42, 42, 56, 56, 70, 70, 84, 84, 98, 105, 112, 112, 126, 126, 140, 140, 154, 154, 168, 168, 182, 189, 196, 196, 210, 217, 224, 224, 238, 238, 1, 1, 15, 15, 29, 36, 43, 43, 57, 57, 71, 71, 85, 92, 99, 106, 113, 113, 127, 127, 141, 141, 155, 162, 169, 176, 183, 183, 197, 197, 211, 211, 225, 225, 239, 239, 2, 2, 16, 16, 30, 30, 44, 44, 58, 58, 72, 72, 86, 93, 100, 100, 114, 121, 128, 128, 142, 142, 156, 163, 170, 170, 184, 191, 198, 198, 212, 212, 226, 233, 240, 240, 3, 10, 17, 17, 31, 31, 45, 52, 59, 59, 73, 80, 87, 87, 101, 101, 115, 122, 129, 129, 143, 143, 157, 157, 171, 171, 185, 185, 199, 199, 213, 213, 227, 227, 241, 241, 4, 4, 18, 18, 32, 32, 46, 46, 60, 60, 74, 74, 88, 88, 102, 102, 116, 116, 130, 130, 144, 151, 158, 165, 172, 172, 186, 186, 200, 200, 214, 221, 228, 235, 242, 242, 5, 5, 19, 19, 33, 40, 47, 54, 61, 61, 75, 75, 89, 51, 58, 65, 72, 79, 86, 93, 100, 107, 114, 121, 128, 135, 142, 149, 156, 163, 170, 177, 184, 191, 198, 205, 212, 219, 226, 233, 240, 247, 3, 10, 17, 24, 31, 38, 45, 52, 59, 66, 73, 80, 87, 94, 101, 108, 115, 122, 129, 136, 143, 150, 157, 164, 171, 178, 185, 192, 199, 206, 213, 220, 227, 234, 241, 248, 4, 11, 18, 25, 32, 39, 46, 53, 60, 67, 74, 81, 88, 95, 102, 109, 116, 123, 130, 137, 144, 151, 158, 165, 172, 179, 186, 193, 200, 207, 214, 221, 228, 235, 242, 249, 5, 12, 19, 26, 33, 40, 47, 54, 61, 68, 75, 82, 89, 96, 103, 110, 117, 124, 131, 138, 145, 152, 159, 166, 173, 180, 187, 194, 201, 208, 215, 222, 229, 236, 243, 250, 6, 13, 20, 27, 34, 41, 48, 55, 62, 69, 76, 83, 90, 97, 104, 111, 118, 125, 132, 139, 146, 153, 160, 167, 174, 181, 188, 195, 202, 209, 216, 223, 230, 237, 244, 0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119];
+    #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_CONSTANT_9: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -4390,11 +5043,51 @@ mod ocv_deriv_precision {
     pub const LAPLACIAN_F32_SADDLE_K7_D1: [f32; 288] = [-1.5099494e+08, -5.033165e+07, 1.006633e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.5099494e+08, 1.048576e+08, -3.3554432e+07, -1.2582912e+08, -2.013266e+08, -1.006633e+08, 5.033165e+07, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 1.006633e+08, 5.452595e+07, -8.388608e+07, -1.7616077e+08, -2.7682406e+08, -1.7616077e+08, -2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, 2.5165824e+07, -2.097152e+07, -1.5938355e+08, -2.5165824e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -3.019899e+08, -2.013266e+08, -5.033165e+07, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -4.6137344e+07, -1.8454938e+08, -2.7682406e+08, -2.8101837e+08, -1.8035507e+08, -2.9360128e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, 2.097152e+07, -2.5165824e+07, -1.6357786e+08, -2.5585254e+08, -2.181038e+08, -1.1744051e+08, 3.3554432e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 8.388608e+07, 3.7748736e+07, -1.006633e+08, -1.9293798e+08, -1.7616077e+08, -7.549747e+07, 7.549747e+07, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 1.2582912e+08, 7.969178e+07, -5.8720256e+07, -1.5099494e+08];
     #[rustfmt::skip]
     pub const LAPLACIAN_I16_K7_S0_003_D3_5: [i16; 240] = [5370, 6599, 4357, -2761, -4220, 464, 3306, 1540, -2684, 464, 8528, 6455, 1309, 1079, 234, 2461, 3767, -2915, -8982, -8905, -7600, -8804, -8358, -6668, 3911, 5764, 4616, -1686, -3068, 925, 3229, 1232, -3222, -457, 6916, 3844, -1993, -1379, -1225, 925, 4919, 3383, -1072, -2300, -304, -78, -1916, -2675, 1477, 2274, 1048, -2147, -1417, 1770, 3114, 772, -4028, -2070, 4189, 618, -4796, -1763, -265, -1379, 2423, 6992, 6186, 3536, 4880, 7446, 5528, 3100, -2224, -3990, -5795, -3836, 4, 2461, 3076, 618, -4297, -3068, 3076, 2461, -150, 2461, 1540, -4144, -4451, 4, 1232, -1532, -2300, 1271, 3076, 2384, -3990, -6755, -7523, -2300, 1847, 2922, 3076, 618, -4297, -3683, 2461, 5072, 4304, 2922, -764, -4451, -4604, -2300, -611, -1686, -2300, -73, -611, -2608, -534, -3836, -4950, 4, 2922, 3076, 2922, 4, -5372, -5372, 4, 2768, 1232, -2454, -3529, -304, 1079, 925, 3536, 4458, 3229, 3037, -764, -4528, 3536, -457, -2992, 772, 3076, 3076, 2461, -1225, -6140, -5526, -1840, -1225, -3222, -5987, -4758, 618, 2461, 1693, 3229, 2768, -611, -1532, -1993, -3068, 4751, 1266, -1232, 1540, 3268, 3152, 1808, -1993, -3337, 234, 119, -3683, -3030, -227, 733, 157, -1187, -1916, -1417, -764, -1801, -2792, -1528, -404, -448, -995, 114, 2922, 3844, 3383, 1079, -3068, -1072, 5226, 1079, -7369, -3990, 5840, 9680, 4304, -4297, -8291, -5219, 1386, 3383, 1045, 1616, 3220, -5286, -3673, 373, 3690, 4228, 3536, 695, -3990, -1302, 5687, 80, -10134, -6217, 6301, 12983, 7376, -4988, -11516, -6371, 3383, 5456, 2092, 2989, 5063];
-    /// ksize 3 (OpenCV's filter2D path), scale 0.3, delta 0.5.
+    /// ksize 1 and 3 (OpenCV's filter2D path, dispatch off), 10x24 wide pattern, reflect-101:
+    /// (ksize, scale, delta, output).
     #[rustfmt::skip]
-    pub const LAPLACIAN_U8_K3_S0_3_D0_5: [u8; 240] = [255, 56, 63, 70, 77, 84, 92, 255, 106, 0, 0, 0, 0, 142, 0, 157, 164, 0, 0, 185, 0, 0, 0, 116, 0, 0, 89, 0, 0, 89, 0, 0, 0, 89, 255, 255, 89, 255, 0, 89, 0, 0, 0, 0, 0, 89, 0, 255, 0, 243, 89, 243, 89, 89, 89, 255, 89, 0, 0, 0, 0, 0, 0, 0, 89, 255, 243, 89, 243, 243, 89, 0, 111, 89, 0, 0, 0, 89, 0, 0, 0, 89, 255, 243, 89, 243, 255, 89, 0, 0, 0, 89, 0, 0, 243, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 89, 89, 0, 0, 0, 0, 0, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 255, 89, 89, 89, 243, 89, 243, 0, 243, 89, 243, 243, 89, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 0, 0, 0, 89, 0, 0, 89, 0, 0, 0, 89, 0, 0, 243, 0, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 243, 89, 0, 0, 0, 0, 89, 255, 89, 0, 0, 0, 0, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 255, 0, 0, 89, 255, 243, 89, 0, 0, 0, 89, 243, 243, 89, 248, 0, 123, 0, 0, 0, 94, 0, 0, 0, 65, 58, 51, 0, 0, 0, 255, 15, 255, 0, 255, 0, 0, 0, 0];
+    pub const LAPLACIAN_K1_K3_U8: [(i32, f64, f64, [u8; 240]); 6] = [
+        (1, 0.3, 0.5, [89, 91, 0, 95, 96, 0, 100, 102, 104, 0, 0, 0, 0, 0, 115, 0, 195, 0, 0, 200, 0, 0, 0, 31, 24, 0, 176, 0, 0, 176, 0, 0, 0, 100, 100, 100, 23, 176, 0, 176, 0, 23, 23, 0, 23, 23, 0, 152, 0, 176, 0, 100, 100, 0, 100, 100, 100, 0, 0, 0, 0, 0, 23, 0, 100, 100, 100, 0, 100, 100, 23, 0, 105, 23, 0, 0, 0, 176, 0, 0, 0, 100, 100, 100, 0, 100, 100, 100, 0, 0, 0, 176, 0, 0, 176, 0, 0, 0, 100, 100, 100, 0, 100, 100, 100, 0, 0, 0, 176, 0, 0, 0, 23, 100, 23, 0, 23, 23, 0, 146, 108, 100, 0, 0, 0, 176, 0, 0, 0, 100, 100, 100, 0, 100, 100, 0, 176, 0, 176, 0, 100, 100, 23, 0, 0, 0, 100, 100, 100, 0, 100, 100, 100, 0, 0, 0, 176, 0, 0, 176, 0, 23, 0, 176, 0, 0, 176, 0, 112, 100, 0, 0, 0, 176, 0, 0, 0, 23, 100, 100, 0, 23, 23, 0, 100, 100, 100, 0, 23, 23, 0, 64, 37, 0, 100, 100, 100, 0, 100, 100, 23, 176, 0, 0, 100, 100, 100, 23, 0, 0, 0, 23, 100, 100, 0, 139, 0, 185, 0, 0, 0, 178, 0, 0, 0, 0, 92, 90, 0, 0, 0, 160, 4, 79, 0, 152, 0, 0, 147, 0]),
+        (1, 0.7, 0.0, [207, 211, 0, 220, 224, 0, 232, 237, 241, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 0, 71, 56, 0, 255, 0, 0, 255, 0, 0, 0, 231, 231, 231, 52, 255, 0, 255, 0, 52, 52, 0, 52, 52, 0, 255, 0, 255, 0, 231, 231, 0, 231, 231, 231, 0, 0, 0, 0, 0, 52, 0, 231, 231, 231, 0, 231, 231, 52, 0, 244, 52, 0, 0, 0, 255, 0, 0, 0, 231, 231, 231, 0, 231, 231, 231, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 231, 231, 231, 0, 231, 231, 231, 0, 0, 0, 255, 0, 0, 0, 52, 231, 52, 0, 52, 52, 0, 255, 252, 231, 0, 0, 0, 255, 0, 0, 0, 231, 231, 231, 0, 231, 231, 0, 255, 0, 255, 0, 231, 231, 52, 0, 0, 0, 231, 231, 231, 0, 231, 231, 231, 0, 0, 0, 255, 0, 0, 255, 0, 52, 0, 255, 0, 0, 255, 0, 255, 231, 0, 0, 0, 255, 0, 0, 0, 52, 231, 231, 0, 52, 52, 0, 231, 231, 231, 0, 52, 52, 0, 148, 85, 0, 231, 231, 231, 0, 231, 231, 52, 255, 0, 0, 231, 231, 231, 52, 0, 0, 0, 52, 231, 231, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 213, 209, 0, 0, 0, 255, 8, 183, 0, 255, 0, 0, 255, 0]),
+        (1, 1.0, 0.5, [255, 255, 0, 255, 255, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 0, 102, 80, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 74, 255, 0, 255, 0, 74, 74, 0, 74, 74, 0, 255, 0, 255, 0, 255, 255, 0, 255, 255, 255, 0, 0, 0, 0, 0, 74, 0, 255, 255, 255, 0, 255, 255, 74, 0, 255, 74, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 74, 255, 74, 0, 74, 74, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 255, 0, 255, 0, 255, 0, 255, 255, 74, 0, 0, 0, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 74, 0, 255, 0, 0, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 74, 255, 255, 0, 74, 74, 0, 255, 255, 255, 0, 74, 74, 0, 212, 122, 0, 255, 255, 255, 0, 255, 255, 74, 255, 0, 0, 255, 255, 255, 74, 0, 0, 0, 74, 255, 255, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 12, 255, 0, 255, 0, 0, 255, 0]),
+        (3, 0.3, 0.5, [255, 56, 63, 70, 77, 84, 92, 255, 106, 0, 0, 0, 0, 142, 0, 156, 164, 0, 0, 185, 0, 0, 0, 116, 0, 0, 89, 0, 0, 89, 0, 0, 0, 89, 255, 255, 89, 255, 0, 89, 0, 0, 0, 0, 0, 89, 0, 255, 0, 243, 89, 243, 89, 89, 89, 255, 89, 0, 0, 0, 0, 0, 0, 0, 89, 255, 243, 89, 243, 243, 89, 0, 111, 89, 0, 0, 0, 89, 0, 0, 0, 89, 255, 243, 89, 243, 255, 89, 0, 0, 0, 89, 0, 0, 243, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 89, 89, 0, 0, 0, 0, 0, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 255, 89, 89, 89, 243, 89, 243, 0, 243, 89, 243, 243, 89, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 0, 0, 0, 89, 0, 0, 89, 0, 0, 0, 89, 0, 0, 243, 0, 255, 89, 0, 0, 0, 89, 0, 0, 0, 89, 243, 89, 0, 0, 0, 0, 89, 255, 89, 0, 0, 0, 0, 0, 0, 0, 89, 255, 89, 89, 89, 255, 89, 255, 0, 0, 89, 255, 243, 89, 0, 0, 0, 89, 243, 243, 89, 248, 0, 123, 0, 0, 0, 94, 0, 0, 0, 65, 58, 51, 0, 0, 0, 255, 15, 255, 0, 255, 0, 0, 0, 0]),
+        (3, 0.7, 0.0, [255, 129, 146, 162, 179, 196, 213, 255, 246, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 207, 0, 0, 207, 0, 0, 0, 207, 255, 255, 207, 255, 0, 207, 0, 0, 0, 0, 0, 207, 0, 255, 0, 255, 207, 255, 207, 207, 207, 255, 207, 0, 0, 0, 0, 0, 0, 0, 207, 255, 255, 207, 255, 255, 207, 0, 255, 207, 0, 0, 0, 207, 0, 0, 0, 207, 255, 255, 207, 255, 255, 207, 0, 0, 0, 207, 0, 0, 255, 0, 0, 0, 207, 255, 207, 207, 207, 255, 207, 0, 0, 0, 207, 0, 0, 0, 207, 207, 207, 0, 0, 0, 0, 0, 255, 207, 0, 0, 0, 207, 0, 0, 0, 207, 255, 207, 207, 207, 255, 207, 255, 0, 255, 207, 255, 255, 207, 0, 0, 0, 207, 255, 207, 207, 207, 255, 207, 0, 0, 0, 207, 0, 0, 207, 0, 0, 0, 207, 0, 0, 255, 0, 255, 207, 0, 0, 0, 207, 0, 0, 0, 207, 255, 207, 0, 0, 0, 0, 207, 255, 207, 0, 0, 0, 0, 0, 0, 0, 207, 255, 207, 207, 207, 255, 207, 255, 0, 0, 207, 255, 255, 207, 0, 0, 0, 207, 255, 255, 207, 255, 0, 255, 0, 0, 0, 218, 0, 0, 0, 151, 134, 118, 0, 0, 0, 255, 34, 255, 0, 255, 0, 0, 0, 0]),
+        (3, 1.0, 0.5, [255, 184, 208, 232, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 216, 192, 168, 0, 0, 0, 255, 48, 255, 0, 255, 0, 0, 0, 0]),
+    ];
+    /// As above.
     #[rustfmt::skip]
-    pub const LAPLACIAN_F32_K3_S0_3_D0_5: [f32; 240] = [362.90002, 55.70001, 62.900013, 70.100006, 77.3, 84.5, 91.700005, 406.1, 106.100006, -193.90001, -186.7, -179.5, -479.50003, 142.1, -157.9, 156.50002, 163.70001, -136.3, -129.10002, 185.3, -114.700005, -107.50001, -407.5, 115.70001, -210.70003, -64.29999, 89.3, -217.90002, -217.90001, 89.3, -217.90001, -217.90001, -217.90002, 89.30001, 396.50003, 396.5, 89.30001, 396.5, -217.89998, 89.3, -64.3, -64.3, -64.3, -217.90001, -64.3, 89.3, -64.3, 298.1, -203.50002, 242.90001, 89.30002, 242.90001, 89.30001, 89.3, 89.3, 396.50003, 89.3, -217.90002, -217.90001, -217.90001, -525.10004, -64.3, -217.89998, -64.29999, 89.30001, 396.5, 242.90001, 89.3, 242.90001, 242.90001, 89.3, -323.49997, 110.90001, 89.30001, -371.5, -217.90001, -217.90001, 89.3, -217.9, -217.90001, -217.9, 89.3, 396.5, 242.90001, 89.30001, 242.90002, 396.50003, 89.30001, -217.90001, -217.90001, -217.9, 89.3, -217.90001, -217.90001, 242.90001, -23.499989, -189.1, -217.90002, 89.30001, 396.50003, 89.30001, 89.299995, 89.3, 396.50003, 89.3, -217.90001, -217.90004, -217.90002, 89.3, -217.90002, -217.9, -371.5, 89.3, 89.299995, 89.3, -217.90001, -64.299995, -64.30001, -64.3, -30.70001, 432.50003, 89.30001, -217.90001, -217.90001, -217.90002, 89.299995, -217.90002, -217.90002, -217.90002, 89.299995, 396.50003, 89.3, 89.3, 89.3, 242.90001, 89.299995, 242.9, -217.90001, 242.90001, 89.299995, 242.90001, 242.90001, 89.3, -345.1, -174.70001, -217.90001, 89.30001, 396.50003, 89.30001, 89.299995, 89.3, 396.5, 89.299995, -217.89998, -217.90001, -217.90001, 89.3, -217.9, -217.90002, 89.3, -64.30001, -217.90001, -64.299995, 89.3, -217.90001, -217.90001, 242.90001, -45.100006, 446.9, 89.3, -217.90001, -217.90002, -217.90002, 89.3, -217.90001, -217.9, -371.50003, 89.30001, 242.90001, 89.299995, -64.30001, -64.299995, -64.299995, -64.3, 89.30001, 396.50003, 89.299995, -64.30001, -64.30001, -64.30001, -217.9, -52.300003, -160.30002, -64.299995, 89.3, 396.50003, 89.3, 89.29999, 89.3, 396.50003, 89.299995, 396.50003, -217.9, -217.9, 89.30001, 396.5, 242.90002, 89.30001, -371.5, -217.9, -371.50003, 89.299995, 242.90001, 242.9, 89.30001, 247.7, -119.5, 122.9, -191.49998, -198.70001, -205.90002, 94.1, -220.3, -227.50003, -541.9, 65.299995, 58.100002, 50.90001, -263.5, -270.70004, -277.90002, 329.30002, 14.900011, 314.9, 0.5000087, 300.50003, -321.10004, -328.30002, -28.300001, -184.3];
+    pub const LAPLACIAN_K1_K3_I16: [(i32, f64, f64, [i16; 240]); 6] = [
+        (1, 0.3, 0.5, [8881, 9060, -13800, 9420, 9600, -13260, 9960, 10140, 10320, -12540, -4680, -4500, -12000, -4140, 11400, -11460, 19440, -11100, -10920, 19980, -10560, -2699, -10200, 3061, 2400, -13140, 17580, -13140, -13140, 17580, -13140, -5460, -13140, 9900, 9901, 9901, 2220, 17581, -20820, 17580, -13140, 2220, 2220, -13140, 2220, 2220, -5460, 15120, -20460, 17580, -5460, 9900, 9900, -13140, 9901, 9900, 9900, -13140, -5460, -5460, -13140, -5460, 2221, -13140, 9900, 9901, 9900, -5460, 9900, 9900, 2220, -15780, 10440, 2221, -13140, -5460, -13140, 17580, -13140, -5460, -13140, 9900, 9900, 9900, -5460, 9900, 9900, 9900, -13140, -5460, -13140, 17580, -13140, -13140, 17581, -8280, -4740, -13140, 9901, 9900, 9901, -13140, 9901, 9900, 9900, -13140, -5460, -13140, 17580, -13140, -5460, -13140, 2220, 9900, 2220, -13140, 2220, 2220, -13140, 14580, 10800, 9900, -13140, -5460, -13140, 17580, -13140, -5460, -13140, 9900, 9900, 9900, -13140, 9900, 9900, -5460, 17580, -20820, 17581, -5460, 9900, 9900, 2221, -16320, -4380, -13140, 9900, 9900, 9900, -13140, 9900, 9900, 9901, -13140, -5460, -13140, 17580, -13140, -13140, 17580, -13140, 2221, -13140, 17580, -13140, -13140, 17580, -8820, 11161, 9900, -13140, -5460, -13140, 17581, -13140, -5460, -13140, 2221, 9900, 9900, -13140, 2220, 2220, -13140, 9900, 9900, 9901, -13140, 2220, 2220, -13140, 6360, 3661, -13140, 9900, 9901, 9900, -13140, 9900, 9901, 2220, 17580, -13140, -13140, 9900, 9900, 9900, 2220, -13140, -5460, -13140, 2220, 9900, 9900, -5460, 13860, -18180, 18420, -12480, -4980, -12840, 17700, -13200, -5700, -13560, -6060, 9120, 8941, -14280, -6780, -14640, 15901, 360, 7860, 1, 15180, -15720, -15900, 14640, -20160]),
+        (1, 0.7, 0.0, [20720, 21140, -32200, 21980, 22400, -30940, 23240, 23660, 24080, -29260, -10920, -10500, -28000, -9660, 26600, -26740, 32767, -25900, -25480, 32767, -24640, -6300, -23800, 7140, 5600, -30660, 32767, -30660, -30660, 32767, -30660, -12740, -30660, 23100, 23100, 23100, 5180, 32767, -32768, 32767, -30660, 5180, 5180, -30660, 5180, 5180, -12740, 32767, -32768, 32767, -12740, 23100, 23100, -30660, 23100, 23100, 23100, -30660, -12740, -12740, -30660, -12740, 5180, -30660, 23100, 23100, 23100, -12740, 23100, 23100, 5180, -32768, 24360, 5180, -30660, -12740, -30660, 32767, -30660, -12740, -30660, 23100, 23100, 23100, -12740, 23100, 23100, 23100, -30660, -12740, -30660, 32767, -30660, -30660, 32767, -19320, -11060, -30660, 23100, 23100, 23100, -30660, 23100, 23100, 23100, -30660, -12740, -30660, 32767, -30660, -12740, -30660, 5180, 23100, 5180, -30660, 5180, 5180, -30660, 32767, 25200, 23100, -30660, -12740, -30660, 32767, -30660, -12740, -30660, 23100, 23100, 23100, -30660, 23100, 23100, -12740, 32767, -32768, 32767, -12740, 23100, 23100, 5180, -32768, -10220, -30660, 23100, 23100, 23100, -30660, 23100, 23100, 23100, -30660, -12740, -30660, 32767, -30660, -30660, 32767, -30660, 5180, -30660, 32767, -30660, -30660, 32767, -20580, 26040, 23100, -30660, -12740, -30660, 32767, -30660, -12740, -30660, 5180, 23100, 23100, -30660, 5180, 5180, -30660, 23100, 23100, 23100, -30660, 5180, 5180, -30660, 14840, 8540, -30660, 23100, 23100, 23100, -30660, 23100, 23100, 5180, 32767, -30660, -30660, 23100, 23100, 23100, 5180, -30660, -12740, -30660, 5180, 23100, 23100, -12740, 32340, -32768, 32767, -29120, -11620, -29960, 32767, -30800, -13300, -31640, -14140, 21280, 20860, -32768, -15820, -32768, 32767, 840, 18340, 0, 32767, -32768, -32768, 32767, -32768]),
+        (1, 1.0, 0.5, [29600, 30200, -32768, 31400, 32000, -32768, 32767, 32767, 32767, -32768, -15600, -15000, -32768, -13800, 32767, -32768, 32767, -32768, -32768, 32767, -32768, -9000, -32768, 10200, 8000, -32768, 32767, -32768, -32768, 32767, -32768, -18200, -32768, 32767, 32767, 32767, 7400, 32767, -32768, 32767, -32768, 7400, 7400, -32768, 7400, 7400, -18200, 32767, -32768, 32767, -18200, 32767, 32767, -32768, 32767, 32767, 32767, -32768, -18200, -18200, -32768, -18200, 7400, -32768, 32767, 32767, 32767, -18200, 32767, 32767, 7400, -32768, 32767, 7400, -32768, -18200, -32768, 32767, -32768, -18200, -32768, 32767, 32767, 32767, -18200, 32767, 32767, 32767, -32768, -18200, -32768, 32767, -32768, -32768, 32767, -27600, -15800, -32768, 32767, 32767, 32767, -32768, 32767, 32767, 32767, -32768, -18200, -32768, 32767, -32768, -18200, -32768, 7400, 32767, 7400, -32768, 7400, 7400, -32768, 32767, 32767, 32767, -32768, -18200, -32768, 32767, -32768, -18200, -32768, 32767, 32767, 32767, -32768, 32767, 32767, -18200, 32767, -32768, 32767, -18200, 32767, 32767, 7400, -32768, -14600, -32768, 32767, 32767, 32767, -32768, 32767, 32767, 32767, -32768, -18200, -32768, 32767, -32768, -32768, 32767, -32768, 7400, -32768, 32767, -32768, -32768, 32767, -29400, 32767, 32767, -32768, -18200, -32768, 32767, -32768, -18200, -32768, 7400, 32767, 32767, -32768, 7400, 7400, -32768, 32767, 32767, 32767, -32768, 7400, 7400, -32768, 21200, 12200, -32768, 32767, 32767, 32767, -32768, 32767, 32767, 7400, 32767, -32768, -32768, 32767, 32767, 32767, 7400, -32768, -18200, -32768, 7400, 32767, 32767, -18200, 32767, -32768, 32767, -32768, -16600, -32768, 32767, -32768, -19000, -32768, -20200, 30400, 29800, -32768, -22600, -32768, 32767, 1200, 26200, 0, 32767, -32768, -32768, 32767, -32768]),
+        (3, 0.3, 0.5, [32767, 5520, 6240, 6960, 7680, 8400, 9121, 32767, 10561, -19440, -18720, -18000, -32768, 14160, -15840, 15600, 16321, -13680, -12960, 18480, -11520, -10800, -32768, 11520, -21120, -6480, 8881, -21840, -21840, 8880, -21840, -21840, -21840, 8881, 32767, 32767, 8880, 32767, -21840, 8880, -6480, -6480, -6480, -21840, -6480, 8880, -6480, 29760, -20400, 24241, 8880, 24240, 8880, 8880, 8881, 32767, 8880, -21840, -21840, -21840, -32768, -6480, -21840, -6480, 8881, 32767, 24240, 8880, 24240, 24240, 8880, -32400, 11040, 8880, -32768, -21840, -21840, 8880, -21840, -21840, -21840, 8880, 32767, 24240, 8880, 24240, 32767, 8880, -21840, -21840, -21840, 8880, -21840, -21840, 24241, -2399, -18960, -21840, 8880, 32767, 8881, 8880, 8881, 32767, 8880, -21840, -21840, -21840, 8880, -21840, -21840, -32768, 8880, 8880, 8881, -21840, -6480, -6480, -6480, -3120, 32767, 8880, -21840, -21840, -21840, 8880, -21840, -21840, -21840, 8880, 32767, 8880, 8880, 8881, 24240, 8881, 24240, -21840, 24241, 8880, 24240, 24240, 8880, -32768, -17520, -21840, 8880, 32767, 8880, 8881, 8881, 32767, 8880, -21840, -21840, -21840, 8881, -21840, -21840, 8880, -6480, -21840, -6480, 8880, -21840, -21840, 24240, -4560, 32767, 8881, -21840, -21840, -21840, 8881, -21840, -21840, -32768, 8880, 24240, 8880, -6479, -6480, -6479, -6479, 8880, 32767, 8880, -6479, -6480, -6480, -21840, -5280, -16080, -6480, 8881, 32767, 8880, 8880, 8881, 32767, 8880, 32767, -21840, -21840, 8880, 32767, 24240, 8880, -32768, -21840, -32768, 8880, 24240, 24240, 8880, 24720, -12000, 12240, -19200, -19920, -20640, 9361, -22080, -22800, -32768, 6480, 5760, 5040, -26400, -27120, -27840, 32767, 1440, 31441, 0, 30000, -32160, -32768, -2880, -18480]),
+        (3, 0.7, 0.0, [32767, 12880, 14560, 16240, 17920, 19600, 21280, 32767, 24640, -32768, -32768, -32768, -32768, 32767, -32768, 32767, 32767, -31920, -30240, 32767, -26880, -25200, -32768, 26880, -32768, -15120, 20720, -32768, -32768, 20720, -32768, -32768, -32768, 20720, 32767, 32767, 20720, 32767, -32768, 20720, -15120, -15120, -15120, -32768, -15120, 20720, -15120, 32767, -32768, 32767, 20720, 32767, 20720, 20720, 20720, 32767, 20720, -32768, -32768, -32768, -32768, -15120, -32768, -15120, 20720, 32767, 32767, 20720, 32767, 32767, 20720, -32768, 25760, 20720, -32768, -32768, -32768, 20720, -32768, -32768, -32768, 20720, 32767, 32767, 20720, 32767, 32767, 20720, -32768, -32768, -32768, 20720, -32768, -32768, 32767, -5600, -32768, -32768, 20720, 32767, 20720, 20720, 20720, 32767, 20720, -32768, -32768, -32768, 20720, -32768, -32768, -32768, 20720, 20720, 20720, -32768, -15120, -15120, -15120, -7280, 32767, 20720, -32768, -32768, -32768, 20720, -32768, -32768, -32768, 20720, 32767, 20720, 20720, 20720, 32767, 20720, 32767, -32768, 32767, 20720, 32767, 32767, 20720, -32768, -32768, -32768, 20720, 32767, 20720, 20720, 20720, 32767, 20720, -32768, -32768, -32768, 20720, -32768, -32768, 20720, -15120, -32768, -15120, 20720, -32768, -32768, 32767, -10640, 32767, 20720, -32768, -32768, -32768, 20720, -32768, -32768, -32768, 20720, 32767, 20720, -15120, -15120, -15120, -15120, 20720, 32767, 20720, -15120, -15120, -15120, -32768, -12320, -32768, -15120, 20720, 32767, 20720, 20720, 20720, 32767, 20720, 32767, -32768, -32768, 20720, 32767, 32767, 20720, -32768, -32768, -32768, 20720, 32767, 32767, 20720, 32767, -28000, 28560, -32768, -32768, -32768, 21840, -32768, -32768, -32768, 15120, 13440, 11760, -32768, -32768, -32768, 32767, 3360, 32767, 0, 32767, -32768, -32768, -6720, -32768]),
+        (3, 1.0, 0.5, [32767, 18400, 20800, 23200, 25600, 28000, 30400, 32767, 32767, -32768, -32768, -32768, -32768, 32767, -32768, 32767, 32767, -32768, -32768, 32767, -32768, -32768, -32768, 32767, -32768, -21600, 29600, -32768, -32768, 29600, -32768, -32768, -32768, 29600, 32767, 32767, 29600, 32767, -32768, 29600, -21600, -21600, -21600, -32768, -21600, 29600, -21600, 32767, -32768, 32767, 29600, 32767, 29600, 29600, 29600, 32767, 29600, -32768, -32768, -32768, -32768, -21600, -32768, -21600, 29600, 32767, 32767, 29600, 32767, 32767, 29600, -32768, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, -32768, 29600, 32767, 32767, 29600, 32767, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, 32767, -8000, -32768, -32768, 29600, 32767, 29600, 29600, 29600, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, -32768, 29600, 29600, 29600, -32768, -21600, -21600, -21600, -10400, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, -32768, 29600, 32767, 29600, 29600, 29600, 32767, 29600, 32767, -32768, 32767, 29600, 32767, 32767, 29600, -32768, -32768, -32768, 29600, 32767, 29600, 29600, 29600, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, 29600, -21600, -32768, -21600, 29600, -32768, -32768, 32767, -15200, 32767, 29600, -32768, -32768, -32768, 29600, -32768, -32768, -32768, 29600, 32767, 29600, -21600, -21600, -21600, -21600, 29600, 32767, 29600, -21600, -21600, -21600, -32768, -17600, -32768, -21600, 29600, 32767, 29600, 29600, 29600, 32767, 29600, 32767, -32768, -32768, 29600, 32767, 32767, 29600, -32768, -32768, -32768, 29600, 32767, 32767, 29600, 32767, -32768, 32767, -32768, -32768, -32768, 31200, -32768, -32768, -32768, 21600, 19200, 16800, -32768, -32768, -32768, 32767, 4800, 32767, 0, 32767, -32768, -32768, -9600, -32768]),
+    ];
+    /// As above.
+    #[rustfmt::skip]
+    pub const LAPLACIAN_K1_K3_F32: [(i32, f64, f64, [f32; 240]); 6] = [
+        (1, 0.3, 0.5, [89.3, 91.100006, -137.5, 94.7, 96.5, -132.1, 100.100006, 101.9, 103.7, -124.9, -46.300007, -44.499992, -119.500015, -40.899998, 114.50001, -114.1, 194.90001, -110.49999, -108.7, 200.29999, -105.10001, -26.499996, -101.5, 31.100002, 24.5, -130.90002, 176.3, -130.90001, -130.9, 176.29999, -130.90001, -54.1, -130.9, 99.5, 99.50001, 99.5, 22.700005, 176.30002, -207.70003, 176.3, -130.9, 22.7, 22.699997, -130.9, 22.7, 22.7, -54.100006, 151.70001, -204.10002, 176.30002, -54.100014, 99.50001, 99.50001, -130.90001, 99.5, 99.5, 99.5, -130.9, -54.1, -54.100006, -130.9, -54.1, 22.700005, -130.9, 99.5, 99.5, 99.50001, -54.1, 99.5, 99.5, 22.700003, -157.3, 104.90001, 22.700005, -130.9, -54.100006, -130.90001, 176.3, -130.9, -54.100006, -130.9, 99.5, 99.5, 99.5, -54.100006, 99.5, 99.5, 99.5, -130.90001, -54.100014, -130.90001, 176.3, -130.90001, -130.9, 176.3, -82.3, -46.899986, -130.90002, 99.5, 99.5, 99.5, -130.90001, 99.5, 99.5, 99.50001, -130.90002, -54.1, -130.9, 176.3, -130.90001, -54.09999, -130.90001, 22.7, 99.5, 22.700006, -130.90001, 22.700005, 22.699993, -130.90001, 146.29999, 108.5, 99.5, -130.9, -54.10001, -130.90001, 176.3, -130.90002, -54.09999, -130.90001, 99.50001, 99.5, 99.5, -130.90001, 99.50001, 99.5, -54.1, 176.3, -207.70003, 176.30002, -54.100006, 99.5, 99.5, 22.699993, -162.70001, -43.300003, -130.9, 99.5, 99.5, 99.5, -130.9, 99.5, 99.5, 99.50001, -130.9, -54.100002, -130.90001, 176.3, -130.9, -130.90001, 176.3, -130.90001, 22.7, -130.90001, 176.3, -130.90001, -130.9, 176.29999, -87.7, 112.100006, 99.5, -130.90001, -54.1, -130.90001, 176.3, -130.9, -54.1, -130.9, 22.7, 99.5, 99.5, -130.90001, 22.700016, 22.699997, -130.90001, 99.5, 99.5, 99.500015, -130.90001, 22.700008, 22.69999, -130.90001, 64.100006, 37.100006, -130.90001, 99.5, 99.5, 99.50001, -130.90001, 99.500015, 99.50001, 22.700005, 176.29999, -130.9, -130.90001, 99.5, 99.5, 99.50001, 22.7, -130.90001, -54.099987, -130.90002, 22.700008, 99.5, 99.5, -54.1, 139.1, -181.30002, 184.70001, -124.30002, -49.300003, -127.90001, 177.5, -131.5, -56.500008, -135.1, -60.100006, 91.7, 89.899994, -142.30002, -67.3, -145.90001, 159.50002, 4.0999985, 79.100006, 0.5, 152.3, -156.70001, -158.50002, 146.90001, -201.1]),
+        (1, 0.7, 0.0, [207.2, 211.4, -322.0, 219.8, 223.99997, -309.40002, 232.40001, 236.6, 240.8, -292.6, -109.2, -105.00002, -280.0, -96.59998, 265.99997, -267.4, 453.59998, -258.99997, -254.8, 466.19995, -246.39993, -63.000008, -238.00003, 71.399994, 56.0, -306.6, 410.2, -306.59998, -306.59998, 410.19998, -306.6, -127.399994, -306.6, 231.0, 231.0, 231.0, 51.80001, 410.19998, -485.8, 410.2, -306.59998, 51.799984, 51.800003, -306.59995, 51.799988, 51.799988, -127.399994, 352.8, -477.4, 410.19998, -127.39998, 230.99998, 230.99997, -306.6, 230.99998, 231.0, 231.0, -306.59998, -127.40002, -127.40001, -306.59998, -127.399994, 51.80002, -306.60004, 231.00002, 231.0, 231.0, -127.4, 231.0, 231.0, 51.799995, -368.19995, 243.6, 51.799973, -306.59998, -127.40001, -306.59995, 410.19995, -306.59998, -127.4, -306.59998, 231.0, 231.0, 231.0, -127.40002, 231.0, 231.0, 231.0, -306.59998, -127.399994, -306.6, 410.2, -306.60004, -306.60004, 410.2, -193.20001, -110.59998, -306.6, 231.00002, 231.0, 230.99997, -306.59998, 231.0, 231.0, 230.99997, -306.59998, -127.39999, -306.6, 410.2, -306.59998, -127.40004, -306.6, 51.800026, 231.0, 51.80001, -306.6, 51.800007, 51.800003, -306.60004, 340.2, 251.99997, 231.0, -306.6, -127.399994, -306.59998, 410.2, -306.6, -127.399994, -306.59998, 230.99997, 231.0, 231.0, -306.59998, 230.99998, 231.0, -127.40001, 410.2, -485.80005, 410.2, -127.399994, 231.0, 231.0, 51.800003, -380.80002, -102.19997, -306.60004, 231.00002, 231.0, 231.0, -306.6, 231.0, 231.0, 231.0, -306.6, -127.400024, -306.59998, 410.2, -306.59998, -306.60004, 410.2, -306.6, 51.8, -306.6, 410.19998, -306.60004, -306.6, 410.2, -205.79999, 260.4, 231.00002, -306.60004, -127.39997, -306.6, 410.2, -306.59998, -127.40002, -306.59998, 51.8, 231.0, 231.0, -306.59998, 51.799984, 51.799995, -306.59998, 230.99998, 230.99998, 231.0, -306.59998, 51.799995, 51.799988, -306.59998, 148.39996, 85.399994, -306.6, 231.0, 231.0, 231.0, -306.59998, 231.0, 231.0, 51.799988, 410.2, -306.60004, -306.59998, 231.0, 230.99998, 231.0, 51.800007, -306.59998, -127.39999, -306.59998, 51.800007, 230.99998, 231.0, -127.399994, 323.39996, -424.2, 429.8, -291.19998, -116.2, -299.59998, 413.0, -308.0, -133.0, -316.4, -141.4, 212.8, 208.59999, -333.2, -158.19998, -341.59998, 371.0, 8.399979, 183.4, -0.000015258789, 354.19998, -366.8, -371.0, 341.6, -470.39996]),
+        (1, 1.0, 0.5, [296.5, 302.5, -459.5, 314.5, 320.5, -441.5, 332.5, 338.5, 344.5, -417.5, -155.5, -149.5, -399.5, -137.5, 380.5, -381.5, 648.5, -369.5, -363.5, 666.5, -351.5, -89.5, -339.5, 102.5, 80.5, -437.5, 586.5, -437.5, -437.5, 586.5, -437.5, -181.5, -437.5, 330.5, 330.5, 330.5, 74.5, 586.5, -693.5, 586.5, -437.5, 74.5, 74.5, -437.5, 74.5, 74.5, -181.5, 504.5, -681.5, 586.5, -181.5, 330.5, 330.5, -437.5, 330.5, 330.5, 330.5, -437.5, -181.5, -181.5, -437.5, -181.5, 74.5, -437.5, 330.5, 330.5, 330.5, -181.5, 330.5, 330.5, 74.5, -525.5, 348.5, 74.5, -437.5, -181.5, -437.5, 586.5, -437.5, -181.5, -437.5, 330.5, 330.5, 330.5, -181.5, 330.5, 330.5, 330.5, -437.5, -181.5, -437.5, 586.5, -437.5, -437.5, 586.5, -275.5, -157.5, -437.5, 330.5, 330.5, 330.5, -437.5, 330.5, 330.5, 330.5, -437.5, -181.5, -437.5, 586.5, -437.5, -181.5, -437.5, 74.5, 330.5, 74.5, -437.5, 74.5, 74.5, -437.5, 486.5, 360.5, 330.5, -437.5, -181.5, -437.5, 586.5, -437.5, -181.5, -437.5, 330.5, 330.5, 330.5, -437.5, 330.5, 330.5, -181.5, 586.5, -693.5, 586.5, -181.5, 330.5, 330.5, 74.5, -543.5, -145.5, -437.5, 330.5, 330.5, 330.5, -437.5, 330.5, 330.5, 330.5, -437.5, -181.5, -437.5, 586.5, -437.5, -437.5, 586.5, -437.5, 74.5, -437.5, 586.5, -437.5, -437.5, 586.5, -293.5, 372.5, 330.5, -437.5, -181.5, -437.5, 586.5, -437.5, -181.5, -437.5, 74.5, 330.5, 330.5, -437.5, 74.5, 74.5, -437.5, 330.5, 330.5, 330.5, -437.5, 74.5, 74.5, -437.5, 212.5, 122.5, -437.5, 330.5, 330.5, 330.5, -437.5, 330.5, 330.5, 74.5, 586.5, -437.5, -437.5, 330.5, 330.5, 330.5, 74.5, -437.5, -181.5, -437.5, 74.5, 330.5, 330.5, -181.5, 462.5, -605.5, 614.5, -415.5, -165.5, -427.5, 590.5, -439.5, -189.5, -451.5, -201.5, 304.5, 298.5, -475.5, -225.5, -487.5, 530.5, 12.5, 262.5, 0.5, 506.5, -523.5, -529.5, 488.5, -671.5]),
+        (3, 0.3, 0.5, [362.90002, 55.700012, 62.900017, 70.100006, 77.30002, 84.5, 91.7, 406.1, 106.100006, -193.90002, -186.70001, -179.5, -479.50003, 142.1, -157.9, 156.5, 163.70001, -136.30002, -129.10002, 185.30002, -114.700005, -107.49998, -407.50003, 115.70001, -210.70004, -64.30002, 89.3, -217.9, -217.89998, 89.299995, -217.90002, -217.90001, -217.9, 89.3, 396.50003, 396.50003, 89.299995, 396.50003, -217.90005, 89.3, -64.3, -64.3, -64.30002, -217.90001, -64.3, 89.3, -64.30002, 298.10004, -203.50005, 242.90001, 89.3, 242.9, 89.30002, 89.3, 89.3, 396.5, 89.3, -217.90002, -217.90001, -217.9, -525.10004, -64.3, -217.9, -64.29999, 89.30001, 396.5, 242.90001, 89.30002, 242.9, 242.90001, 89.299995, -323.5, 110.900024, 89.30001, -371.5, -217.90002, -217.9, 89.3, -217.90001, -217.90001, -217.9, 89.29999, 396.50003, 242.90001, 89.29999, 242.9, 396.50003, 89.3, -217.90004, -217.90002, -217.90002, 89.3, -217.9, -217.90002, 242.9, -23.499992, -189.1, -217.90005, 89.30002, 396.5, 89.30002, 89.30001, 89.3, 396.50003, 89.30001, -217.90001, -217.90004, -217.90002, 89.3, -217.9, -217.9, -371.49997, 89.3, 89.3, 89.30001, -217.90002, -64.299995, -64.3, -64.3, -30.700008, 432.5, 89.3, -217.90002, -217.90004, -217.90002, 89.30001, -217.90002, -217.9, -217.90005, 89.29999, 396.5, 89.3, 89.29999, 89.3, 242.90001, 89.30002, 242.9, -217.90004, 242.90002, 89.299995, 242.90001, 242.90002, 89.299995, -345.10004, -174.70001, -217.90002, 89.30002, 396.5, 89.3, 89.300026, 89.299995, 396.50003, 89.30001, -217.90002, -217.9, -217.90001, 89.299995, -217.9, -217.90002, 89.3, -64.30001, -217.90001, -64.299995, 89.299995, -217.9, -217.90001, 242.90001, -45.100006, 446.9, 89.3, -217.89998, -217.9, -217.90002, 89.3, -217.90001, -217.90002, -371.50003, 89.29999, 242.90001, 89.299995, -64.299995, -64.29998, -64.30002, -64.3, 89.3, 396.50003, 89.3, -64.29999, -64.299995, -64.30001, -217.9, -52.300003, -160.30002, -64.300026, 89.30001, 396.5, 89.3, 89.29998, 89.30001, 396.5, 89.30001, 396.5, -217.9, -217.9, 89.299995, 396.50003, 242.9, 89.3, -371.5, -217.9, -371.50006, 89.3, 242.90002, 242.9, 89.30002, 247.70001, -119.5, 122.899994, -191.50002, -198.70001, -205.9, 94.1, -220.3, -227.50003, -541.9, 65.29999, 58.09999, 50.89997, -263.50003, -270.7, -277.90002, 329.30002, 14.899994, 314.90002, 0.49999237, 300.50003, -321.10004, -328.30005, -28.300009, -184.30005]),
+        (3, 0.7, 0.0, [845.6, 128.8, 145.59998, 162.4, 179.19997, 195.99994, 212.80002, 946.4, 246.4, -453.59998, -436.79993, -420.0, -1120.0, 330.39996, -369.59998, 363.99994, 380.8, -319.19998, -302.4, 431.19995, -268.79993, -252.0, -952.00006, 268.8, -492.8, -151.19998, 207.2, -509.59998, -509.5999, 207.19998, -509.59995, -509.60004, -509.60007, 207.20001, 923.99994, 924.0, 207.20001, 924.0, -509.59995, 207.19998, -151.19995, -151.20001, -151.19998, -509.5999, -151.19998, 207.19998, -151.19998, 694.4001, -475.99994, 565.6, 207.2, 565.6, 207.19997, 207.19995, 207.2, 924.0, 207.2, -509.60004, -509.60004, -509.60004, -1226.3999, -151.20003, -509.59995, -151.20007, 207.20001, 924.0, 565.5999, 207.19998, 565.6, 565.60004, 207.19998, -756.0, 257.6, 207.19997, -867.99994, -509.59998, -509.59998, 207.20001, -509.59998, -509.59998, -509.59995, 207.20001, 924.0, 565.60004, 207.19998, 565.60004, 924.0, 207.2, -509.59998, -509.60004, -509.60004, 207.19998, -509.60004, -509.60007, 565.6, -56.0, -442.3999, -509.59995, 207.20001, 923.9999, 207.20001, 207.19998, 207.2, 923.99994, 207.19995, -509.59998, -509.59998, -509.60004, 207.19998, -509.59995, -509.59998, -868.0, 207.20004, 207.20004, 207.20003, -509.6, -151.19997, -151.20001, -151.20004, -72.79999, 1008.0, 207.19998, -509.59995, -509.60004, -509.59998, 207.19998, -509.59998, -509.59995, -509.6, 207.20001, 924.0, 207.20001, 207.20001, 207.20001, 565.6, 207.20001, 565.6, -509.60004, 565.6, 207.19997, 565.6, 565.60004, 207.2, -806.39996, -408.8, -509.60007, 207.20001, 924.0, 207.2, 207.19994, 207.2, 924.0, 207.20001, -509.59995, -509.60004, -509.6, 207.19998, -509.6, -509.6, 207.19998, -151.20001, -509.60004, -151.19998, 207.2, -509.60004, -509.60007, 565.60004, -106.400024, 1041.6, 207.20001, -509.60004, -509.59998, -509.59995, 207.2, -509.5999, -509.60004, -867.99994, 207.20001, 565.6, 207.20003, -151.19995, -151.20001, -151.19998, -151.19998, 207.19998, 923.99994, 207.2, -151.19995, -151.2, -151.20003, -509.59995, -123.20006, -375.2, -151.19997, 207.19998, 924.0, 207.19998, 207.20003, 207.19998, 924.0, 207.2, 924.0, -509.6, -509.59995, 207.2, 924.0, 565.6, 207.20001, -868.0, -509.59988, -868.0, 207.20001, 565.6, 565.6, 207.20004, 576.7999, -280.00003, 285.6, -447.99997, -464.8, -481.6, 218.4, -515.2, -532.0, -1265.6001, 151.20001, 134.39996, 117.59999, -616.0, -632.8, -649.6, 767.19995, 33.599976, 733.6, -0.000015258789, 700.0, -750.4, -767.2001, -67.200005, -431.20007]),
+        (3, 1.0, 0.5, [1208.5, 184.5, 208.5, 232.5, 256.5, 280.5, 304.5, 1352.5, 352.5, -647.5, -623.5, -599.5, -1599.5, 472.5, -527.5, 520.5, 544.5, -455.5, -431.5, 616.5, -383.5, -359.5, -1359.5, 384.5, -703.5, -215.5, 296.5, -727.5, -727.5, 296.5, -727.5, -727.5, -727.5, 296.5, 1320.5, 1320.5, 296.5, 1320.5, -727.5, 296.5, -215.5, -215.5, -215.5, -727.5, -215.5, 296.5, -215.5, 992.5, -679.5, 808.5, 296.5, 808.5, 296.5, 296.5, 296.5, 1320.5, 296.5, -727.5, -727.5, -727.5, -1751.5, -215.5, -727.5, -215.5, 296.5, 1320.5, 808.5, 296.5, 808.5, 808.5, 296.5, -1079.5, 368.5, 296.5, -1239.5, -727.5, -727.5, 296.5, -727.5, -727.5, -727.5, 296.5, 1320.5, 808.5, 296.5, 808.5, 1320.5, 296.5, -727.5, -727.5, -727.5, 296.5, -727.5, -727.5, 808.5, -79.5, -631.5, -727.5, 296.5, 1320.5, 296.5, 296.5, 296.5, 1320.5, 296.5, -727.5, -727.5, -727.5, 296.5, -727.5, -727.5, -1239.5, 296.5, 296.5, 296.5, -727.5, -215.5, -215.5, -215.5, -103.5, 1440.5, 296.5, -727.5, -727.5, -727.5, 296.5, -727.5, -727.5, -727.5, 296.5, 1320.5, 296.5, 296.5, 296.5, 808.5, 296.5, 808.5, -727.5, 808.5, 296.5, 808.5, 808.5, 296.5, -1151.5, -583.5, -727.5, 296.5, 1320.5, 296.5, 296.5, 296.5, 1320.5, 296.5, -727.5, -727.5, -727.5, 296.5, -727.5, -727.5, 296.5, -215.5, -727.5, -215.5, 296.5, -727.5, -727.5, 808.5, -151.5, 1488.5, 296.5, -727.5, -727.5, -727.5, 296.5, -727.5, -727.5, -1239.5, 296.5, 808.5, 296.5, -215.5, -215.5, -215.5, -215.5, 296.5, 1320.5, 296.5, -215.5, -215.5, -215.5, -727.5, -175.5, -535.5, -215.5, 296.5, 1320.5, 296.5, 296.5, 296.5, 1320.5, 296.5, 1320.5, -727.5, -727.5, 296.5, 1320.5, 808.5, 296.5, -1239.5, -727.5, -1239.5, 296.5, 808.5, 808.5, 296.5, 824.5, -399.5, 408.5, -639.5, -663.5, -687.5, 312.5, -735.5, -759.5, -1807.5, 216.5, 192.5, 168.5, -879.5, -903.5, -927.5, 1096.5, 48.5, 1048.5, 0.5, 1000.5, -1071.5, -1095.5, -95.5, -615.5]),
+    ];
+    /// The pattern / 7 as f64:
+    /// (ksize, scale, delta, output).
+    #[rustfmt::skip]
+    pub const LAPLACIAN_K1_K3_F64: [(i32, f64, f64, [f64; 240]); 2] = [
+        (1, 0.3, 0.1, [12.78571478979928, 13.042857657160079, -19.614286497661045, 13.55714339188167, 13.814286259242465, -18.842857895578653, 14.328571993964058, 14.585714861324856, 14.842857728685651, -17.814286426135475, -6.585714551380704, -6.328571684019906, -17.042857824053087, -5.814285949298312, 16.385714932850426, -16.271429221970696, 27.871429674965995, -15.757143487249103, -15.500000619888304, 28.642858277048383, -14.985714885166713, -3.7571430104119434, -14.471429150445113, 4.471428745133531, 3.5285715648106173, -18.67142931733813, 25.214286712237765, -18.671429317338124, -18.671429317338127, 25.214286712237765, -18.671429317338127, -7.700000309944155, -18.671429317338124, 14.242857704843791, 14.242857704843793, 14.242857704843793, 3.2714286974498235, 25.214286712237765, -29.642858324732096, 25.214286712237765, -18.67142931733813, 3.2714286974498212, 3.2714286974498195, -18.671429317338124, 3.2714286974498172, 3.27142869744982, -7.700000309944156, 21.700000858306886, -29.128572590010506, 25.214286712237765, -7.700000309944151, 14.242857704843795, 14.242857704843793, -18.671429317338127, 14.242857704843793, 14.242857704843793, 14.242857704843793, -18.67142931733813, -7.700000309944151, -7.700000309944149, -18.67142931733813, -7.700000309944151, 3.27142869744982, -18.671429317338127, 14.242857704843793, 14.242857704843791, 14.242857704843793, -7.700000309944155, 14.242857704843793, 14.242857704843793, 3.271428697449821, -22.442858038629808, 15.014286306926184, 3.2714286974498172, -18.671429317338124, -7.7000003099441505, -18.67142931733813, 25.21428671223777, -18.671429317338124, -7.700000309944153, -18.671429317338124, 14.242857704843793, 14.242857704843793, 14.242857704843793, -7.700000309944155, 14.242857704843793, 14.242857704843793, 14.242857704843795, -18.671429317338127, -7.70000030994415, -18.67142931733813, 25.21428671223777, -18.671429317338127, -18.67142931733812, 25.21428671223777, -11.728571898596629, -6.671428840500974, -18.671429317338117, 14.242857704843793, 14.242857704843793, 14.242857704843795, -18.671429317338124, 14.242857704843791, 14.242857704843793, 14.242857704843795, -18.671429317338127, -7.7000003099441505, -18.671429317338124, 25.214286712237765, -18.671429317338127, -7.7000003099441505, -18.671429317338124, 3.271428697449819, 14.242857704843795, 3.271428697449819, -18.671429317338124, 3.271428697449818, 3.2714286974498172, -18.671429317338124, 20.92857225622449, 15.528572041647774, 14.242857704843793, -18.671429317338127, -7.700000309944155, -18.671429317338124, 25.214286712237765, -18.671429317338127, -7.700000309944152, -18.67142931733813, 14.242857704843797, 14.242857704843793, 14.242857704843795, -18.671429317338124, 14.242857704843793, 14.242857704843795, -7.700000309944154, 25.214286712237772, -29.642858324732106, 25.214286712237765, -7.700000309944157, 14.242857704843795, 14.242857704843793, 3.2714286974498186, -23.214286640712192, -6.157143105779373, -18.671429317338127, 14.242857704843797, 14.242857704843793, 14.242857704843793, -18.671429317338127, 14.242857704843793, 14.242857704843791, 14.242857704843797, -18.67142931733813, -7.700000309944152, -18.67142931733813, 25.214286712237765, -18.671429317338127, -18.671429317338127, 25.21428671223777, -18.671429317338127, 3.2714286974498195, -18.67142931733812, 25.214286712237765, -18.671429317338124, -18.671429317338124, 25.214286712237765, -12.50000050067902, 16.042857776369367, 14.242857704843793, -18.671429317338127, -7.70000030994415, -18.671429317338127, 25.214286712237765, -18.671429317338127, -7.7000003099441505, -18.67142931733813, 3.2714286974498212, 14.242857704843793, 14.242857704843795, -18.671429317338124, 3.271428697449823, 3.271428697449819, -18.671429317338127, 14.242857704843797, 14.242857704843793, 14.242857704843791, -18.671429317338124, 3.2714286974498186, 3.2714286974498217, -18.671429317338127, 9.185714646748131, 5.328571636336191, -18.67142931733813, 14.242857704843791, 14.242857704843793, 14.242857704843793, -18.671429317338127, 14.242857704843793, 14.242857704843793, 3.2714286974498235, 25.214286712237765, -18.67142931733812, -18.671429317338138, 14.242857704843791, 14.242857704843793, 14.242857704843793, 3.2714286974498212, -18.67142931733813, -7.700000309944148, -18.671429317338127, 3.2714286974498203, 14.242857704843793, 14.242857704843793, -7.700000309944156, 19.900000786781312, -25.871429603440426, 26.41428675992148, -17.728572137015206, -7.01428599698203, -18.2428578717368, 25.385715290478295, -18.757143606458392, -8.042857466425211, -19.27142934117999, -8.557143201146802, 13.12857194628034, 12.87142907891955, -20.30000081062316, -9.585714670589997, -20.81428654534476, 22.814286616870337, 0.6142857347215909, 11.328571874754768, 0.10000000000000142, 21.785715147427148, -22.35714374950954, -22.61428661687033, 21.01428654534476, -28.700001144409182]),
+        (3, 0.3, 0.1, [51.87143062864031, 7.98571459906442, 9.014286068507609, 10.042857537950788, 11.071429007393974, 12.100000476837163, 13.128571946280344, 58.04285944529943, 15.185714885166714, -27.671429674966, -26.642858205522817, -25.614286736079624, -68.47143129621233, 20.32857223238263, -22.52857232775007, 22.385715171269005, 23.41428664071219, -19.44285791942051, -18.41428644997733, 26.500001049041746, -16.35714351109096, -15.328572041647767, -58.18571660178047, 16.557143511090963, -30.07142977033343, -9.157143224988673, 12.78571478979928, -31.10000123977661, -31.100001239776613, 12.785714789799282, -31.100001239776613, -31.100001239776613, -31.100001239776603, 12.78571478979928, 56.671430819375175, 56.671430819375175, 12.785714789799282, 56.671430819375175, -31.100001239776603, 12.78571478979928, -9.15714322498867, -9.157143224988662, -9.157143224988662, -31.100001239776603, -9.15714322498867, 12.785714789799279, -9.157143224988666, 42.614287403651645, -29.04285830089024, 34.72857280458723, 12.785714789799286, 34.72857280458723, 12.785714789799282, 12.785714789799279, 12.785714789799282, 56.671430819375175, 12.785714789799282, -31.10000123977662, -31.100001239776603, -31.100001239776606, -74.98571726935252, -9.15714322498867, -31.10000123977661, -9.157143224988662, 12.785714789799277, 56.671430819375175, 34.72857280458722, 12.785714789799279, 34.72857280458723, 34.72857280458723, 12.785714789799279, -46.185716124943326, 15.87142919812883, 12.785714789799279, -53.04285925456457, -31.100001239776617, -31.100001239776617, 12.78571478979928, -31.10000123977661, -31.100001239776613, -31.100001239776606, 12.785714789799275, 56.671430819375175, 34.72857280458723, 12.785714789799275, 34.72857280458723, 56.671430819375175, 12.785714789799286, -31.100001239776617, -31.100001239776606, -31.10000123977661, 12.785714789799284, -31.100001239776617, -31.100001239776603, 34.72857280458723, -3.3285715648106233, -26.985715362003873, -31.100001239776592, 12.785714789799284, 56.671430819375175, 12.785714789799286, 12.785714789799286, 12.785714789799282, 56.671430819375175, 12.78571478979928, -31.100001239776617, -31.10000123977661, -31.10000123977661, 12.785714789799282, -31.10000123977661, -31.10000123977661, -53.04285925456456, 12.785714789799279, 12.785714789799286, 12.785714789799282, -31.10000123977661, -9.157143224988669, -9.157143224988666, -9.157143224988658, -4.357143034253802, 61.8142881665911, 12.785714789799284, -31.100001239776613, -31.10000123977662, -31.100001239776603, 12.785714789799282, -31.100001239776603, -31.100001239776613, -31.100001239776617, 12.785714789799282, 56.67143081937519, 12.785714789799284, 12.78571478979929, 12.785714789799284, 34.72857280458724, 12.785714789799282, 34.72857280458723, -31.10000123977662, 34.72857280458723, 12.785714789799275, 34.72857280458723, 34.72857280458723, 12.785714789799282, -49.27143053327287, -24.928572423117508, -31.100001239776613, 12.785714789799284, 56.671430819375175, 12.785714789799279, 12.785714789799279, 12.785714789799275, 56.671430819375175, 12.785714789799282, -31.100001239776617, -31.100001239776617, -31.10000123977662, 12.785714789799279, -31.100001239776624, -31.100001239776617, 12.78571478979928, -9.157143224988666, -31.10000123977661, -9.157143224988655, 12.78571478979928, -31.100001239776613, -31.100001239776617, 34.72857280458723, -6.414285973140174, 63.87143110547747, 12.78571478979928, -31.100001239776606, -31.10000123977661, -31.10000123977662, 12.785714789799282, -31.100001239776617, -31.100001239776613, -53.04285925456457, 12.785714789799272, 34.72857280458724, 12.785714789799286, -9.157143224988648, -9.157143224988658, -9.157143224988664, -9.157143224988658, 12.785714789799284, 56.671430819375175, 12.78571478979928, -9.157143224988666, -9.157143224988666, -9.157143224988658, -31.100001239776603, -7.442857442583357, -22.871429484231136, -9.157143224988666, 12.78571478979928, 56.671430819375175, 12.785714789799279, 12.785714789799286, 12.78571478979928, 56.67143081937518, 12.785714789799279, 56.671430819375175, -31.1000012397766, -31.100001239776624, 12.785714789799279, 56.671430819375175, 34.72857280458724, 12.785714789799282, -53.04285925456456, -31.100001239776603, -53.04285925456456, 12.785714789799282, 34.72857280458723, 34.72857280458722, 12.785714789799279, 35.41428711754936, -17.042857824053076, 17.585714980534142, -27.328572518484926, -28.35714398792812, -29.3857154573713, 13.471429102761405, -31.442858396257677, -32.471429865700856, -77.38571736471995, 9.357143224988668, 8.328571755545484, 7.300000286102296, -37.614287212916764, -38.64285868235997, -39.67143015180315, 47.07143043790545, 2.1571429388863628, 45.01428749901908, 0.09999999999999964, 42.95714456013271, -45.84285896846226, -46.87143043790544, -4.014285877772741, -26.300001049041747]),
+    ];
+    /// The pattern * 200 as a 10x8 three-channel u16 image, replicated border:
+    /// (ksize, scale, delta, output).
+    #[rustfmt::skip]
+    pub const LAPLACIAN_K1_K3_U16C3: [(i32, f64, f64, [u16; 240]); 2] = [
+        (1, 0.3, 0.5, [11280, 9420, 0, 1080, 1260, 0, 16980, 17160, 17340, 0, 0, 0, 0, 0, 18420, 3241, 18780, 0, 0, 19321, 0, 0, 0, 901, 5160, 0, 16440, 0, 0, 24600, 0, 0, 0, 24600, 24600, 39960, 9241, 24600, 0, 24600, 0, 9240, 0, 0, 0, 840, 2881, 20281, 0, 19020, 1620, 24600, 9240, 0, 24600, 24600, 24600, 0, 0, 0, 0, 0, 0, 0, 24600, 24600, 24600, 0, 24601, 15661, 2340, 0, 21600, 4200, 0, 0, 0, 39960, 0, 0, 0, 24600, 24600, 24600, 0, 24600, 24600, 24600, 0, 0, 0, 24601, 0, 0, 17160, 3841, 0, 0, 18060, 24600, 24600, 0, 24600, 24600, 24600, 0, 0, 0, 39960, 0, 0, 0, 9240, 24600, 9240, 0, 0, 0, 0, 18660, 22680, 20640, 0, 0, 0, 39960, 0, 0, 0, 24600, 24600, 24600, 0, 9241, 24601, 0, 24600, 0, 24600, 0, 39961, 14041, 720, 0, 0, 0, 19140, 24600, 24600, 0, 24600, 24600, 24600, 0, 0, 0, 24600, 0, 0, 24600, 0, 9241, 0, 24600, 0, 0, 15540, 2221, 23760, 21720, 0, 0, 0, 39960, 0, 0, 0, 9240, 24600, 24600, 0, 0, 0, 0, 24600, 24600, 24600, 0, 0, 0, 0, 1680, 0, 0, 20220, 24600, 24600, 0, 9240, 24600, 24600, 24601, 0, 0, 9240, 39961, 39961, 9241, 0, 0, 0, 9240, 24601, 27781, 0, 16500, 0, 15960, 0, 2041, 0, 32400, 0, 0, 0, 961, 16140, 15961, 0, 0, 0, 30600, 0, 14880, 0, 14520, 0, 0, 3300, 0]),
+        (3, 0.3, 0.5, [46200, 38760, 0, 4320, 5040, 0, 37200, 37920, 7920, 0, 0, 10080, 0, 0, 12241, 12961, 44400, 0, 0, 46560, 0, 0, 0, 2521, 0, 0, 65535, 0, 0, 36960, 0, 0, 0, 36961, 36960, 36960, 36960, 36960, 0, 65535, 0, 6240, 6240, 0, 6240, 3360, 0, 50401, 0, 65535, 0, 36960, 36960, 6241, 36960, 36960, 0, 0, 0, 6241, 0, 0, 0, 0, 6240, 65535, 36960, 6240, 36960, 62640, 9360, 0, 24961, 0, 0, 0, 0, 36960, 0, 0, 0, 6241, 36960, 36960, 36961, 36960, 36960, 6241, 0, 0, 0, 36960, 0, 0, 65535, 0, 0, 0, 10800, 36960, 36960, 36961, 36960, 36960, 0, 0, 0, 0, 36960, 0, 0, 0, 0, 6241, 6240, 0, 36960, 0, 0, 43920, 29280, 21121, 0, 0, 0, 36960, 0, 0, 0, 0, 36960, 36961, 6241, 36960, 36960, 0, 65535, 0, 65535, 6240, 36960, 56161, 2880, 0, 0, 0, 15121, 36960, 36960, 36961, 36960, 36960, 0, 0, 0, 0, 36960, 0, 0, 36960, 0, 0, 0, 36960, 0, 0, 62160, 0, 33600, 25440, 0, 0, 0, 36960, 0, 0, 0, 0, 6241, 6241, 0, 36960, 36960, 0, 6241, 36961, 6241, 0, 6240, 21120, 0, 6720, 5040, 0, 19440, 65535, 36960, 36960, 36960, 36960, 0, 65535, 0, 0, 6240, 36960, 36960, 36960, 0, 0, 0, 6240, 36960, 49680, 0, 65535, 0, 32040, 0, 8161, 0, 65535, 0, 0, 0, 3841, 3120, 2401, 0, 961, 241, 65535, 0, 0, 0, 58081, 0, 0, 14281, 0]),
+    ];
 }
 
 // ---------------------------------------------------------------------------------------
