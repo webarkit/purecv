@@ -1744,7 +1744,7 @@ pub fn wasm_hough_circles(
 ///
 /// Returns a 6-channel f32 Mat: (λ1, λ2, x1, y1, x2, y2) per pixel.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator (3, 5, or −1 for Scharr).
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "cornerEigenValsAndVecs")]
@@ -1769,7 +1769,7 @@ pub fn wasm_corner_eigen_vals_and_vecs(
 ///
 /// Returns a single-channel f32 Mat.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator.
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "cornerMinEigenVal")]
@@ -1794,7 +1794,7 @@ pub fn wasm_corner_min_eigen_val(
 ///
 /// Returns a single-channel f32 Mat with the Harris response.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator.
 /// * `k`           – Harris detector free parameter (typically 0.04–0.06).
 /// * `border_type` – Border interpolation (integer).
@@ -1821,7 +1821,7 @@ pub fn wasm_corner_harris(
 ///
 /// Returns a `Float32Array` of flattened `[x, y, x, y, ...]` pairs.
 ///
-/// * `max_corners`          – Maximum number of corners (≤ 0 = unlimited).
+/// * `max_corners`          – Maximum number of corners (0 = unlimited; a negative value is an error).
 /// * `quality_level`        – Fraction of best response below which corners are rejected.
 /// * `min_distance`         – Minimum Euclidean distance between returned corners.
 /// * `block_size`           – Neighbourhood size for the structure tensor.
@@ -1857,12 +1857,14 @@ pub fn wasm_good_features_to_track(
 /// Takes a `Float32Array` of corner coordinates `[x, y, x, y, ...]` and returns
 /// the refined coordinates in the same format.
 ///
+/// Every corner must be inside the image, and the image at least `2 * win + 5` pixels on each side.
+///
 /// * `corners`    – Flattened corner coordinates (must have even length).
 /// * `win_w`      – Half-width of the search window.
 /// * `win_h`      – Half-height of the search window.
 /// * `zero_w`     – Half-width of the dead zone (−1 to disable).
 /// * `zero_h`     – Half-height of the dead zone (−1 to disable).
-/// * `max_count`  – Maximum number of iterations.
+/// * `max_count`  – Maximum number of iterations, limited to 1..=100.
 /// * `epsilon`    – Convergence threshold.
 #[wasm_bindgen(js_name = "cornerSubPix")]
 #[allow(clippy::too_many_arguments)]
@@ -1910,7 +1912,7 @@ pub fn wasm_corner_sub_pix(
 ///
 /// Returns a single-channel f32 Mat.
 ///
-/// * `ksize`       – Aperture size for the Sobel operator.
+/// * `ksize`       – Aperture size for the Sobel operator: odd, from 1 to 31.
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "preCornerDetect")]
 pub fn wasm_pre_corner_detect(src: &Mat, ksize: i32, border_type: i32) -> Result<Mat, JsError> {
