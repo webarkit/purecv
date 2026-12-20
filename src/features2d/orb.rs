@@ -743,12 +743,14 @@ where
 
 /// Computes the Harris corner response at a single pixel.
 ///
-/// Bit-identical to `corner_harris(img, 3, 3, 0.04, BorderTypes::Reflect101)` sampled at row
-/// `y`, column `x`, without materializing the full response map. ORB scores only a few hundred
+/// The response of a 3x3 block with `k = 0.04` at row `y`, column `x`, from unscaled integer
+/// Sobel derivatives whose products are averaged (`1 / 9`). It is not `corner_harris`, which
+/// scales the derivatives and sums the block as OpenCV's `cornerHarris` does, nor OpenCV's
+/// ORB, which has its own `HarrisResponses` (a 7x7 block). ORB scores only a few hundred
 /// FAST keypoints per level, so evaluating the response at just those points (rather than
 /// running the box-filtered Sobel over every pixel of the level) avoids most of the work.
 ///
-/// Ref: https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp
+/// Ref: https://github.com/opencv/opencv/blob/4.10.0/modules/features2d/src/orb.cpp#L130-L177
 ///
 /// # Preconditions
 ///
@@ -768,8 +770,7 @@ pub(crate) fn harris_at(img: &Matrix<u8>, x: usize, y: usize) -> f32 {
     let mut sxy: i64 = 0;
     let mut syy: i64 = 0;
 
-    // 3x3 box average of the Sobel derivative products, matching `compute_structure_tensor`'s
-    // box_filter(..., Reflect101) over the Ixx/Ixy/Iyy maps.
+    // 3x3 box average of the Sobel derivative products, with a Reflect101 border.
     for dy in -1..=1i32 {
         for dx in -1..=1i32 {
             let by = border_interpolate(cy + dy, rows, BorderTypes::Reflect101);

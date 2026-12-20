@@ -39,7 +39,7 @@
 //! The functions form the following natural pipeline:
 //!
 //! ```text
-//! Sobel (core)
+//! Sobel or Scharr derivatives
 //!     ↓
 //! corner_eigen_vals_and_vecs  ← structure tensor Ixx, Ixy, Iyy
 //!     ↓                 ↘
@@ -51,16 +51,24 @@
 //! ```
 //!
 //! `pre_corner_detect` is an independent simpler map using first + second derivatives.
+//!
+//! The four response functions accept `u8` and `f32` images of one channel and scale their
+//! values as OpenCV does: each describes its factor. The response of a `u8` image is the one of
+//! the same image with intensities in `[0, 1]`.
 
-use alloc::vec::Vec;
+use alloc::{format, vec, vec::Vec};
+use core::any::Any;
 #[allow(unused_imports)]
 use num_traits::Float;
 
 use crate::core::error::{PureCvError, Result};
 use crate::core::types::{BorderTypes, Point2f, Size2i, TermCriteria, TermType};
+use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
-use crate::imgproc::derivatives::sobel;
-use crate::imgproc::filter::box_filter;
+use crate::imgproc::depth::{depth_of, Depth};
+use crate::imgproc::derivatives::{
+    column_filter_row_f32, row_filter_f32, scaled_deriv_kernels_f32, sobel,
+};
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
@@ -72,38 +80,35 @@ use rayon::prelude::*;
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Computes eigenvalues and eigenvectors of the symmetric 2×2 matrix:
-///   [a, b]
-///   [b, c]
+/// OpenCV's `eigen2x2`: `(λ1, λ2, x1, y1, x2, y2)` of the symmetric matrix `[a, b; b, c]`, with
+/// λ1 ≥ λ2, computed in `f64`. A matrix close to zero gives short or null eigenvectors.
 ///
-/// Returns (λ1, λ2, x1, y1, x2, y2) where λ1 ≥ λ2 and (xi, yi) are the
-/// corresponding unit eigenvectors.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L158-L213>
 #[inline]
-fn eigen_2x2(a: f32, b: f32, c: f32) -> (f32, f32, f32, f32, f32, f32) {
-    let tr = a + c;
-    let disc = ((a - c) * (a - c) + 4.0 * b * b).sqrt();
-    let lambda1 = (tr + disc) * 0.5;
-    let lambda2 = (tr - disc) * 0.5;
+fn eigen_2x2(a: f32, b: f32, c: f32) -> [f32; 6] {
+    let (a, b, c) = (a as f64, b as f64, c as f64);
+    let u = (a + c) * 0.5;
+    let v = ((a - c) * (a - c) * 0.25 + b * b).sqrt();
+    let (l1, l2) = (u + v, u - v);
 
-    let (x1, y1) = if b.abs() > f32::EPSILON {
-        let dx = b;
-        let dy = lambda1 - a;
-        let norm = (dx * dx + dy * dy).sqrt();
-        if norm > f32::EPSILON {
-            (dx / norm, dy / norm)
-        } else {
-            (1.0_f32, 0.0_f32)
+    let vector = |l: f64| -> (f32, f32) {
+        let mut x = b;
+        let mut y = l - a;
+        if x.abs() + y.abs() < 1e-4 {
+            y = b;
+            x = l - c;
+            let e = x.abs() + y.abs();
+            if e < 1e-4 {
+                let e = 1.0 / (e + f32::EPSILON as f64);
+                x *= e;
+                y *= e;
+            }
         }
-    } else if a >= c {
-        (1.0_f32, 0.0_f32)
-    } else {
-        (0.0_f32, 1.0_f32)
+        let d = 1.0 / (x * x + y * y + f64::EPSILON).sqrt();
+        ((x * d) as f32, (y * d) as f32)
     };
-
-    // Second eigenvector is perpendicular to the first.
-    let (x2, y2) = (-y1, x1);
-
-    (lambda1, lambda2, x1, y1, x2, y2)
+    let ((x1, y1), (x2, y2)) = (vector(l1), vector(l2));
+    [l1 as f32, l2 as f32, x1, y1, x2, y2]
 }
 
 /// Bilinear interpolation of a single-channel f32 matrix at a fractional position.
@@ -129,78 +134,204 @@ fn bilinear_interp_f32(mat: &Matrix<f32>, y: f64, x: f64) -> f32 {
     v00 * (1.0 - ax) * (1.0 - ay) + v01 * ax * (1.0 - ay) + v10 * (1.0 - ax) * ay + v11 * ax * ay
 }
 
-/// Builds the averaged structure tensor for `src` using a `block_size × block_size`
-/// box filter, returning `(Ixx_avg, Ixy_avg, Iyy_avg)` as three separate f32 matrices.
-fn compute_structure_tensor<T>(
+/// The pixels of an image of a depth the corner functions accept.
+enum CornerPixels<'a> {
+    U8(&'a [u8]),
+    F32(&'a [f32]),
+}
+
+/// Checks `src` as OpenCV does: `CV_8UC1` or `CV_32FC1`, not empty.
+fn corner_pixels<'a, T: 'static>(src: &'a Matrix<T>, name: &str) -> Result<CornerPixels<'a>> {
+    let len = match src.rows.checked_mul(src.cols) {
+        Some(len) if len > 0 && len <= src.data.len() => len,
+        _ => {
+            return Err(PureCvError::InvalidInput(format!(
+                "{name} needs a non-empty image with rows * cols elements"
+            )))
+        }
+    };
+    let image: &dyn Any = src;
+    let pixels = match depth_of::<T>() {
+        Some(Depth::U8) if src.channels == 1 => image
+            .downcast_ref::<Matrix<u8>>()
+            .map(|m| CornerPixels::U8(&m.data[..len])),
+        Some(Depth::F32) if src.channels == 1 => image
+            .downcast_ref::<Matrix<f32>>()
+            .map(|m| CornerPixels::F32(&m.data[..len])),
+        _ => None,
+    };
+    pixels.ok_or_else(|| {
+        PureCvError::InvalidInput(format!(
+            "{name} only supports single-channel u8 and f32 images"
+        ))
+    })
+}
+
+impl CornerPixels<'_> {
+    fn row_filter(&self, cols: usize, kernel: &[f32], border_type: BorderTypes) -> Vec<f32> {
+        match self {
+            Self::U8(data) => row_filter_f32(data, cols, kernel, border_type),
+            Self::F32(data) => row_filter_f32(data, cols, kernel, border_type),
+        }
+    }
+}
+
+/// The sums of `block` consecutive values of a row, as OpenCV's `RowSum<float, double>`.
+///
+/// Blocks of 3 and 5 add the terms of each sum; the others update a running sum, whose
+/// rounding errors OpenCV keeps too.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/box_filter.simd.hpp#L64-L172>
+fn row_sum(row: &[f32], block: i32, border_type: BorderTypes, dst: &mut [f64]) {
+    let cols = row.len() as i32;
+    let anchor = block / 2;
+    let at = |x: i32| -> f64 {
+        let x = border_interpolate(x, cols, border_type);
+        usize::try_from(x).map_or(0.0, |x| row[x] as f64)
+    };
+    if block == 3 || block == 5 {
+        let terms = |x: usize| {
+            let first = x as i32 - anchor;
+            (1..block).fold(at(first), |sum, k| sum + at(first + k))
+        };
+        let half = anchor as usize;
+        let inside = dst.len().saturating_sub(half);
+        for x in (0..half.min(dst.len())).chain(inside.max(half)..dst.len()) {
+            dst[x] = terms(x);
+        }
+        let inner = dst.iter_mut().skip(half);
+        if block == 3 {
+            for (d, w) in inner.zip(row.windows(3)) {
+                *d = w[0] as f64 + w[1] as f64 + w[2] as f64;
+            }
+        } else {
+            for (d, w) in inner.zip(row.windows(5)) {
+                *d = w[0] as f64 + w[1] as f64 + w[2] as f64 + w[3] as f64 + w[4] as f64;
+            }
+        }
+        return;
+    }
+    let mut sum = (0..block).fold(0.0, |sum, k| sum + at(k - anchor));
+    for (x, d) in dst.iter_mut().enumerate() {
+        *d = sum;
+        let x = x as i32;
+        if x + 1 < cols {
+            sum += at(x - anchor + block) - at(x - anchor);
+        }
+    }
+}
+
+/// OpenCV's `cornerEigenValsVecs` up to its box filter: the block sums of `dx²`, `dx·dy` and
+/// `dy²` of the scaled derivatives, as three planes of `rows * cols` values.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L237-L314>
+fn structure_tensor<T: 'static>(
     src: &Matrix<T>,
     block_size: i32,
     ksize: i32,
     border_type: BorderTypes,
-) -> Result<(Matrix<f32>, Matrix<f32>, Matrix<f32>)>
-where
-    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
-{
-    if src.channels != 1 {
-        return Err(PureCvError::InvalidInput(
-            "corner detection only supports single-channel images".into(),
-        ));
+    name: &str,
+) -> Result<Vec<f32>> {
+    let pixels = corner_pixels(src, name)?;
+    if block_size < 1 {
+        return Err(PureCvError::InvalidInput(format!(
+            "{name}: block_size must be positive"
+        )));
     }
-    if block_size < 1 || block_size % 2 == 0 {
-        return Err(PureCvError::InvalidInput(
-            "block_size must be a positive odd integer".into(),
-        ));
+    // Checked by the kernels below; a shift by more than 30 would overflow.
+    let aperture = if ksize > 0 { ksize.min(31) } else { 3 };
+    let mut scale = (1i32 << (aperture - 1)) as f64 * block_size as f64;
+    if ksize < 0 {
+        scale *= 2.0;
     }
+    if matches!(pixels, CornerPixels::U8(_)) {
+        scale *= 255.0;
+    }
+    let scale = 1.0 / scale;
+    let (dx_kx, dx_ky) = scaled_deriv_kernels_f32(1, 0, ksize, scale)?;
+    let (dy_kx, dy_ky) = scaled_deriv_kernels_f32(0, 1, ksize, scale)?;
 
-    // Convert to f32 to avoid saturation during gradient computation.
-    let src_f32 = src.convert_to::<f32>()?;
+    let (rows, cols) = (src.rows, src.cols);
+    let dx_rows = pixels.row_filter(cols, &dx_kx, border_type);
+    let dy_rows = pixels.row_filter(cols, &dy_kx, border_type);
 
-    let ix: Matrix<f32> = sobel(&src_f32, 1, 0, ksize, 1.0, 0.0, border_type)?;
-    let iy: Matrix<f32> = sobel(&src_f32, 0, 1, ksize, 1.0, 0.0, border_type)?;
-
-    let rows = src.rows;
-    let cols = src.cols;
-    let n = rows * cols;
-
-    // Compute element-wise products.
-    let mut ixx = Matrix::<f32>::new(rows, cols, 1);
-    let mut ixy = Matrix::<f32>::new(rows, cols, 1);
-    let mut iyy = Matrix::<f32>::new(rows, cols, 1);
-
-    ixx.data
-        .iter_mut()
-        .zip(ix.data.iter())
-        .take(n)
-        .for_each(|(xx, gx)| {
-            *xx = *gx * *gx;
+    // The row pass of the box filter.
+    let mut row_sums = vec![0.0f64; dx_rows.len() * 3];
+    row_sums
+        .par_chunks_mut(cols * 3)
+        .enumerate()
+        .for_each(|(y, sums)| {
+            let mut dx = vec![0.0f32; cols];
+            let mut dy = vec![0.0f32; cols];
+            let mut product = vec![0.0f32; cols];
+            column_filter_row_f32(&dx_rows, y, &dx_ky, border_type, &mut dx);
+            column_filter_row_f32(&dy_rows, y, &dy_ky, border_type, &mut dy);
+            let factors = [(&dx, &dx), (&dx, &dy), (&dy, &dy)];
+            for (sums, (f, g)) in sums.chunks_exact_mut(cols).zip(factors) {
+                for ((p, f), g) in product.iter_mut().zip(f).zip(g) {
+                    *p = f * g;
+                }
+                row_sum(&product, block_size, border_type, sums);
+            }
         });
+    drop((dx_rows, dy_rows));
 
-    ixy.data
-        .iter_mut()
-        .zip(ix.data.iter())
-        .zip(iy.data.iter())
-        .take(n)
-        .for_each(|((xy, gx), gy)| {
-            *xy = *gx * *gy;
+    // The column pass, OpenCV's `ColumnSum<double, float>`: a running sum down the image, whose
+    // rounding errors decide the last bits, so it cannot start again in the middle. The three
+    // sums are independent.
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/box_filter.simd.hpp#L175-L272
+    let anchor = block_size / 2;
+    let zeros = vec![0.0f64; cols];
+    let mut tensor = vec![0.0f32; row_sums.len()];
+    tensor
+        .par_chunks_mut(rows * cols)
+        .enumerate()
+        .for_each(|(plane, tensor)| {
+            let row = |y: i32| -> &[f64] {
+                let y = border_interpolate(y, rows as i32, border_type);
+                usize::try_from(y).map_or(&zeros[..], |y| {
+                    let start = (y * 3 + plane) * cols;
+                    &row_sums[start..start + cols]
+                })
+            };
+            let mut sum = vec![0.0f64; cols];
+            for k in 0..block_size - 1 {
+                for (s, v) in sum.iter_mut().zip(row(k - anchor)) {
+                    *s += v;
+                }
+            }
+            for (y, out) in tensor.chunks_exact_mut(cols).enumerate() {
+                let first = y as i32 - anchor;
+                let (added, removed) = (row(first + (block_size - 1)), row(first));
+                for (((out, s), a), r) in out.iter_mut().zip(&mut sum).zip(added).zip(removed) {
+                    let total = *s + a;
+                    *out = total as f32;
+                    *s = total - r;
+                }
+            }
         });
+    Ok(tensor)
+}
 
-    iyy.data
-        .iter_mut()
-        .zip(iy.data.iter())
-        .take(n)
-        .for_each(|(yy, gy)| {
-            *yy = *gy * *gy;
+/// Applies `f` to the three block sums `(Σdx², Σdx·dy, Σdy²)` of every pixel.
+fn map_tensor<const N: usize>(
+    rows: usize,
+    cols: usize,
+    tensor: &[f32],
+    f: impl Fn(f32, f32, f32) -> [f32; N] + Sync,
+) -> Matrix<f32> {
+    let mut dst = Matrix::<f32>::new(rows, cols, N);
+    dst.data
+        .par_chunks_mut(cols * N)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let plane = |i: usize| &tensor[(i * rows + y) * cols..(i * rows + y + 1) * cols];
+            let (a, b, c) = (plane(0), plane(1), plane(2));
+            for (((d, &a), &b), &c) in dst_row.chunks_mut(N).zip(a).zip(b).zip(c) {
+                d.copy_from_slice(&f(a, b, c));
+            }
         });
-
-    // Smooth each component with a box filter.
-    use crate::core::types::{Point2i, Size2i};
-    let ksize_s = Size2i::new(block_size, block_size);
-    let anchor = Point2i::new(-1, -1);
-
-    let ixx_avg = box_filter(&ixx, ksize_s, anchor, true, border_type)?;
-    let ixy_avg = box_filter(&ixy, ksize_s, anchor, true, border_type)?;
-    let iyy_avg = box_filter(&iyy, ksize_s, anchor, true, border_type)?;
-
-    Ok((ixx_avg, ixy_avg, iyy_avg))
+    dst
 }
 
 // ---------------------------------------------------------------------------
@@ -209,19 +340,39 @@ where
 
 /// Calculates eigenvalues and eigenvectors of image blocks for corner detection.
 ///
-/// For each pixel the function computes the 2×2 neighbourhood covariance matrix
-/// of the image derivatives (structure tensor), applies a `block_size×block_size`
-/// averaging box filter, then finds its eigenvalues and eigenvectors.
+/// For each pixel the function sums the products of the image derivatives over a
+/// `block_size×block_size` neighbourhood (structure tensor), then finds the eigenvalues and
+/// eigenvectors of that 2×2 matrix.
 ///
 /// The output is a **6-channel** `f32` matrix where each pixel stores:
 /// `(λ1, λ2, x1, y1, x2, y2)` — eigenvalues sorted so λ1 ≥ λ2, and the
-/// corresponding unit eigenvectors `(x1,y1)`, `(x2,y2)`.
+/// corresponding eigenvectors `(x1,y1)`, `(x2,y2)`.
+///
+/// # OpenCV parity
+///
+/// A port of the scalar code of OpenCV 4.10.0's `cornerEigenValsAndVecs`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L657-L669>). The
+/// derivatives are multiplied by `1 / (2^(ksize - 1) * block_size)` (ksize 3 for Scharr, halved
+/// again when `ksize < 0`) and by a further `1 / 255` for a `u8` image, and the block is summed,
+/// not averaged. The eigenvectors have OpenCV's sign and unit length, except where the block is
+/// nearly flat: there they are shorter, and null where it is flat.
+///
+/// The values are those of OpenCV's generic CPU path, bit for bit. A default `cv2` run, with
+/// AVX2 dispatch, can differ in the last bits. The exception is `block_size` 1 with block sums
+/// that are not finite (a NaN, infinite or huge pixel): they give NaN in the rest of the column
+/// here, while OpenCV starts the column sum again with each batch of rows it filters.
 ///
 /// # Arguments
-/// * `src`        — Single-channel input image (any numeric type).
-/// * `block_size` — Neighbourhood size; must be a positive odd integer.
-/// * `ksize`      — Aperture size for the Sobel operator (3, 5, or −1 for Scharr).
-/// * `border_type`— Border extrapolation method.
+/// * `src`        — Single-channel `u8` or `f32` image.
+/// * `block_size` — Neighbourhood size, odd or even, at least 1.
+/// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
+///   are accepted here: the image wraps around, or is surrounded by zeros.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
+/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
 pub fn corner_eigen_vals_and_vecs<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -231,31 +382,9 @@ pub fn corner_eigen_vals_and_vecs<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    let (ixx, ixy, iyy) = compute_structure_tensor(src, block_size, ksize, border_type)?;
-
-    let rows = src.rows;
-    let cols = src.cols;
-
-    // Output: 6 channels per pixel: (λ1, λ2, x1, y1, x2, y2)
-    let mut dst = Matrix::<f32>::new(rows, cols, 6);
-
-    dst.data
-        .par_chunks_mut(6)
-        .enumerate()
-        .for_each(|(i, pixel)| {
-            let a = ixx.data[i];
-            let b = ixy.data[i];
-            let c = iyy.data[i];
-            let (lam1, lam2, x1, y1, x2, y2) = eigen_2x2(a, b, c);
-            pixel[0] = lam1;
-            pixel[1] = lam2;
-            pixel[2] = x1;
-            pixel[3] = y1;
-            pixel[4] = x2;
-            pixel[5] = y2;
-        });
-
-    Ok(dst)
+    let name = "corner_eigen_vals_and_vecs";
+    let tensor = structure_tensor(src, block_size, ksize, border_type, name)?;
+    Ok(map_tensor(src.rows, src.cols, &tensor, eigen_2x2))
 }
 
 /// Calculates the minimal eigenvalue of the gradient covariance matrix for each pixel.
@@ -263,11 +392,30 @@ where
 /// This is the **Shi-Tomasi** corner response function. The output is a single-channel
 /// `f32` matrix where larger values indicate stronger corners.
 ///
+/// # OpenCV parity
+///
+/// A port of the scalar code of OpenCV 4.10.0's `cornerMinEigenVal`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L550-L572>). The
+/// derivatives are multiplied by `1 / (2^(ksize - 1) * block_size)` (ksize 3 for Scharr, halved
+/// again when `ksize < 0`) and by a further `1 / 255` for a `u8` image, and the block is summed,
+/// not averaged.
+///
+/// The values are those of OpenCV's generic CPU path, bit for bit. A default `cv2` run, with
+/// AVX2 dispatch, can differ in the last bits. The exception is `block_size` 1 with block sums
+/// that are not finite (a NaN, infinite or huge pixel): they give NaN in the rest of the column
+/// here, while OpenCV starts the column sum again with each batch of rows it filters.
+///
 /// # Arguments
-/// * `src`        — Single-channel input image.
-/// * `block_size` — Neighbourhood size; must be a positive odd integer.
-/// * `ksize`      — Aperture size for the Sobel operator.
-/// * `border_type`— Border extrapolation method.
+/// * `src`        — Single-channel `u8` or `f32` image.
+/// * `block_size` — Neighbourhood size, odd or even, at least 1.
+/// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
+///   are accepted here: the image wraps around, or is surrounded by zeros.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
+/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
 pub fn corner_min_eigen_val<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -277,23 +425,13 @@ pub fn corner_min_eigen_val<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    let (ixx, ixy, iyy) = compute_structure_tensor(src, block_size, ksize, border_type)?;
-
-    let rows = src.rows;
-    let cols = src.cols;
-
-    let mut dst = Matrix::<f32>::new(rows, cols, 1);
-
-    dst.data.iter_mut().enumerate().for_each(|(i, v)| {
-        let a = ixx.data[i];
-        let b = ixy.data[i];
-        let c = iyy.data[i];
-        let tr = a + c;
-        let disc = ((a - c) * (a - c) + 4.0 * b * b).sqrt();
-        *v = (tr - disc) * 0.5; // minimum eigenvalue
-    });
-
-    Ok(dst)
+    let name = "corner_min_eigen_val";
+    let tensor = structure_tensor(src, block_size, ksize, border_type, name)?;
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L93-L99
+    Ok(map_tensor(src.rows, src.cols, &tensor, |a, b, c| {
+        let (a, c) = (a * 0.5, c * 0.5);
+        [(a + c) - ((a - c) * (a - c) + b * b).sqrt()]
+    }))
 }
 
 /// Harris corner detector.
@@ -303,12 +441,27 @@ where
 /// corners; large negative values indicate edges; values near zero indicate
 /// flat regions.
 ///
+/// # OpenCV parity
+///
+/// A port of the scalar code of OpenCV 4.10.0's `cornerHarris`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L634-L654>). The
+/// derivatives are multiplied by `1 / (2^(ksize - 1) * block_size)` (ksize 3 for Scharr, halved
+/// again when `ksize < 0`) and by a further `1 / 255` for a `u8` image, and the block is summed,
+/// not averaged. `k · trace²` is computed in `f64`; OpenCV's vector code computes it in `f32`,
+/// so its output can differ, by less than about 1e-6 of the largest value of the map.
+///
 /// # Arguments
-/// * `src`        — Single-channel input image.
-/// * `block_size` — Neighbourhood size; must be a positive odd integer.
-/// * `ksize`      — Aperture size for the Sobel operator.
+/// * `src`        — Single-channel `u8` or `f32` image.
+/// * `block_size` — Neighbourhood size, odd or even, at least 1.
+/// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
 /// * `k`          — Harris detector free parameter (typically 0.04–0.06).
-/// * `border_type`— Border extrapolation method.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
+///   are accepted here: the image wraps around, or is surrounded by zeros.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
+/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
 pub fn corner_harris<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -319,24 +472,12 @@ pub fn corner_harris<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    let (ixx, ixy, iyy) = compute_structure_tensor(src, block_size, ksize, border_type)?;
-
-    let rows = src.rows;
-    let cols = src.cols;
-    let k_f32 = k as f32;
-
-    let mut dst = Matrix::<f32>::new(rows, cols, 1);
-
-    dst.data.iter_mut().enumerate().for_each(|(i, v)| {
-        let a = ixx.data[i];
-        let b = ixy.data[i];
-        let c = iyy.data[i];
-        let det = a * c - b * b;
-        let tr = a + c;
-        *v = det - k_f32 * tr * tr;
-    });
-
-    Ok(dst)
+    let tensor = structure_tensor(src, block_size, ksize, border_type, "corner_harris")?;
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L147-L153
+    Ok(map_tensor(src.rows, src.cols, &tensor, |a, b, c| {
+        let trace = (a + c) as f64;
+        [((a * c - b * b) as f64 - k * trace * trace) as f32]
+    }))
 }
 
 /// Determines strong corners on an image.
@@ -345,7 +486,7 @@ where
 /// non-maximum suppression and minimum-distance enforcement.
 ///
 /// # Arguments
-/// * `src`                — Single-channel input image.
+/// * `src`                — Single-channel `u8` or `f32` image; any other is `InvalidInput`.
 /// * `max_corners`        — Maximum number of corners to return; ≤ 0 means unlimited.
 /// * `quality_level`      — Fraction of the best corner response; corners below
 ///   `quality_level × max_response` are discarded.
@@ -577,14 +718,29 @@ where
 
 /// Calculates a feature map for corner detection.
 ///
-/// Computes `Ix² · Iyy + Iy² · Ixx − 2 · Ix · Iy · Ixy` for each pixel,
-/// where `Ix`, `Iy` are first-order and `Ixx`, `Ixy`, `Iyy` are second-order
-/// Sobel derivatives with aperture `ksize`.  Large values indicate corners.
+/// Computes `Dx² · Dyy + Dy² · Dxx − 2 · Dx · Dy · Dxy` for each pixel, where `Dx`, `Dy` are
+/// the first-order and `Dxx`, `Dyy`, `Dxy` the second-order Sobel derivatives of the image
+/// with aperture `ksize`.  Corners are the local extrema of the map.
+///
+/// # OpenCV parity
+///
+/// A port of the scalar code of OpenCV 4.10.0's `preCornerDetect`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L672-L737>).
+/// The map is multiplied by `1 / 2^(3 * (ksize - 1))`, and by a further `1 / 255³` for a `u8`
+/// image. OpenCV's vector code adds some terms in another order and rounds that factor to
+/// `f32`, so its output can differ, by less than about 1e-6 of the largest value of the map.
 ///
 /// # Arguments
-/// * `src`        — Single-channel input image.
-/// * `ksize`      — Aperture size for the Sobel operator (3, 5, or −1 for Scharr).
-/// * `border_type`— Border extrapolation method.
+/// * `src`        — Single-channel `u8` or `f32` image.
+/// * `ksize`      — Aperture of the Sobel operator: odd, from 1 to 31. Scharr (`ksize <= 0`)
+///   has no second-order kernel.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
+///   are accepted here: the image wraps around, or is surrounded by zeros.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
+/// than one channel or is empty, and a `ksize` that is even, below 1 or above 31.
 pub fn pre_corner_detect<T>(
     src: &Matrix<T>,
     ksize: i32,
@@ -593,36 +749,45 @@ pub fn pre_corner_detect<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    if src.channels != 1 {
+    let pixels = corner_pixels(src, "pre_corner_detect")?;
+    if ksize <= 0 {
         return Err(PureCvError::InvalidInput(
-            "pre_corner_detect only supports single-channel images".into(),
+            "pre_corner_detect: ksize must be positive, Scharr has no second derivative".into(),
         ));
     }
+    // The kernels of order 0, 1 and 2, the same along x and y; they check ksize.
+    let (k1, k0) = scaled_deriv_kernels_f32(1, 0, ksize, 1.0)?;
+    let (k2, _) = scaled_deriv_kernels_f32(2, 0, ksize, 1.0)?;
+    let mut factor = (1i32 << (ksize - 1)) as f64;
+    if matches!(pixels, CornerPixels::U8(_)) {
+        factor *= 255.0;
+    }
+    let factor = 1.0 / (factor * factor * factor);
 
-    let src_f32 = src.convert_to::<f32>()?;
-
-    // First derivatives.
-    let ix: Matrix<f32> = sobel(&src_f32, 1, 0, ksize, 1.0, 0.0, border_type)?;
-    let iy: Matrix<f32> = sobel(&src_f32, 0, 1, ksize, 1.0, 0.0, border_type)?;
-
-    // Second derivatives (computed from first derivatives, halved as in OpenCV).
-    let ixx: Matrix<f32> = sobel(&ix, 1, 0, ksize, 0.5, 0.0, border_type)?;
-    let iyy: Matrix<f32> = sobel(&iy, 0, 1, ksize, 0.5, 0.0, border_type)?;
-    let ixy: Matrix<f32> = sobel(&ix, 0, 1, ksize, 0.5, 0.0, border_type)?;
-
-    let rows = src.rows;
     let cols = src.cols;
+    let rows0 = pixels.row_filter(cols, &k0, border_type);
+    let rows1 = pixels.row_filter(cols, &k1, border_type);
+    let rows2 = pixels.row_filter(cols, &k2, border_type);
 
-    let mut dst = Matrix::<f32>::new(rows, cols, 1);
-
-    dst.data.iter_mut().enumerate().for_each(|(i, v)| {
-        let gx = ix.data[i];
-        let gy = iy.data[i];
-        let gxx = ixx.data[i];
-        let gxy = ixy.data[i];
-        let gyy = iyy.data[i];
-        *v = gx * gx * gyy + gy * gy * gxx - 2.0 * gx * gy * gxy;
-    });
-
+    let mut dst = Matrix::<f32>::new(src.rows, cols, 1);
+    dst.data
+        .par_chunks_mut(cols)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let column = |buf: &[f32], kernel: &[f32]| -> Vec<f32> {
+                let mut row = vec![0.0f32; cols];
+                column_filter_row_f32(buf, y, kernel, border_type, &mut row);
+                row
+            };
+            let (dx, dy) = (column(&rows1, &k0), column(&rows0, &k1));
+            let (d2x, d2y) = (column(&rows2, &k0), column(&rows0, &k2));
+            let dxy = column(&rows1, &k1);
+            let first = dx.iter().zip(&dy);
+            let second = d2x.iter().zip(&d2y).zip(&dxy);
+            for ((d, (dx, dy)), ((d2x, d2y), dxy)) in dst_row.iter_mut().zip(first).zip(second) {
+                let v = dx * dx * d2y + dy * dy * d2x - 2.0 * dx * dy * dxy;
+                *d = (factor * v as f64) as f32;
+            }
+        });
     Ok(dst)
 }

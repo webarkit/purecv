@@ -763,6 +763,181 @@ where
     Ok(dst)
 }
 
+/// The kernels of OpenCV's `Sobel` / `Scharr` (`ksize <= 0`) with a `CV_32F` output: `f32`
+/// coefficients, with `scale` applied to the smoothing kernel before filtering.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/deriv.cpp#L427-L439>
+pub(crate) fn scaled_deriv_kernels_f32(
+    dx: i32,
+    dy: i32,
+    ksize: i32,
+    scale: f64,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let (kx, ky) = get_deriv_kernels(dx, dy, ksize, false)?;
+    let to_f32 = |k: Vec<f64>, scale: f64| -> Vec<f32> {
+        k.into_iter().map(|v| v as f32 * scale as f32).collect()
+    };
+    Ok(if dx == 0 {
+        (to_f32(kx, scale), to_f32(ky, 1.0))
+    } else {
+        (to_f32(kx, 1.0), to_f32(ky, scale))
+    })
+}
+
+/// The row pass of OpenCV's `sepFilter2D` on a `u8` or `f32` image of one channel, into an
+/// `f32` buffer of the image's size. `kernel` is symmetric or antisymmetric, of odd length.
+///
+/// A port of the scalar code, which fixes the last bits: an `f32` image and up to 5
+/// coefficients take `SymmRowSmallFilter`, anything else `RowFilter`.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L2386-L2577>
+pub(crate) fn row_filter_f32<T>(
+    src: &[T],
+    cols: usize,
+    kernel: &[f32],
+    border_type: BorderTypes,
+) -> Vec<f32>
+where
+    T: Copy + Into<f32> + Send + Sync + 'static,
+{
+    let half = kernel.len() / 2;
+    let small = kernel.len() <= 5 && core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>();
+    let mut dst = vec![0.0f32; src.len()];
+    dst.par_chunks_mut(cols.max(1))
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let row = &src[y * cols..(y + 1) * cols];
+            let border = |x: i32| -> f32 {
+                let x = border_interpolate(x, cols as i32, border_type);
+                usize::try_from(x).map_or(0.0, |x| row[x].into())
+            };
+            // The row with `half` border pixels on each side.
+            let mut ext: Vec<f32> = Vec::with_capacity(cols + 2 * half);
+            ext.extend((0..half).map(|i| border(i as i32 - half as i32)));
+            ext.extend(row.iter().map(|&v| -> f32 { v.into() }));
+            ext.extend((0..half).map(|i| border((cols + i) as i32)));
+            if small {
+                symm_row_small_f32(&ext, kernel, dst_row);
+            } else {
+                for (d, &v) in dst_row.iter_mut().zip(&ext) {
+                    *d = kernel[0] * v;
+                }
+                for (k, &f) in kernel.iter().enumerate().skip(1) {
+                    for (d, &v) in dst_row.iter_mut().zip(&ext[k..]) {
+                        *d += f * v;
+                    }
+                }
+            }
+        });
+    dst
+}
+
+/// OpenCV's `SymmRowSmallFilter` for 1, 3 or 5 coefficients. `ext` is the row with its border.
+///
+/// The scalar loop takes the pixels two at a time, with a shortcut for some kernels. The last
+/// pixel of an odd width takes the plain sum, which adds the terms in another order.
+fn symm_row_small_f32(ext: &[f32], kernel: &[f32], dst: &mut [f32]) {
+    fn apply<const N: usize>(dst: &mut [f32], ext: &[f32], f: impl Fn(&[f32; N]) -> f32) {
+        for (d, w) in dst.iter_mut().zip(ext.windows(N)) {
+            if let Ok(w) = w.try_into() {
+                *d = f(w);
+            }
+        }
+    }
+
+    let half = kernel.len() / 2;
+    let kx = &kernel[half..];
+    let symmetrical = kernel[0] == kernel[kernel.len() - 1];
+    let pairs = dst.len() & !1;
+    let (dst, last) = dst.split_at_mut(pairs);
+    match (symmetrical, kx) {
+        (true, &[k0]) => apply::<1>(dst, ext, |s| s[0] * k0),
+        (true, &[k0, k1]) if k0 == 2.0 && k1 == 1.0 => {
+            apply::<3>(dst, ext, |s| s[0] + s[1] * 2.0 + s[2]);
+        }
+        (true, &[k0, k1]) if k0 == -2.0 && k1 == 1.0 => {
+            apply::<3>(dst, ext, |s| s[0] - s[1] * 2.0 + s[2]);
+        }
+        (true, &[k0, k1]) => apply::<3>(dst, ext, |s| s[1] * k0 + (s[0] + s[2]) * k1),
+        (true, &[k0, k1, k2]) if k0 == -2.0 && k1 == 0.0 && k2 == 1.0 => {
+            apply::<5>(dst, ext, |s| -2.0 * s[2] + s[0] + s[4]);
+        }
+        (true, &[k0, k1, k2]) => apply::<5>(dst, ext, |s| {
+            s[2] * k0 + (s[1] + s[3]) * k1 + (s[0] + s[4]) * k2
+        }),
+        (false, &[_, k1]) => apply::<3>(dst, ext, |s| (s[2] - s[0]) * k1),
+        (false, &[_, k1, k2]) => apply::<5>(dst, ext, |s| (s[3] - s[1]) * k1 + (s[4] - s[0]) * k2),
+        _ => {}
+    }
+    if let Some(d) = last.first_mut() {
+        let s = &ext[pairs..];
+        *d = kx[0] * s[half];
+        for (k, &f) in kx.iter().enumerate().skip(1) {
+            let (l, r) = (s[half - k], s[half + k]);
+            *d += f * if symmetrical { r + l } else { r - l };
+        }
+    }
+}
+
+/// Row `y` of the column pass that follows [`row_filter_f32`], into `dst`. `buf` is its output.
+///
+/// A port of the scalar code of OpenCV's `SymmColumnSmallFilter` (3 coefficients) and
+/// `SymmColumnFilter` with `delta` 0.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L2652-L2918>
+pub(crate) fn column_filter_row_f32(
+    buf: &[f32],
+    y: usize,
+    kernel: &[f32],
+    border_type: BorderTypes,
+    dst: &mut [f32],
+) {
+    let cols = dst.len();
+    let rows = (buf.len() / cols.max(1)) as i32;
+    let half = kernel.len() / 2;
+    let ky = &kernel[half..];
+    let symmetrical = kernel[0] == kernel[kernel.len() - 1];
+    // A row without a source (a constant border) is 0. Only the first and last rows need it.
+    let inside = y >= half && y + half < rows as usize;
+    let zeros = vec![0.0f32; if inside { 0 } else { cols }];
+    let row = |dy: i32| -> &[f32] {
+        let y = border_interpolate(y as i32 + dy, rows, border_type);
+        usize::try_from(y).map_or(&zeros[..], |y| &buf[y * cols..(y + 1) * cols])
+    };
+
+    if let &[k0, k1] = ky {
+        let terms = row(-1).iter().zip(row(0)).zip(row(1));
+        let dst = dst.iter_mut().zip(terms);
+        if !symmetrical {
+            dst.for_each(|(d, ((s0, _), s2))| *d = (s2 - s0) * k1);
+        } else if k0 == 2.0 && k1 == 1.0 {
+            dst.for_each(|(d, ((s0, s1), s2))| *d = s0 + s1 * 2.0 + s2);
+        } else if k0 == -2.0 && k1 == 1.0 {
+            dst.for_each(|(d, ((s0, s1), s2))| *d = s0 - s1 * 2.0 + s2);
+        } else {
+            dst.for_each(|(d, ((s0, s1), s2))| *d = (s0 + s2) * k1 + s1 * k0);
+        }
+        return;
+    }
+    if symmetrical {
+        for (d, s) in dst.iter_mut().zip(row(0)) {
+            *d = ky[0] * s;
+        }
+    } else {
+        dst.fill(0.0);
+    }
+    for (k, &f) in ky.iter().enumerate().skip(1) {
+        let terms = row(k as i32).iter().zip(row(-(k as i32)));
+        for (d, (below, above)) in dst.iter_mut().zip(terms) {
+            *d += f * if symmetrical {
+                below + above
+            } else {
+                below - above
+            };
+        }
+    }
+}
+
 // Helper: OpenCV's generic `Filter2D` with a 3x3 kernel. Each sum starts from `delta`, takes
 // the non-zero coefficients in row-major order and is kept in `K`, without fused multiply-add:
 // the order and the precision of the steps decide the last bits. `K` is f64 for an f64 image

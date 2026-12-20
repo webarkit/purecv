@@ -728,6 +728,38 @@ mod imgproc_tests {
         }
     }
 
+    /// Images smaller than the block and the kernels, with every border, and a matrix whose data
+    /// is shorter than its size: no panic, and finite values.
+    #[test]
+    fn test_corner_responses_small_and_malformed_images() {
+        let borders = [
+            BorderTypes::Constant,
+            BorderTypes::Replicate,
+            BorderTypes::Reflect,
+            BorderTypes::Wrap,
+            BorderTypes::Reflect101,
+            BorderTypes::Transparent,
+            BorderTypes::Isolated,
+        ];
+        for (rows, cols) in [(1, 1), (1, 4), (3, 1), (2, 3)] {
+            let data = (0..rows * cols).map(|i| (i * i) as f32).collect();
+            let src = Matrix::<f32>::from_vec(rows, cols, 1, data);
+            for border in borders {
+                for (block, ksize) in [(1, 1), (3, -1), (5, 5), (6, 7)] {
+                    let r = corner_eigen_vals_and_vecs(&src, block, ksize, border).unwrap();
+                    assert!(r.data.iter().all(|v| v.is_finite()));
+                    let r = pre_corner_detect(&src, ksize.max(1), border).unwrap();
+                    assert!(r.data.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+
+        let mut short = Matrix::<u8>::new(4, 4, 1);
+        short.data.truncate(15);
+        assert!(corner_harris(&short, 3, 3, 0.04, BorderTypes::Reflect101).is_err());
+        assert!(pre_corner_detect(&short, 3, BorderTypes::Reflect101).is_err());
+    }
+
     #[test]
     fn test_good_features_to_track_count() {
         let src = make_corner_image();

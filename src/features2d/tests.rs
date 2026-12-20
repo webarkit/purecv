@@ -687,18 +687,23 @@ fn test_compute_orientation_never_returns_360() {
     assert!((0.0..360.0).contains(&angle), "angle = {angle}");
 }
 
+/// Pins every bit of `harris_at` to the values it had at commit fb0d1b7 (purecv's own values,
+/// not OpenCV's): FNV-1a of the little-endian `f32` bits at every pixel, row by row.
+///
+/// Up to fb0d1b7 this test compared `harris_at` with `corner_harris`. That function now scales
+/// the derivatives and sums the block like OpenCV's `cornerHarris` (#243), while ORB keeps its
+/// own response, so the two are no longer comparable.
 #[test]
-fn test_harris_at_matches_corner_harris_everywhere() {
-    for (rows, cols, seed) in [(17, 23, 9u64), (9, 12, 3)] {
+fn test_harris_at_keeps_its_fb0d1b7_bits() {
+    for (rows, cols, seed, want) in [(17, 23, 9u64, 606_524_559u32), (9, 12, 3, 3_152_241_446)] {
         let img = lcg_textured(rows, cols, seed);
-        let full =
-            crate::imgproc::corner_harris(&img, 3, 3, 0.04, BorderTypes::Reflect101).unwrap();
+        let mut bytes = Vec::with_capacity(rows * cols * 4);
         for y in 0..rows {
             for x in 0..cols {
-                let want = *full.get(y, x, 0).unwrap();
-                assert_eq!(harris_at(&img, x, y).to_bits(), want.to_bits(), "({x},{y})");
+                bytes.extend_from_slice(&harris_at(&img, x, y).to_le_bytes());
             }
         }
+        assert_eq!(fnv1a32(&bytes), want, "{rows}x{cols} seed {seed}");
     }
 }
 
