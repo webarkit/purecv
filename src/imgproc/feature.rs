@@ -45,7 +45,7 @@
 //!     ↓                 ↘
 //! corner_min_eigen_val   corner_harris
 //!     ↘                 ↙
-//!     good_features_to_track   ← outputs Vec<Point2f>
+//!     good_features_to_track   ← outputs Vec<Point2f>; `_with` adds a mask and the responses
 //!           ↓
 //!      corner_sub_pix           ← sub-pixel refinement (issue #24)
 //! ```
@@ -62,6 +62,7 @@ use core::any::Any;
 use num_traits::Float;
 
 use crate::core::error::{PureCvError, Result};
+use crate::core::saturate::round_half_even;
 use crate::core::types::{BorderTypes, Point2f, Size2i, TermCriteria, TermType};
 use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
@@ -334,6 +335,89 @@ fn map_tensor<const N: usize>(
     dst
 }
 
+/// Checks the mask of `goodFeaturesToTrack`: one channel and the size of the image.
+fn mask_pixels(mask: &Matrix<u8>, rows: usize, cols: usize) -> Result<&[u8]> {
+    let same = mask.channels == 1 && (mask.rows, mask.cols) == (rows, cols);
+    rows.checked_mul(cols)
+        .filter(|_| same)
+        .and_then(|len| mask.data.get(..len))
+        .ok_or_else(|| {
+            PureCvError::InvalidInput(
+                "good_features_to_track needs a single-channel mask of the image's size".into(),
+            )
+        })
+}
+
+/// The maximum that OpenCV's `minMaxLoc` finds inside `mask`: NaNs are skipped, and it is 0 when
+/// the mask has no value below infinity.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/minmax.cpp#L1567-L1580>
+fn max_response(response: &[f32], mask: Option<&[u8]>) -> f32 {
+    let max = |max: f32, v: f32| if v > max { v } else { max };
+    let Some(mask) = mask else {
+        return response.iter().copied().fold(f32::NEG_INFINITY, max);
+    };
+    let inside = || response.iter().zip(mask).filter(|(_, &m)| m != 0);
+    if inside().any(|(&v, _)| v < f32::INFINITY) {
+        inside().map(|(&v, _)| v).fold(f32::NEG_INFINITY, max)
+    } else {
+        0.0
+    }
+}
+
+/// The grid of `goodFeaturesToTrack`: the corners taken so far, by cells of `min_distance`
+/// pixels, so that only the 3x3 cells around a pixel are searched.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/featureselect.cpp#L451-L525>
+struct CornerGrid {
+    cell_size: usize,
+    cols: usize,
+    /// The last corner of each cell, as its index + 1, or 0.
+    last: Vec<usize>,
+    /// The corner of the same cell before each corner, in the same form.
+    previous: Vec<usize>,
+    min_distance_sq: f64,
+}
+
+impl CornerGrid {
+    /// `min_distance >= 1`. A cell is never larger than the image, which gives the same corners.
+    fn new(rows: usize, cols: usize, min_distance: f64) -> Self {
+        let cell_size = round_half_even(min_distance.min(rows.max(cols) as f64)) as usize;
+        let grid_cols = cols.div_ceil(cell_size);
+        Self {
+            cell_size,
+            cols: grid_cols,
+            last: vec![0; rows.div_ceil(cell_size) * grid_cols],
+            previous: Vec::new(),
+            min_distance_sq: min_distance * min_distance,
+        }
+    }
+
+    /// Adds the pixel as the next of `corners` and returns `true`, unless one of them is closer
+    /// than the distance.
+    fn insert(&mut self, y: usize, x: usize, corners: &[Point2f]) -> bool {
+        let (cell_y, cell_x) = (y / self.cell_size, x / self.cell_size);
+        let grid_rows = self.last.len() / self.cols;
+        for gy in cell_y.saturating_sub(1)..(cell_y + 2).min(grid_rows) {
+            for gx in cell_x.saturating_sub(1)..(cell_x + 2).min(self.cols) {
+                let mut corner = self.last[gy * self.cols + gx];
+                while corner != 0 {
+                    let p = corners[corner - 1];
+                    let (dx, dy) = (x as f32 - p.x, y as f32 - p.y);
+                    if ((dx * dx + dy * dy) as f64) < self.min_distance_sq {
+                        return false;
+                    }
+                    corner = self.previous[corner - 1];
+                }
+            }
+        }
+        let last = &mut self.last[cell_y * self.cols + cell_x];
+        self.previous.push(*last);
+        *last = corners.len() + 1;
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -480,16 +564,48 @@ where
     }))
 }
 
+/// The parameters of [`good_features_to_track_with`] that have a default in OpenCV.
+///
+/// ```
+/// use purecv::imgproc::GoodFeaturesParams;
+///
+/// let params = GoodFeaturesParams { gradient_size: 5, ..Default::default() };
+/// assert_eq!((params.block_size, params.use_harris_detector), (3, false));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoodFeaturesParams {
+    /// Neighbourhood size for the structure tensor, at least 1. OpenCV's default is 3.
+    pub block_size: i32,
+    /// Aperture of the Sobel operator: odd, up to 31; `<= 0` is Scharr. OpenCV's default is 3.
+    pub gradient_size: i32,
+    /// Use the Harris response (`true`) or the minimal eigenvalue (`false`, the default).
+    pub use_harris_detector: bool,
+    /// Free parameter of the Harris detector, 0.04 by default.
+    pub harris_k: f64,
+}
+
+impl Default for GoodFeaturesParams {
+    fn default() -> Self {
+        Self {
+            block_size: 3,
+            gradient_size: 3,
+            use_harris_detector: false,
+            harris_k: 0.04,
+        }
+    }
+}
+
 /// Determines strong corners on an image.
 ///
-/// This is the Shi-Tomasi / Harris corner detector with quality filtering,
-/// non-maximum suppression and minimum-distance enforcement.
+/// [`good_features_to_track_with`] without a mask, with derivatives of aperture 3, and without
+/// the responses of the corners: see there for the algorithm, the errors and what matches
+/// OpenCV.
 ///
 /// # Arguments
-/// * `src`                — Single-channel `u8` or `f32` image; any other is `InvalidInput`.
-/// * `max_corners`        — Maximum number of corners to return; ≤ 0 means unlimited.
-/// * `quality_level`      — Fraction of the best corner response; corners below
-///   `quality_level × max_response` are discarded.
+/// * `src`                — Single-channel `u8` or `f32` image.
+/// * `max_corners`        — Maximum number of corners to return; 0 means unlimited.
+/// * `quality_level`      — Fraction of the best corner response; only corners above
+///   `quality_level × max_response` are returned.
 /// * `min_distance`       — Minimum Euclidean distance between returned corners.
 /// * `block_size`         — Neighbourhood size for the structure tensor.
 /// * `use_harris_detector`— Use Harris response (`true`) or min eigenvalue (`false`).
@@ -509,96 +625,163 @@ pub fn good_features_to_track<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    if src.channels != 1 {
-        return Err(PureCvError::InvalidInput(
-            "good_features_to_track only supports single-channel images".into(),
-        ));
-    }
-    if quality_level <= 0.0 || quality_level > 1.0 {
-        return Err(PureCvError::InvalidInput(
-            "quality_level must be in (0, 1]".into(),
-        ));
-    }
-
-    // Compute corner response map.
-    let response: Matrix<f32> = if use_harris_detector {
-        corner_harris(src, block_size, 3, harris_k, BorderTypes::Reflect101)?
-    } else {
-        corner_min_eigen_val(src, block_size, 3, BorderTypes::Reflect101)?
+    let params = GoodFeaturesParams {
+        block_size,
+        gradient_size: 3,
+        use_harris_detector,
+        harris_k,
     };
+    good_features_to_track_with(src, max_corners, quality_level, min_distance, None, &params)
+        .map(|(corners, _)| corners)
+}
 
-    let rows = src.rows;
-    let cols = src.cols;
-
-    // Find the global maximum response.
-    let max_response = response
-        .data
-        .iter()
-        .cloned()
-        .fold(f32::NEG_INFINITY, f32::max);
-
-    if max_response <= 0.0 {
-        return Ok(Vec::new());
+/// Determines strong corners on an image, with a mask, and returns their responses too.
+///
+/// 1. The response of every pixel is [`corner_min_eigen_val`] or [`corner_harris`], with a
+///    `Reflect101` border.
+/// 2. Responses up to `quality_level × max_response` are dropped, where `max_response` is the
+///    largest one inside the mask.
+/// 3. The corners are the pixels inside the mask, and not on the outermost ring of the image,
+///    whose response is not 0 and is the largest of their 3×3 neighbourhood. Neighbours
+///    outside the mask count.
+/// 4. They are taken from the strongest to the weakest, and one closer than `min_distance` to a
+///    corner already taken is skipped.
+///
+/// # OpenCV parity
+///
+/// A port of OpenCV 4.10.0's `goodFeaturesToTrack`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/featureselect.cpp#L382-L548>),
+/// with the overload's `cornersQuality` as the second vector. Equal responses are ordered as in
+/// OpenCV, the last pixel in row-major order first. With the minimal eigenvalue the result is the
+/// one of OpenCV's generic CPU path, bit for bit, with the exception that
+/// [`corner_min_eigen_val`] describes. Harris responses can differ in the last bits
+/// (see [`corner_harris`]), and so can those of a default `cv2` run, with AVX2 dispatch: corners
+/// whose responses are that close can come in another order, or be others. A `min_distance`
+/// beyond the range of `int`, undefined in OpenCV, leaves the strongest corner here.
+///
+/// # Arguments
+/// * `src`           — Single-channel `u8` or `f32` image.
+/// * `max_corners`   — Maximum number of corners to return; 0 means unlimited.
+/// * `quality_level` — Fraction of the best corner response, above 0. With a value of 1 or more
+///   and a positive best response no corner is left.
+/// * `min_distance`  — Minimum Euclidean distance between returned corners; below 1 there is no
+///   limit.
+/// * `mask`          — Region where the corners are searched: the pixels that are not 0. One
+///   channel, the size of `src`.
+/// * `params`        — The other parameters of OpenCV's function, [`GoodFeaturesParams`].
+///
+/// Returns the corners, the strongest first, and the response of each one. Both are empty for an
+/// empty image, of any type.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: `quality_level` not above 0, a negative
+/// `min_distance`, either of them NaN, a negative `max_corners`, a mask of another size or with
+/// more than one channel, an image that is not `u8` or `f32` or has more than one channel, and
+/// the `block_size` and `gradient_size` that [`corner_min_eigen_val`] rejects. A 0x0 mask is an
+/// error too, unless the image is empty: pass `None` for no mask, where C++ code passes an empty
+/// `Mat`.
+///
+/// # Example
+///
+/// ```
+/// use purecv::core::Matrix;
+/// use purecv::imgproc::{good_features_to_track_with, GoodFeaturesParams};
+///
+/// // A bright square, and a mask that keeps the left half of the image.
+/// let (mut img, mut mask) = (Matrix::<u8>::new(16, 16, 1), Matrix::<u8>::new(16, 16, 1));
+/// for i in 0..256 {
+///     let (y, x) = (i / 16, i % 16);
+///     img.data[i] = if (4..12).contains(&y) && (4..12).contains(&x) { 200 } else { 20 };
+///     mask.data[i] = u8::from(x < 8);
+/// }
+/// let params = GoodFeaturesParams::default();
+/// let (corners, quality) =
+///     good_features_to_track_with(&img, 10, 0.01, 3.0, Some(&mask), &params).unwrap();
+/// let corners: Vec<_> = corners.iter().map(|p| (p.x, p.y)).collect();
+/// assert_eq!(corners, [(4.0, 11.0), (4.0, 4.0)]);
+/// assert_eq!(quality.len(), 2);
+/// ```
+pub fn good_features_to_track_with<T>(
+    src: &Matrix<T>,
+    max_corners: i32,
+    quality_level: f64,
+    min_distance: f64,
+    mask: Option<&Matrix<u8>>,
+    params: &GoodFeaturesParams,
+) -> Result<(Vec<Point2f>, Vec<f32>)>
+where
+    T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
+{
+    // False for a NaN.
+    let valid = quality_level > 0.0 && min_distance >= 0.0 && max_corners >= 0;
+    if !valid {
+        return Err(PureCvError::InvalidInput(
+            "good_features_to_track needs quality_level > 0, min_distance >= 0 and max_corners >= 0"
+                .into(),
+        ));
+    }
+    let (rows, cols) = (src.rows, src.cols);
+    let mask = mask.map(|m| mask_pixels(m, rows, cols)).transpose()?;
+    if rows == 0 || cols == 0 {
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    let threshold = (quality_level * max_response as f64) as f32;
+    let (block_size, ksize) = (params.block_size, params.gradient_size);
+    let border = BorderTypes::Reflect101;
+    let mut response = if params.use_harris_detector {
+        corner_harris(src, block_size, ksize, params.harris_k, border)?
+    } else {
+        corner_min_eigen_val(src, block_size, ksize, border)?
+    }
+    .data;
 
-    // Collect candidate pixels that exceed the threshold and are strict local
-    // maxima in a 3×3 window.
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    // THRESH_TOZERO, which also sets a NaN to 0.
+    let threshold = (max_response(&response, mask) as f64 * quality_level) as f32;
+    response
+        .iter_mut()
+        .for_each(|v| *v = if *v > threshold { *v } else { 0.0 });
+
+    // The local maxima, as (response, offset).
+    let mut candidates: Vec<(f32, usize)> = Vec::new();
     for y in 1..rows.saturating_sub(1) {
-        for x in 1..cols.saturating_sub(1) {
-            let v = *response.at(y as i32, x as i32, 0).unwrap_or(&0.0);
-            if v <= threshold {
-                continue;
-            }
-            // Local non-maximum suppression in 3×3 window.
-            let is_local_max = [
-                (-1, -1),
-                (-1, 0),
-                (-1, 1),
-                (0, -1),
-                (0, 1),
-                (1, -1),
-                (1, 0),
-                (1, 1),
-            ]
-            .iter()
-            .all(|&(dy, dx)| {
-                let ny = y as i32 + dy;
-                let nx = x as i32 + dx;
-                *response.at(ny, nx, 0).unwrap_or(&0.0) <= v
-            });
-            if is_local_max {
-                candidates.push((v, y, x));
+        let row = |y: usize| &response[y * cols..(y + 1) * cols];
+        let (above, here, below) = (row(y - 1), row(y), row(y + 1));
+        let windows = above.windows(3).zip(here.windows(3)).zip(below.windows(3));
+        for (x, ((a, h), b)) in windows.enumerate() {
+            let v = h[1];
+            if v != 0.0 && [a, h, b].iter().all(|w| w.iter().all(|&n| n <= v)) {
+                let offset = y * cols + x + 1;
+                if mask.is_none_or(|m| m[offset] != 0) {
+                    candidates.push((v, offset));
+                }
             }
         }
     }
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/featureselect.cpp#L55-L60
+    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
 
-    // Sort by response descending.
-    candidates.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
-
-    // Greedily select corners with minimum distance constraint.
-    let min_dist_sq = min_distance * min_distance;
-    let mut selected: Vec<Point2f> = Vec::new();
-
-    'outer: for (_, cy, cx) in candidates {
-        let fx = cx as f32;
-        let fy = cy as f32;
-        for &p in &selected {
-            let dx = fx - p.x;
-            let dy = fy - p.y;
-            if ((dx * dx + dy * dy) as f64) < min_dist_sq {
-                continue 'outer;
+    let limit = match usize::try_from(max_corners) {
+        Ok(max) if max > 0 => max,
+        _ => usize::MAX,
+    };
+    let (mut corners, mut quality) = (Vec::new(), Vec::new());
+    let mut grid = (min_distance >= 1.0).then(|| CornerGrid::new(rows, cols, min_distance));
+    for (v, offset) in candidates {
+        let (y, x) = (offset / cols, offset % cols);
+        let free = match &mut grid {
+            Some(grid) => grid.insert(y, x, &corners),
+            None => true,
+        };
+        if free {
+            corners.push(Point2f::new(x as f32, y as f32));
+            quality.push(v);
+            if corners.len() == limit {
+                break;
             }
         }
-        selected.push(Point2f::new(fx, fy));
-        if max_corners > 0 && selected.len() >= max_corners as usize {
-            break;
-        }
     }
-
-    Ok(selected)
+    Ok((corners, quality))
 }
 
 /// Refines the corner locations to sub-pixel accuracy.

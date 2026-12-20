@@ -6,9 +6,10 @@ hough_circles.
 
 Every input is defined here by a formula, so tests/parity_imgproc.rs can rebuild it.
 
-The corner responses ("corners") are measured on the generic CPU path (`generic`): the AVX code
-of corner.avx.cpp and the AVX2 / FMA3 filters round differently. `dispatched_path_differs`
-lists the cases the dispatched path changes, with the number of values that differ.
+The corner responses ("corners") and "good_features_to_track" are measured on the generic CPU
+path (`generic`): the AVX code of corner.avx.cpp and the AVX2 / FMA3 filters round differently.
+`dispatched_path_differs` lists the cases the dispatched path changes, for the responses with the
+number of values that differ.
 
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_feature.py   # Windows
@@ -157,6 +158,122 @@ def corner_cases(sq, sq_f32, mixed):
     return co
 
 
+def good_features_images():
+    """The images of the goodFeaturesToTrack cases, all u8 (the f32 ones are `astype`)."""
+    two = np.full((24, 24), 30, np.uint8)
+    two[3:10, 3:10] = 200
+    two[13:21, 12:20] = 220
+    y, x = np.mgrid[0:24, 0:24]
+    tilted = (two // 2 + y + 2 * x).astype(np.uint8)  # no two corners have the same response
+    y, x = np.mgrid[0:37, 0:43]
+    tiles = np.where((x // 4 + y // 4) % 2 == 0, 40, 200).astype(np.uint8)  # many equal corners
+    return two, tilted, tiles
+
+
+def good_features_cases():
+    """goodFeaturesToTrackWithQuality: corners and quality, and the rejected arguments.
+
+    mask, blockSize and gradientSize are passed by keyword: by position cv2 picks another
+    overload.
+    """
+    two, tilted, tiles = good_features_images()
+    two_f32, tilted_f32 = two.astype(np.float32), tilted.astype(np.float32)
+    noise = pattern_u8(33, 41)
+    # The responses of columns 7 to 11 are NaN from row 9 down: the block sums run down the image.
+    with_nan = tilted_f32.copy()
+    with_nan[11, 9] = np.nan
+
+    def track(image, max_corners=10, quality=0.01, distance=3, mask=None, **kwargs):
+        corners, response = cv2.goodFeaturesToTrackWithQuality(image, max_corners, quality, distance, mask, **kwargs)
+        if corners is None:
+            return {"corners": [], "quality": []}
+        return {"corners": tolist(corners.reshape(-1, 2)), "quality": tolist(response.reshape(-1))}
+
+    left = np.zeros((24, 24), np.uint8)
+    left[:, :12] = 1
+    no_best = np.full((24, 24), 255, np.uint8)  # the strongest corner of `tilted`
+    bx, by = generic(lambda: track(tilted, 1))["corners"][0]
+    no_best[int(by), int(bx)] = 0
+    # The Harris response of a ramp is one negative value, away from the left and right borders.
+    ramp = (np.mgrid[0:9, 0:12][1] * 10).astype(np.uint8)
+    inner = np.zeros((9, 12), np.uint8)
+    inner[:, 3:9] = 1
+    harris = {"useHarrisDetector": True, "k": 0.04}
+
+    calls = {
+        "f32_max10_q0.01_d3": lambda: track(two_f32),
+        "f32_max10_q0.01_d3_harris": lambda: track(two_f32, **harris),
+        "f32_max3_q0.01_d3": lambda: track(two_f32, 3),
+        "f32_max0_q0.01_d3": lambda: track(two_f32, 0),
+        "f32_max10_q0.01_d0": lambda: track(two_f32, distance=0),
+        "f32_max10_q0.5_d3": lambda: track(two_f32, quality=0.5),
+        "f32_max10_q0.01_d3_b5": lambda: track(two_f32, blockSize=5),
+        "u8_max10_q0.01_d3": lambda: track(two),
+        "f32_q1.5": lambda: track(two_f32, quality=1.5),
+        "f32_flat_image": lambda: track(np.full((16, 16), 5.0, np.float32)),
+        "tilted_u8": lambda: track(tilted),
+        "tilted_f32": lambda: track(tilted_f32),
+        "tilted_f32_nan": lambda: track(with_nan),
+        "tilted_u8_harris": lambda: track(tilted, **harris),
+        "tilted_f32_harris": lambda: track(tilted_f32, **harris),
+        "tilted_u8_b2": lambda: track(tilted, blockSize=2),
+        "tilted_u8_g5": lambda: track(tilted, gradientSize=5),
+        "tilted_u8_scharr": lambda: track(tilted, gradientSize=-1),
+        # The maximum is the one inside the mask: 0.9 of the global one leaves no corner there.
+        "tilted_u8_q0.9_mask_left": lambda: track(tilted, quality=0.9, mask=left),
+        "tilted_u8_mask_zero": lambda: track(tilted, mask=np.zeros((24, 24), np.uint8)),
+        "tilted_u8_mask_no_best": lambda: track(tilted, 0, distance=0, mask=no_best),
+        # The largest response inside the mask is negative: the threshold is too.
+        "ramp_u8_harris_mask_inner_q0.5": lambda: track(ramp, 0, 0.5, 2, mask=inner, **harris),
+        "ramp_u8_harris_mask_inner_q1.5": lambda: track(ramp, 0, 1.5, 2, mask=inner, **harris),
+        "noise_u8_max0_d0.5": lambda: track(noise, 0, distance=0.5),
+        "noise_u8_max0_d2.5": lambda: track(noise, 0, distance=2.5),
+        "noise_u8_max0_d12.5": lambda: track(noise, 0, distance=12.5),
+        "noise_u8_max0_d100": lambda: track(noise, 0, distance=100),
+        "tiles_u8_max0_d0.5": lambda: track(tiles, 0, distance=0.5),
+        "tiles_u8_max0_d2.5": lambda: track(tiles, 0, distance=2.5),
+        "tiles_u8_max15_d6.5": lambda: track(tiles, 15, distance=6.5),
+        "empty_image": lambda: track(np.zeros((0, 0), np.uint8)),
+        "empty_f64_image": lambda: track(np.zeros((0, 0), np.float64)),
+        "one_row": lambda: track(noise[:1]),
+        "2x2": lambda: track(noise[:2, :2]),
+    }
+    gf = {
+        "src_two_squares": tolist(two),
+        "src_tilted": tolist(tilted),
+        "mask_no_best_xy": [int(bx), int(by)],
+    }
+    differs = []
+    for key, fn in calls.items():
+        gf[key] = generic(fn)
+        if fn() != gf[key]:
+            differs.append(key)
+    gf["dispatched_path_differs"] = differs
+
+    nan = float("nan")
+    empty = np.zeros((0, 0), np.uint8)
+    rejected = {
+        "q0": lambda: track(two, quality=0.0),
+        "q-0.5": lambda: track(two, quality=-0.5),
+        "q_nan": lambda: track(two, quality=nan),
+        "d-1": lambda: track(two, distance=-1),
+        "d_nan": lambda: track(two, distance=nan),
+        "max-1": lambda: track(two, -1),
+        "mask_f32": lambda: track(two, mask=np.ones((24, 24), np.float32)),
+        "mask_3_channels": lambda: track(two, mask=np.ones((24, 24, 3), np.uint8)),
+        "mask_23x24": lambda: track(two, mask=np.ones((23, 24), np.uint8)),
+        "mask_24x23": lambda: track(two, mask=np.ones((24, 23), np.uint8)),
+        "mask_0x0": lambda: track(two, mask=empty),
+        "gradient_2": lambda: track(two, gradientSize=2),
+        "block_0": lambda: track(two, blockSize=0),
+        "empty_image_q0": lambda: track(empty, quality=0.0),
+        "empty_image_max-1": lambda: track(empty, -1),
+        "empty_image_mask_24x24": lambda: track(empty, mask=left),
+    }
+    gf["rejected"] = {name: attempt(fn) for name, fn in rejected.items()}
+    return gf
+
+
 def main() -> None:
     results = {}
 
@@ -195,23 +312,7 @@ def main() -> None:
     }
 
     # --- goodFeaturesToTrack
-    two = np.full((24, 24), 30, np.uint8)
-    two[3:10, 3:10] = 200
-    two[13:21, 12:20] = 220
-    two_f32 = two.astype(np.float32)
-    gf = {"src_two_squares": tolist(two)}
-    gf["f32_max10_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3))
-    gf["f32_max10_q0.01_d3_harris"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3, useHarrisDetector=True, k=0.04))
-    gf["f32_max3_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 3, 0.01, 3))
-    gf["f32_max0_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 0, 0.01, 3))
-    gf["f32_max10_q0.01_d0"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 0))
-    gf["f32_max10_q0.5_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.5, 3))
-    gf["f32_max10_q0.01_d3_b5"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3, blockSize=5))
-    gf["u8_max10_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two, 10, 0.01, 3))
-    gf["f32_q0_rejected"] = attempt(lambda: cv2.goodFeaturesToTrack(two_f32, 10, 0.0, 3))
-    gf["f32_q1.5_accepted_empty"] = attempt(lambda: cv2.goodFeaturesToTrack(two_f32, 10, 1.5, 3))
-    gf["f32_flat_image"] = attempt(lambda: cv2.goodFeaturesToTrack(np.full((16, 16), 5.0, np.float32), 10, 0.01, 3))
-    results["good_features_to_track"] = gf
+    results["good_features_to_track"] = good_features_cases()
 
     # --- cornerSubPix (corners near the square corners of `sq`)
     corners = np.array([[[3.0, 3.0]], [[11.0, 4.0]], [[4.0, 12.0]], [[12.0, 12.0]]], np.float32)

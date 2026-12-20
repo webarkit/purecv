@@ -797,7 +797,37 @@ mod imgproc_tests {
     fn test_good_features_to_track_invalid_quality() {
         let src = make_corner_image();
         assert!(good_features_to_track(&src, 10, 0.0, 3.0, 3, false, 0.04).is_err());
-        assert!(good_features_to_track(&src, 10, 1.5, 3.0, 3, false, 0.04).is_err());
+        // No response is above 1.5 times the largest one: no corners, as in OpenCV.
+        let corners = good_features_to_track(&src, 10, 1.5, 3.0, 3, false, 0.04).unwrap();
+        assert!(corners.is_empty());
+    }
+
+    #[test]
+    fn test_good_features_to_track_odd_input() {
+        let src = make_corner_image();
+        let params = GoodFeaturesParams::default();
+        let track = |src: &Matrix<f32>, distance, mask: Option<&Matrix<u8>>| {
+            good_features_to_track_with(src, 0, 0.01, distance, mask, &params)
+        };
+        // OpenCV's grid cell is an int: a huge distance leaves the strongest corner.
+        for distance in [1e10, f64::MAX, f64::INFINITY] {
+            assert_eq!(track(&src, distance, None).unwrap().0.len(), 1);
+        }
+
+        let mut mask = Matrix::<u8>::new(src.rows, src.cols, 1);
+        mask.data.pop();
+        assert!(track(&src, 1.0, Some(&mask)).is_err());
+        let mut short = src.clone();
+        short.data.pop();
+        assert!(track(&short, 1.0, None).is_err());
+
+        for odd in [f32::NAN, f32::INFINITY, f32::MAX] {
+            let mut src = src.clone();
+            src.set(2, 3, 0, odd);
+            let (corners, quality) = track(&src, 1.0, None).unwrap();
+            assert_eq!(corners.len(), quality.len());
+            assert!(quality.iter().all(|q| !q.is_nan()));
+        }
     }
 
     #[test]

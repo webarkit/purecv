@@ -81,7 +81,7 @@ pub mod prelude {
     pub use crate::imgproc::edge::canny;
     pub use crate::imgproc::feature::{
         corner_eigen_vals_and_vecs, corner_harris, corner_min_eigen_val, corner_sub_pix,
-        good_features_to_track, pre_corner_detect,
+        good_features_to_track, good_features_to_track_with, pre_corner_detect, GoodFeaturesParams,
     };
     pub use crate::imgproc::filter::{bilateral_filter, box_filter, gaussian_blur};
     pub use crate::imgproc::threshold::{threshold, threshold_with, AutoThreshold, ThresholdTypes};
