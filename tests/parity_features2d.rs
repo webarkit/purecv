@@ -731,8 +731,8 @@ fn orb_orientation_matches_opencv_fast_atan2() {
 
 /// Which FAST candidates survive at octave 0 (same pixels in both libraries): OpenCV keeps
 /// `retainBest(2 x quota)` on the FAST score, scores them with a 7x7 integer Harris window
-/// and keeps `retainBest(quota)` with ties; purecv scores every candidate with the 3x3
-/// `corner_harris` definition and truncates. 92 of 109 positions coincide.
+/// and keeps `retainBest(quota)` with ties; purecv scores every candidate with a 3x3
+/// Harris window (`harris_at` in orb.rs) and truncates. 92 of 109 positions coincide.
 #[test]
 #[ignore = "diverges from OpenCV 4.10.0, see #158"]
 fn orb_octave0_keypoint_selection_matches_opencv() {

@@ -4077,28 +4077,73 @@ fn canny_matches_opencv() {
 // corner responses, good_features_to_track, corner_sub_pix (imgproc_feature.py)
 // ---------------------------------------------------------------------------------------
 
+/// `asymmetric_u8` of imgproc_feature.py: 9x11, flat 40, a 4x5 block of 200 and a 4x4 corner of
+/// `pattern_u8`. 99 pixels and 11 columns leave a scalar tail in OpenCV's 4-lane loops.
+fn asymmetric_u8() -> Matrix<u8> {
+    let mut img = pattern_u8(9, 11, 1);
+    for (i, v) in img.data.iter_mut().enumerate() {
+        let (y, x) = (i / 11, i % 11);
+        if (1..5).contains(&y) && x < 5 {
+            *v = 200;
+        } else if y < 5 || x < 7 {
+            *v = 40;
+        }
+    }
+    img
+}
+
+/// `asymmetric_u8() / 7` in f32, whose sums are not exact.
+fn asymmetric_f32() -> Matrix<f32> {
+    let img = to_f32(&asymmetric_u8());
+    Matrix::from_vec(9, 11, 1, img.data.iter().map(|v| v / 7.0).collect())
+}
+
+/// Compares with a tolerance relative to the largest OpenCV value of the map; 0.0 is exact.
+fn assert_rel(actual: &[f32], expected: &[f32], tol: f32, what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: length");
+    let t = tol * expected.iter().fold(0.0f32, |m, e| m.max(e.abs()));
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (a - e).abs() <= t,
+            "{what}[{i}]: purecv {a} vs OpenCV {e} (tol {t})"
+        );
+    }
+}
+
+/// The response is the scalar code of `calcHarris`, with the `k * trace^2` term in f64. cv2 runs
+/// its SSE2 baseline (4-lane) loop even with `setUseOptimized(False)`, which computes that term
+/// in f32, for all but the last `rows * cols % 4` pixels. That is the only difference: the block
+/// sums are the same bits. Relative to the largest response of the map it is at most 9.9e-8 in
+/// the cases here, and about 5e-7 over about 8000 random images (u8 and f32, blocks 1 to 9,
+/// ksize -1 to 31).
+const HARRIS_TOL: f32 = 1e-7;
+
 /// OpenCV scales the Sobel derivatives by 1 / (2^(ksize-1) * block_size) (and 1/255 for 8U)
-/// and sums the block without normalising, so its responses are smaller by a constant factor.
+/// and sums the block without normalising.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #243"]
 fn corner_responses_are_normalised_like_opencv() {
     let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
     let h = corner_harris(&sq, 3, 3, 0.04, B101).unwrap();
-    assert_close(&h.data, &OCV_CORNERS_HARRIS_F32_B3_K3_0_04, 1e-4, "harris");
+    assert_rel(
+        &h.data,
+        &OCV_CORNERS_HARRIS_F32_B3_K3_0_04,
+        HARRIS_TOL,
+        "harris",
+    );
     let m = corner_min_eigen_val(&sq, 3, 3, B101).unwrap();
-    assert_close(&m.data, &OCV_CORNERS_MIN_EIGEN_F32_B3_K3, 1e-4, "min eigen");
+    assert_rel(&m.data, &OCV_CORNERS_MIN_EIGEN_F32_B3_K3, 0.0, "min eigen");
     let ev = corner_eigen_vals_and_vecs(&sq, 3, 3, B101).unwrap();
-    let eigenvalues: Vec<f32> = ev.data.chunks(6).flat_map(|p| [p[0], p[1]]).collect();
-    let expected: Vec<f32> = OCV_CORNERS_EIGEN_VALS_VECS_F32_B3_K3
-        .chunks(6)
-        .flat_map(|p| [p[0], p[1]])
-        .collect();
-    assert_close(&eigenvalues, &expected, 1e-4, "eigenvalues");
+    assert_rel(
+        &ev.data,
+        &OCV_CORNERS_EIGEN_VALS_VECS_F32_B3_K3,
+        0.0,
+        "eigen",
+    );
 }
 
 /// The eigenvectors of `corner_eigen_vals_and_vecs` match OpenCV's up to sign wherever the
-/// first eigenvalue is not negligible (the eigenvalues themselves differ by the constant factor
-/// of `corner_responses_are_normalised_like_opencv`, #243).
+/// first eigenvalue is not negligible. `corner_responses_are_normalised_like_opencv` compares
+/// the same values with their sign, and the flat areas too.
 #[test]
 fn corner_eigen_vals_and_vecs_eigenvectors_match_opencv_up_to_sign() {
     let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
@@ -4117,14 +4162,253 @@ fn corner_eigen_vals_and_vecs_eigenvectors_match_opencv_up_to_sign() {
     }
 }
 
-/// OpenCV computes D2x, D2y and Dxy with second-order Sobel kernels on the image and scales by
-/// 1 / 2^(3*(ksize-1)); purecv differentiates the first derivatives again.
+/// `corner_harris` and `corner_min_eigen_val` on the square and on an image with a ramp: u8,
+/// other blocks and apertures, an even block, a replicated border.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #243"]
+fn corner_responses_of_a_square_match_opencv() {
+    use ocv_corners::*;
+    let sq8 = square_u8(16, 20, 220, 4, 12);
+    let sq = to_f32(&sq8);
+    let harris =
+        |block, ksize, k, border| corner_harris(&sq, block, ksize, k, border).unwrap().data;
+    let t = HARRIS_TOL;
+    let u8_3x3 = corner_harris(&sq8, 3, 3, 0.04, B101).unwrap();
+    assert_rel(&u8_3x3.data, &HARRIS_U8_B3_K3_0_04, t, "harris u8");
+    assert_rel(
+        &harris(5, 3, 0.04, B101),
+        &HARRIS_F32_B5_K3_0_04,
+        0.0,
+        "harris b5",
+    );
+    assert_rel(
+        &harris(3, -1, 0.04, B101),
+        &HARRIS_F32_B3_SCHARR_0_04,
+        t,
+        "harris scharr",
+    );
+    assert_rel(
+        &harris(3, 5, 0.06, B101),
+        &HARRIS_F32_B3_K5_0_06,
+        t,
+        "harris k5",
+    );
+    assert_rel(
+        &harris(2, 3, 0.04, B101),
+        &HARRIS_F32_B2_EVEN,
+        0.0,
+        "harris b2",
+    );
+    let replicate = harris(3, 3, 0.04, BorderTypes::Replicate);
+    assert_rel(
+        &replicate,
+        &HARRIS_F32_B3_K3_REPLICATE,
+        t,
+        "harris replicate",
+    );
+    let m = corner_min_eigen_val(&sq8, 3, 3, B101).unwrap();
+    assert_rel(&m.data, &MIN_EIGEN_U8_B3_K3, 0.0, "min eigen u8");
+    let m = corner_min_eigen_val(&sq, 5, 3, B101).unwrap();
+    assert_rel(&m.data, &MIN_EIGEN_F32_B5_K3, 0.0, "min eigen b5");
+
+    // The scripts' `mixed`: a square of 160 on 20, plus 3 * x.
+    let mut mixed = square_u8(16, 20, 160, 4, 12);
+    for (i, v) in mixed.data.iter_mut().enumerate() {
+        *v += 3 * (i % 16) as u8;
+    }
+    let h = corner_harris(&mixed, 3, 3, 0.04, B101).unwrap();
+    assert_rel(&h.data, &MIXED_HARRIS_U8_B3_K3, t, "harris mixed");
+    let m = corner_min_eigen_val(&mixed, 3, 3, B101).unwrap();
+    assert_rel(&m.data, &MIXED_MIN_EIGEN_U8_B3_K3, 0.0, "min eigen mixed");
+}
+
+/// An image without symmetry, u8 and f32: odd and even blocks, every kind of aperture.
+/// ksize 0 and -1 are both Scharr, but only a negative ksize halves the derivatives.
+#[test]
+#[allow(clippy::type_complexity)]
+fn corner_harris_and_min_eigen_val_match_opencv_on_an_asymmetric_image() {
+    use ocv_corners::*;
+    #[rustfmt::skip]
+    let cases: [(i32, i32, &[f32; 99], &[f32; 99], &[f32; 99], &[f32; 99]); 7] = [
+        (2, 3, &ASYM_HARRIS_U8_B2_K3, &ASYM_MIN_EIGEN_U8_B2_K3, &ASYM_HARRIS_F32_B2_K3, &ASYM_MIN_EIGEN_F32_B2_K3),
+        (4, 3, &ASYM_HARRIS_U8_B4_K3, &ASYM_MIN_EIGEN_U8_B4_K3, &ASYM_HARRIS_F32_B4_K3, &ASYM_MIN_EIGEN_F32_B4_K3),
+        (3, -1, &ASYM_HARRIS_U8_B3_SCHARR, &ASYM_MIN_EIGEN_U8_B3_SCHARR, &ASYM_HARRIS_F32_B3_SCHARR, &ASYM_MIN_EIGEN_F32_B3_SCHARR),
+        (3, 0, &ASYM_HARRIS_U8_B3_K0, &ASYM_MIN_EIGEN_U8_B3_K0, &ASYM_HARRIS_F32_B3_K0, &ASYM_MIN_EIGEN_F32_B3_K0),
+        (3, 1, &ASYM_HARRIS_U8_B3_K1, &ASYM_MIN_EIGEN_U8_B3_K1, &ASYM_HARRIS_F32_B3_K1, &ASYM_MIN_EIGEN_F32_B3_K1),
+        (3, 5, &ASYM_HARRIS_U8_B3_K5, &ASYM_MIN_EIGEN_U8_B3_K5, &ASYM_HARRIS_F32_B3_K5, &ASYM_MIN_EIGEN_F32_B3_K5),
+        (7, 7, &ASYM_HARRIS_U8_B7_K7, &ASYM_MIN_EIGEN_U8_B7_K7, &ASYM_HARRIS_F32_B7_K7, &ASYM_MIN_EIGEN_F32_B7_K7),
+    ];
+    let (img8, img) = (asymmetric_u8(), asymmetric_f32());
+    for (b, k, h8, m8, h, m) in cases {
+        let what = |name: &str| format!("{name} block {b} ksize {k}");
+        let t = HARRIS_TOL;
+        let r = corner_harris(&img8, b, k, 0.04, B101).unwrap();
+        assert_rel(&r.data, h8, t, &what("harris u8"));
+        let r = corner_harris(&img, b, k, 0.04, B101).unwrap();
+        assert_rel(&r.data, h, t, &what("harris f32"));
+        let r = corner_min_eigen_val(&img8, b, k, B101).unwrap();
+        assert_rel(&r.data, m8, 0.0, &what("min eigen u8"));
+        let r = corner_min_eigen_val(&img, b, k, B101).unwrap();
+        assert_rel(&r.data, m, 0.0, &what("min eigen f32"));
+    }
+    let r = corner_harris(&img, 3, 3, 0.04, BorderTypes::Constant).unwrap();
+    assert_rel(
+        &r.data,
+        &ASYM_HARRIS_F32_B3_K3_CONSTANT,
+        HARRIS_TOL,
+        "constant",
+    );
+}
+
+/// Eigenvalues and both eigenvectors with their sign, exactly; a flat area gives six zeros.
+#[test]
+fn corner_eigen_vals_and_vecs_match_opencv_on_an_asymmetric_image() {
+    use ocv_corners::*;
+    let (img8, img) = (asymmetric_u8(), asymmetric_f32());
+    let r = corner_eigen_vals_and_vecs(&img8, 3, 3, B101).unwrap();
+    assert_eq!((r.rows, r.cols, r.channels), (9, 11, 6));
+    assert_eq!(r.data, ASYM_EIGEN_U8_B3_K3, "u8 block 3 ksize 3");
+    assert_eq!(r.data[10 * 6..11 * 6], [0.0; 6], "flat corner");
+    let r = corner_eigen_vals_and_vecs(&img8, 2, 5, B101).unwrap();
+    assert_eq!(r.data, ASYM_EIGEN_U8_B2_K5, "u8 block 2 ksize 5");
+    let r = corner_eigen_vals_and_vecs(&img, 3, 3, B101).unwrap();
+    assert_eq!(r.data, ASYM_EIGEN_F32_B3_K3, "f32 block 3 ksize 3");
+    let r = corner_eigen_vals_and_vecs(&img, 2, 5, B101).unwrap();
+    assert_eq!(r.data, ASYM_EIGEN_F32_B2_K5, "f32 block 2 ksize 5");
+}
+
+/// The same with a border other than the default one: f32, block 3, ksize 3, `Replicate`.
+#[test]
+fn corner_eigen_vals_and_vecs_match_opencv_with_a_replicated_border() {
+    let r = corner_eigen_vals_and_vecs(&asymmetric_f32(), 3, 3, BorderTypes::Replicate).unwrap();
+    assert_eq!(r.data, ocv_corners::ASYM_EIGEN_F32_B3_K3_REPLICATE);
+}
+
+/// OpenCV computes D2x, D2y and Dxy with second-order Sobel kernels on the image and scales by
+/// 1 / 2^(3*(ksize-1)).
+#[test]
 fn pre_corner_detect_matches_opencv() {
     let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
     let d = pre_corner_detect(&sq, 3, B101).unwrap();
-    assert_close(&d.data, &OCV_CORNERS_PRE_CORNER_F32_K3, 1e-4, "pre corner");
+    assert_eq!(d.data, OCV_CORNERS_PRE_CORNER_F32_K3);
+}
+
+/// u8 (with a further 1 / 255^3) and f32, ksize 1, 3, 5 and 7.
+///
+/// purecv ports the scalar code; cv2 runs its SSE2 baseline (4-lane) loops even with
+/// `setUseOptimized(False)`. These round the 1 / (2^(ksize-1) * 255)^3 factor of a u8 image to
+/// f32, and add the terms of the row kernels [1, +-2, 1] and [1, 0, -2, 0, 1] of an f32 image in
+/// another order. The tolerances, relative to the largest value of the map, are the measured
+/// maxima rounded up; over about 8000 random images the maxima are 1.2e-7 (u8) and 7.4e-7 (f32).
+#[test]
+fn pre_corner_detect_matches_opencv_for_every_aperture() {
+    use ocv_corners::*;
+    let sq = square_u8(16, 20, 220, 4, 12);
+    let d = pre_corner_detect(&sq, 3, B101).unwrap();
+    assert_rel(&d.data, &PRE_CORNER_U8_K3, 0.0, "square u8 k3");
+    let d = pre_corner_detect(&to_f32(&sq), 5, B101).unwrap();
+    assert_rel(&d.data, &PRE_CORNER_F32_K5, 0.0, "square f32 k5");
+    let (img8, img) = (asymmetric_u8(), asymmetric_f32());
+    for (k, e8, t8, e, t) in [
+        (
+            1,
+            &ASYM_PRE_CORNER_U8_K1,
+            0.0,
+            &ASYM_PRE_CORNER_F32_K1,
+            4e-11,
+        ),
+        (
+            3,
+            &ASYM_PRE_CORNER_U8_K3,
+            2e-11,
+            &ASYM_PRE_CORNER_F32_K3,
+            2e-8,
+        ),
+        (
+            5,
+            &ASYM_PRE_CORNER_U8_K5,
+            3e-8,
+            &ASYM_PRE_CORNER_F32_K5,
+            2e-10,
+        ),
+        (7, &ASYM_PRE_CORNER_U8_K7, 0.0, &ASYM_PRE_CORNER_F32_K7, 0.0),
+    ] {
+        let d = pre_corner_detect(&img8, k, B101).unwrap();
+        assert_rel(&d.data, e8, t8, &format!("u8 ksize {k}"));
+        let d = pre_corner_detect(&img, k, B101).unwrap();
+        assert_rel(&d.data, e, t, &format!("f32 ksize {k}"));
+    }
+}
+
+/// f32, ksize 3, with a constant (zero) border. The measured maximum is 5.9e-8; its cause is in
+/// `pre_corner_detect_matches_opencv_for_every_aperture`.
+#[test]
+fn pre_corner_detect_matches_opencv_with_a_constant_border() {
+    let d = pre_corner_detect(&asymmetric_f32(), 3, BorderTypes::Constant).unwrap();
+    let e = &ocv_corners::ASYM_PRE_CORNER_F32_K3_CONSTANT;
+    assert_rel(&d.data, e, 6e-8, "constant border");
+}
+
+/// OpenCV raises -215 for every depth but 8U and 32F, for 3 channels and for an empty image
+/// (`goodFeaturesToTrack` returns an empty list for the last one), and -215 or -211
+/// for the block sizes and apertures below ("inputs" and "arguments" in imgproc_feature.py).
+#[test]
+fn corner_responses_reject_what_opencv_rejects() {
+    fn all<T>(zero: T, rows: usize, cols: usize, channels: usize) -> [(&'static str, bool); 4]
+    where
+        T: Default + Clone + Copy + Send + Sync + 'static,
+        T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+    {
+        let img = Matrix::from_vec(rows, cols, channels, vec![zero; rows * cols * channels]);
+        let err =
+            |r: Result<Matrix<f32>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+        [
+            ("harris", err(corner_harris(&img, 3, 3, 0.04, B101))),
+            ("min eigen", err(corner_min_eigen_val(&img, 3, 3, B101))),
+            ("eigen", err(corner_eigen_vals_and_vecs(&img, 3, 3, B101))),
+            ("pre corner", err(pre_corner_detect(&img, 3, B101))),
+        ]
+    }
+    let rejected = |r| {
+        [
+            ("harris", r),
+            ("min eigen", r),
+            ("eigen", r),
+            ("pre corner", r),
+        ]
+    };
+    assert_eq!(all(0u8, 8, 8, 1), rejected(false), "u8");
+    assert_eq!(all(0f32, 8, 8, 1), rejected(false), "f32");
+    assert_eq!(all(0i8, 8, 8, 1), rejected(true), "i8");
+    assert_eq!(all(0u16, 8, 8, 1), rejected(true), "u16");
+    assert_eq!(all(0i16, 8, 8, 1), rejected(true), "i16");
+    assert_eq!(all(0i32, 8, 8, 1), rejected(true), "i32");
+    assert_eq!(all(0f64, 8, 8, 1), rejected(true), "f64");
+    assert_eq!(all(0u8, 8, 8, 3), rejected(true), "u8, 3 channels");
+    assert_eq!(all(0f32, 8, 8, 3), rejected(true), "f32, 3 channels");
+    assert_eq!(all(0u8, 0, 0, 1), rejected(true), "empty");
+
+    let f64_img = Matrix::<f64>::new(8, 8, 1);
+    assert!(good_features_to_track(&f64_img, 10, 0.01, 3.0, 3, false, 0.04).is_err());
+
+    let img = pattern_u8(8, 8, 1);
+    for block in [0, -1] {
+        assert!(
+            corner_harris(&img, block, 3, 0.04, B101).is_err(),
+            "block {block}"
+        );
+    }
+    for ksize in [2, 33] {
+        assert!(
+            corner_harris(&img, 3, ksize, 0.04, B101).is_err(),
+            "harris ksize {ksize}"
+        );
+    }
+    for ksize in [-1, 0, 2, 33] {
+        assert!(
+            pre_corner_detect(&img, ksize, B101).is_err(),
+            "pre corner ksize {ksize}"
+        );
+    }
 }
 
 fn two_squares() -> Matrix<f32> {
@@ -4142,27 +4426,17 @@ fn two_squares() -> Matrix<f32> {
     to_f32(&Matrix::from_vec(24, 24, 1, data))
 }
 
-fn sorted_points(v: &[f32]) -> Vec<(i32, i32)> {
-    let mut p: Vec<(i32, i32)> = v.chunks(2).map(|c| (c[0] as i32, c[1] as i32)).collect();
-    p.sort();
-    p
-}
-
-/// Same corners as OpenCV (the order of equal responses differs, see the ignored test).
+/// Same corners as OpenCV, in the same order.
 #[test]
 fn good_features_to_track_finds_opencv_corners() {
     let img = two_squares();
     let got = good_features_to_track(&img, 10, 0.01, 3.0, 3, false, 0.04).unwrap();
     let flat: Vec<f32> = got.iter().flat_map(|p| [p.x, p.y]).collect();
-    assert_eq!(
-        sorted_points(&flat),
-        sorted_points(&OCV_GOOD_FEATURES_TO_TRACK_F32_MAX10_Q0_01_D3)
-    );
+    assert_eq!(flat, OCV_GOOD_FEATURES_TO_TRACK_F32_MAX10_Q0_01_D3.to_vec());
 }
 
 /// OpenCV sorts equal responses by address, later pixels first (`greaterThanPtr`).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #244"]
 fn good_features_to_track_orders_ties_like_opencv() {
     let img = two_squares();
     let got = good_features_to_track(&img, 3, 0.01, 3.0, 3, false, 0.04).unwrap();
@@ -4170,10 +4444,341 @@ fn good_features_to_track_orders_ties_like_opencv() {
     assert_eq!(flat, OCV_GOOD_FEATURES_TO_TRACK_F32_MAX3_Q0_01_D3.to_vec());
 }
 
-/// OpenCV weights the window with a Gaussian, takes central differences of a sub-pixel patch
-/// (`getRectSubPix`) and resets corners that move more than the window.
+/// `tilted` of imgproc_feature.py: `two_squares / 2 + y + 2 * x`, no two corners alike.
+fn tilted_u8() -> Matrix<u8> {
+    let mut img = two_squares().convert_to::<u8>().unwrap();
+    for (i, v) in img.data.iter_mut().enumerate() {
+        *v = *v / 2 + (i / 24 + 2 * (i % 24)) as u8;
+    }
+    img
+}
+
+/// `tiles` of imgproc_feature.py: 37x43, tiles of 4x4 pixels, 40 and 200 in turn.
+fn tiles_u8() -> Matrix<u8> {
+    let data = (0..37 * 43)
+        .map(|i| [40, 200][(i / 43 / 4 + i % 43 / 4) % 2])
+        .collect();
+    Matrix::from_vec(37, 43, 1, data)
+}
+
+/// A mask of `rows * cols` pixels: 255 where `inside(y, x)`.
+fn mask_u8(rows: usize, cols: usize, inside: impl Fn(usize, usize) -> bool) -> Matrix<u8> {
+    let data = (0..rows * cols)
+        .map(|i| if inside(i / cols, i % cols) { 255 } else { 0 })
+        .collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+type Tracked = Result<(Vec<Point2f>, Vec<f32>), PureCvError>;
+
+const SHI_TOMASI: GoodFeaturesParams = GoodFeaturesParams {
+    block_size: 3,
+    gradient_size: 3,
+    use_harris_detector: false,
+    harris_k: 0.04,
+};
+const HARRIS: GoodFeaturesParams = GoodFeaturesParams {
+    use_harris_detector: true,
+    ..SHI_TOMASI
+};
+
+/// The same corners in the same order; the qualities within `tol` of the largest one.
+fn assert_tracked(got: Tracked, expected: &[(f32, f32, f32)], tol: f32, what: &str) {
+    let (corners, quality) = got.unwrap();
+    let got: Vec<_> = corners.iter().map(|p| (p.x, p.y)).collect();
+    let want: Vec<_> = expected.iter().map(|e| (e.0, e.1)).collect();
+    assert_eq!(got, want, "{what}");
+    let want: Vec<_> = expected.iter().map(|e| e.2).collect();
+    assert_rel(&quality, &want, tol, what);
+}
+
+/// The arguments `good_features_to_track` has too, through both functions
+/// ("good_features_to_track" in imgproc_feature.py). The minimal eigenvalues are exact. The
+/// Harris qualities have the tolerance `HARRIS_TOL`, for the reason given there: cv2's SSE2
+/// baseline computes `k * trace^2` in f32. They differ by at most 5.6e-8 of the largest one
+/// here, on the u8 image; on the two f32 images they are equal.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #245"]
+fn good_features_to_track_matches_opencv() {
+    use ocv_good_features as ocv;
+    fn check<T>(
+        img: &Matrix<T>,
+        args: (i32, f64, f64),
+        params: GoodFeaturesParams,
+        expected: &[(f32, f32, f32)],
+        what: &str,
+    ) where
+        T: Default + Clone + Copy + Send + Sync + 'static,
+        T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+    {
+        let (max, quality, distance) = args;
+        let (block, harris, k) = (
+            params.block_size,
+            params.use_harris_detector,
+            params.harris_k,
+        );
+        let old = good_features_to_track(img, max, quality, distance, block, harris, k).unwrap();
+        let old: Vec<_> = old.iter().map(|p| (p.x, p.y)).collect();
+        let want: Vec<_> = expected.iter().map(|e| (e.0, e.1)).collect();
+        assert_eq!(old, want, "{what}, good_features_to_track");
+        let got = good_features_to_track_with(img, max, quality, distance, None, &params);
+        let tol = if harris { HARRIS_TOL } else { 0.0 };
+        assert_tracked(got, expected, tol, what);
+    }
+    let block = |block_size| GoodFeaturesParams {
+        block_size,
+        ..SHI_TOMASI
+    };
+    let usual = (10, 0.01, 3.0);
+
+    let two = two_squares();
+    check(&two, usual, SHI_TOMASI, ocv::F32_MAX10_Q0_01_D3, "f32");
+    check(
+        &two,
+        usual,
+        HARRIS,
+        ocv::F32_MAX10_Q0_01_D3_HARRIS,
+        "harris",
+    );
+    let args = (3, 0.01, 3.0);
+    check(&two, args, SHI_TOMASI, ocv::F32_MAX3_Q0_01_D3, "max 3");
+    let args = (0, 0.01, 3.0);
+    check(&two, args, SHI_TOMASI, ocv::F32_MAX0_Q0_01_D3, "max 0");
+    let args = (10, 0.01, 0.0);
+    check(&two, args, SHI_TOMASI, ocv::F32_MAX10_Q0_01_D0, "d 0");
+    let args = (10, 0.5, 3.0);
+    check(&two, args, SHI_TOMASI, ocv::F32_MAX10_Q0_5_D3, "q 0.5");
+    check(&two, usual, block(5), ocv::F32_MAX10_Q0_01_D3_B5, "block 5");
+    let two8 = two.convert_to::<u8>().unwrap();
+    check(&two8, usual, SHI_TOMASI, ocv::U8_MAX10_Q0_01_D3, "u8");
+
+    let tilted = tilted_u8();
+    let tilted_f32 = to_f32(&tilted);
+    check(&tilted, usual, SHI_TOMASI, ocv::TILTED_U8, "tilted u8");
+    check(&tilted_f32, usual, SHI_TOMASI, ocv::TILTED_F32, "tilted");
+    check(&tilted, usual, HARRIS, ocv::TILTED_U8_HARRIS, "harris u8");
+    let expected = ocv::TILTED_F32_HARRIS;
+    check(&tilted_f32, usual, HARRIS, expected, "harris f32");
+    check(&tilted, usual, block(2), ocv::TILTED_U8_B2, "block 2");
+
+    let noise = pattern_u8(33, 41, 1);
+    let args = |distance| (0, 0.01, distance);
+    let (d0, d2) = (ocv::NOISE_U8_MAX0_D0_5, ocv::NOISE_U8_MAX0_D2_5);
+    check(&noise, args(0.5), SHI_TOMASI, d0, "noise, d 0.5");
+    check(&noise, args(2.5), SHI_TOMASI, d2, "noise, d 2.5");
+    let (d12, d100) = (ocv::NOISE_U8_MAX0_D12_5, ocv::NOISE_U8_MAX0_D100);
+    check(&noise, args(12.5), SHI_TOMASI, d12, "noise, d 12.5");
+    check(&noise, args(100.0), SHI_TOMASI, d100, "noise, d 100");
+
+    // Many equal responses.
+    let tiles = tiles_u8();
+    let (d0, d2) = (ocv::TILES_U8_MAX0_D0_5, ocv::TILES_U8_MAX0_D2_5);
+    check(&tiles, args(0.5), SHI_TOMASI, d0, "tiles, d 0.5");
+    check(&tiles, args(2.5), SHI_TOMASI, d2, "tiles, d 2.5");
+    let expected = ocv::TILES_U8_MAX15_D6_5;
+    check(
+        &tiles,
+        (15, 0.01, 6.5),
+        SHI_TOMASI,
+        expected,
+        "tiles, max 15",
+    );
+}
+
+/// The aperture of the derivatives: 5, and -1 for Scharr (imgproc_feature.py, "tilted_u8_g5" and
+/// "tilted_u8_scharr").
+#[test]
+fn good_features_to_track_with_gradient_size_matches_opencv() {
+    let img = tilted_u8();
+    let cases = [
+        (5, ocv_good_features::TILTED_U8_G5),
+        (-1, ocv_good_features::TILTED_U8_SCHARR),
+    ];
+    for (gradient_size, expected) in cases {
+        let params = GoodFeaturesParams {
+            gradient_size,
+            ..Default::default()
+        };
+        let got = good_features_to_track_with(&img, 10, 0.01, 3.0, None, &params);
+        assert_tracked(got, expected, 0.0, &format!("gradient {gradient_size}"));
+    }
+}
+
+/// The threshold comes from the largest response inside the mask, and a corner is compared with
+/// its 8 neighbours whether they are inside or not (the "mask" cases of imgproc_feature.py).
+#[test]
+fn good_features_to_track_with_mask_matches_opencv() {
+    use ocv_good_features as ocv;
+    let img = tilted_u8();
+    let track = |max, quality, distance, mask: &Matrix<u8>| {
+        good_features_to_track_with(&img, max, quality, distance, Some(mask), &SHI_TOMASI)
+    };
+    let left = mask_u8(24, 24, |_, x| x < 12);
+    let got = track(10, 0.9, 3.0, &left);
+    assert_tracked(got, ocv::TILTED_U8_Q0_9_MASK_LEFT, 0.0, "left half");
+    let got = track(10, 0.01, 3.0, &mask_u8(24, 24, |_, _| false));
+    assert_tracked(got, &[], 0.0, "all zero");
+    // (12, 13) is the strongest corner, "mask_no_best_xy". Its neighbours do not replace it.
+    let no_best = mask_u8(24, 24, |y, x| (x, y) != (12, 13));
+    let got = track(0, 0.01, 0.0, &no_best);
+    assert_tracked(got, ocv::TILTED_U8_MASK_NO_BEST, 0.0, "no best");
+
+    // The Harris response of a ramp is negative inside this mask, and so is the threshold. The
+    // qualities differ by 7.6e-8 of their value (see `HARRIS_TOL`).
+    let ramp = Matrix::from_vec(9, 12, 1, (0..9 * 12).map(|i| (i % 12 * 10) as u8).collect());
+    let inner = mask_u8(9, 12, |_, x| (3..9).contains(&x));
+    let track =
+        |quality| good_features_to_track_with(&ramp, 0, quality, 2.0, Some(&inner), &HARRIS);
+    assert_tracked(track(0.5), &[], HARRIS_TOL, "negative, q 0.5");
+    let expected = ocv::RAMP_U8_HARRIS_MASK_INNER_Q1_5;
+    assert_tracked(track(1.5), expected, HARRIS_TOL, "negative, q 1.5");
+}
+
+/// One NaN pixel: the NaN responses are no corners, and do not stop their neighbours from being
+/// ones ("tilted_f32_nan" in imgproc_feature.py). The block sums run down the image, so the
+/// responses of columns 7 to 11 are NaN from row 9 to the last one.
+#[test]
+fn good_features_to_track_with_nan_pixel_matches_opencv() {
+    let mut img = to_f32(&tilted_u8());
+    img.set(11, 9, 0, f32::NAN);
+    let got = good_features_to_track(&img, 10, 0.01, 3.0, 3, false, 0.04).unwrap();
+    let got: Vec<_> = got.iter().map(|p| (p.x, p.y)).collect();
+    let expected = ocv_good_features::TILTED_F32_NAN;
+    let want: Vec<_> = expected.iter().map(|e| (e.0, e.1)).collect();
+    assert_eq!(got, want);
+    let got = good_features_to_track_with(&img, 10, 0.01, 3.0, None, &SHI_TOMASI);
+    assert_tracked(got, expected, 0.0, "NaN pixel");
+}
+
+/// A quality above 1, a flat image, an image without inner pixels and an empty image, of any
+/// depth, have no corners ("f32_q1.5", "f32_flat_image", "one_row", "2x2", "empty_image" and
+/// "empty_f64_image" in imgproc_feature.py).
+#[test]
+fn good_features_to_track_returns_no_corners_like_opencv() {
+    fn none<T>(img: &Matrix<T>, quality: f64) -> bool
+    where
+        T: Default + Clone + Copy + Send + Sync + 'static,
+        T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+    {
+        let got = good_features_to_track(img, 10, quality, 3.0, 3, false, 0.04);
+        matches!(got, Ok(corners) if corners.is_empty())
+    }
+    assert!(none(&two_squares(), 1.5), "quality 1.5");
+    let flat = Matrix::from_vec(16, 16, 1, vec![5.0f32; 256]);
+    assert!(none(&flat, 0.01), "flat");
+    assert!(none(&pattern_u8(1, 41, 1), 0.01), "one row");
+    assert!(none(&pattern_u8(2, 2, 1), 0.01), "2x2");
+    assert!(none(&Matrix::<u8>::new(0, 0, 1), 0.01), "empty u8");
+    assert!(none(&Matrix::<f64>::new(0, 0, 1), 0.01), "empty f64");
+}
+
+/// "rejected" in imgproc_feature.py: -215, and -211 for the aperture. An f32 mask is not a
+/// `Matrix<u8>`.
+#[test]
+fn good_features_to_track_rejects_what_opencv_rejects() {
+    let img = two_squares();
+    let empty = Matrix::<f32>::new(0, 0, 1);
+    let nan = f64::NAN;
+    for (what, img, max, quality, distance) in [
+        ("q 0", &img, 10, 0.0, 3.0),
+        ("q -0.5", &img, 10, -0.5, 3.0),
+        ("q NaN", &img, 10, nan, 3.0),
+        ("d -1", &img, 10, 0.01, -1.0),
+        ("d NaN", &img, 10, 0.01, nan),
+        ("max -1", &img, -1, 0.01, 3.0),
+        ("empty, q 0", &empty, 10, 0.0, 3.0),
+        ("empty, max -1", &empty, -1, 0.01, 3.0),
+    ] {
+        let got = good_features_to_track(img, max, quality, distance, 3, false, 0.04);
+        assert!(matches!(got, Err(PureCvError::InvalidInput(_))), "{what}");
+    }
+
+    for (what, img, (rows, cols, channels)) in [
+        ("3 channels", &img, (24, 24, 3)),
+        ("23x24", &img, (23, 24, 1)),
+        ("24x23", &img, (24, 23, 1)),
+        ("0x0", &img, (0, 0, 1)),
+        ("empty image", &empty, (24, 24, 1)),
+    ] {
+        let mask = Matrix::from_vec(rows, cols, channels, vec![1u8; rows * cols * channels]);
+        let got = good_features_to_track_with(img, 10, 0.01, 3.0, Some(&mask), &SHI_TOMASI);
+        assert!(
+            matches!(got, Err(PureCvError::InvalidInput(_))),
+            "mask {what}"
+        );
+    }
+    for (what, block_size, gradient_size) in [("gradient 2", 3, 2), ("block 0", 0, 3)] {
+        let params = GoodFeaturesParams {
+            block_size,
+            gradient_size,
+            ..SHI_TOMASI
+        };
+        let got = good_features_to_track_with(&img, 10, 0.01, 3.0, None, &params);
+        assert!(matches!(got, Err(PureCvError::InvalidInput(_))), "{what}");
+    }
+}
+
+/// `sub_pix_image` of imgproc_feature.py: 18x20, flat 40, a 7x8 block of 200, and a ramp.
+fn sub_pix_u8() -> Matrix<u8> {
+    let data = (0..18 * 20).map(|i| {
+        let (y, x) = (i / 20, i % 20);
+        let block = (4..11).contains(&y) && (5..13).contains(&x);
+        (if block { 200 } else { 40 } + y + 2 * x) as u8
+    });
+    Matrix::from_vec(18, 20, 1, data.collect())
+}
+
+/// `sub_pix_u8() / 7` in f32, whose sums are not exact.
+fn sub_pix_f32() -> Matrix<f32> {
+    let img = to_f32(&sub_pix_u8());
+    Matrix::from_vec(18, 20, 1, img.data.iter().map(|v| v / 7.0).collect())
+}
+
+/// `points` of imgproc_feature.py, which says what each one shows.
+const SUB_PIX_POINTS: [(f32, f32); 13] = [
+    (4.0, 4.0),
+    (12.0, 5.0),
+    (5.0, 10.0),
+    (13.0, 11.0),
+    (2.0, 2.0),
+    (2.0, 9.0),
+    (13.25, 2.5),
+    (3.0, 16.0),
+    (1.0, 2.0),
+    (12.0, 17.0),
+    (0.0, 0.0),
+    (9.0, 17.0),
+    (19.0, 8.0),
+];
+
+const NO_ZONE: (i32, i32) = (-1, -1);
+
+/// The criteria of most cases: at most 40 iterations, 0.001 pixels.
+fn sub_pix_criteria() -> TermCriteria {
+    TermCriteria::new(TermType::Both, 40, 0.001)
+}
+
+/// `corner_sub_pix` on a copy of the points.
+fn refine<T>(
+    img: &Matrix<T>,
+    points: &[(f32, f32)],
+    win: (i32, i32),
+    zone: (i32, i32),
+    criteria: TermCriteria,
+) -> Result<Vec<(f32, f32)>, PureCvError>
+where
+    T: Default + Clone + Copy + Send + Sync + 'static,
+    T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+{
+    let mut corners: Vec<_> = points.iter().map(|p| Point2f::new(p.0, p.1)).collect();
+    let (win, zone) = (Size2i::new(win.0, win.1), Size2i::new(zone.0, zone.1));
+    corner_sub_pix(img, &mut corners, win, zone, criteria)?;
+    Ok(corners.iter().map(|p| (p.x, p.y)).collect())
+}
+
+/// OpenCV weights the window with a Gaussian, takes central differences of a sub-pixel patch
+/// (`getRectSubPix`) and resets corners that move more than the window. All the corners of these
+/// tests are compared exactly.
+#[test]
 fn corner_sub_pix_matches_opencv() {
     let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
     let mut corners = vec![
@@ -4192,7 +4797,266 @@ fn corner_sub_pix_matches_opencv() {
     )
     .unwrap();
     let flat: Vec<f32> = corners.iter().flat_map(|p| [p.x, p.y]).collect();
-    assert_close(&flat, &OCV_CORNER_SUB_PIX_F32_WIN2_ZERO_1, 1e-4, "refined");
+    assert_eq!(flat, OCV_CORNER_SUB_PIX_F32_WIN2_ZERO_1, "refined");
+}
+
+/// The same square: a zero zone, and one iteration.
+#[test]
+fn corner_sub_pix_of_a_square_matches_opencv() {
+    use ocv_corner_sub_pix::*;
+    let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
+    let points = [(3.0, 3.0), (11.0, 4.0), (4.0, 12.0), (12.0, 12.0)];
+    let got = refine(&sq, &points, (3, 3), (1, 1), sub_pix_criteria()).unwrap();
+    assert_eq!(got, F32_WIN3_ZERO1, "zero zone");
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let got = refine(&sq, &points, (2, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, F32_WIN2_ONE_ITER, "one iteration");
+}
+
+/// Several windows, up to the largest one the image accepts. Some patches are partly outside the
+/// image. A corner whose next point is outside the image keeps the last one inside, (3, 16), and
+/// one that moves more than the window goes back to its start, from (12, 17) on: one, two and
+/// three iterations show both.
+#[test]
+fn corner_sub_pix_windows_and_borders_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let check = |what: &str, points: &[(f32, f32)], win, criteria, u8_want, f32_want| {
+        let got = refine(&u8s, points, win, NO_ZONE, criteria).unwrap();
+        assert_eq!(got, u8_want, "u8 {what}");
+        let got = refine(&f32s, points, win, NO_ZONE, criteria).unwrap();
+        assert_eq!(got, f32_want, "f32 {what}");
+    };
+    let (all, crit) = (&SUB_PIX_POINTS[..], sub_pix_criteria());
+    check("3x2", all, (3, 2), crit, U8_WIN3X2, F32_WIN3X2);
+    check("2x4", all, (2, 4), crit, U8_WIN2X4, F32_WIN2X4);
+    check("1x1", &all[..7], (1, 1), crit, U8_WIN1X1, F32_WIN1X1);
+    let points = [(9.0, 8.0), (4.0, 4.0), (13.0, 11.0)];
+    let (u8_want, f32_want) = (U8_LARGEST_WIN7X6, F32_LARGEST_WIN7X6);
+    check("7x6", &points, (7, 6), crit, u8_want, f32_want);
+
+    let count = |n| TermCriteria::new(TermType::Count, n, 0.0);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT1, F32_WIN3X2_COUNT1);
+    check("1 iteration", all, (3, 2), count(1), u8_want, f32_want);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT2, F32_WIN3X2_COUNT2);
+    check("2 iterations", all, (3, 2), count(2), u8_want, f32_want);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT3, F32_WIN3X2_COUNT3);
+    check("3 iterations", all, (3, 2), count(3), u8_want, f32_want);
+}
+
+/// Where the gradient is 0, or the same in the whole window, the determinant is 0 and the corner
+/// does not move ("u8_flat", "f32_flat" and "u8_ramp" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_does_not_move_on_flat_areas_like_opencv() {
+    let points = [(8.25, 7.5), (0.0, 0.0)];
+    let flat = Matrix::from_vec(18, 20, 1, vec![50u8; 360]);
+    let got = refine(&flat, &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "flat u8");
+    let got = refine(&to_f32(&flat), &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "flat f32");
+    let points = [(8.0, 14.0), (6.0, 14.0)];
+    let got = refine(&sub_pix_u8(), &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "ramp");
+}
+
+/// A zero zone is used only if it is not negative and smaller than the window in both directions.
+#[test]
+fn corner_sub_pix_zero_zones_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let points = &SUB_PIX_POINTS[..7];
+    for (zone, u8_want, f32_want) in [
+        ((0, 0), U8_WIN3X2_ZONE0X0, F32_WIN3X2_ZONE0X0),
+        ((1, 1), U8_WIN3X2_ZONE1X1, F32_WIN3X2_ZONE1X1),
+        ((2, 1), U8_WIN3X2_ZONE2X1, F32_WIN3X2_ZONE2X1),
+    ] {
+        let got = refine(&u8s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, u8_want, "u8 {zone:?}");
+        let got = refine(&f32s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, f32_want, "f32 {zone:?}");
+    }
+    // "f32_zone_ignored*": the corners of the window without a zone.
+    for zone in [(3, 2), (3, 1), (1, 2), (30, 30), (1, -1), (-1, 1)] {
+        let got = refine(&f32s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, F32_WIN3X2[..7], "ignored {zone:?}");
+    }
+}
+
+/// The count is 1 to 100, and 100 without one; the epsilon is at least 0, and 0 without one
+/// ("slow_*" in imgproc_feature.py, corners that still move after 100 iterations).
+#[test]
+fn corner_sub_pix_criteria_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    use TermType::{Both, Count, Eps};
+    let img = sub_pix_f32();
+    for (kind, count, epsilon, want) in [
+        (Count, 0, 0.0, SLOW_COUNT1),
+        (Count, -5, 0.0, SLOW_COUNT1),
+        (Count, 1, 0.0, SLOW_COUNT1),
+        (Count, 99, 0.0, SLOW_COUNT99),
+        (Count, 100, 0.0, SLOW_COUNT100),
+        (Count, 1000, 0.0, SLOW_COUNT100),
+        (Count, 5, 100.0, SLOW_COUNT5_EPS100),
+        (Eps, 1, 0.01, SLOW_EPS0_01_COUNT1),
+        (Eps, 1, 0.0, SLOW_COUNT100),
+        (Eps, 1, -1.0, SLOW_COUNT100),
+        (Both, 8, 0.01, SLOW_EPS0_01_COUNT1),
+        (Both, 1000, -1.0, SLOW_COUNT100),
+        (Both, 8, f64::NAN, SLOW_COUNT1),
+    ] {
+        let criteria = TermCriteria::new(kind, count, epsilon);
+        let got = refine(&img, &[(8.5, 11.0), (8.0, 12.0)], (2, 4), NO_ZONE, criteria);
+        assert_eq!(got.unwrap(), want, "{criteria:?}");
+    }
+}
+
+/// OpenCV rounds the starting point to integers, half to even, before it checks that the point is
+/// in the image: -0.5 is column 0, and 18.5 is column 18 ("edges_one_iter" and "starts_*" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_starting_points_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let points = [(-0.5, 3.0), (19.49, 8.0), (4.0, -0.5), (12.0, 17.49)];
+    let got = refine(&u8s, &points, (3, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_EDGES_ONE_ITER, "u8");
+    let got = refine(&f32s, &points, (3, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, F32_EDGES_ONE_ITER, "f32");
+
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    for point in [
+        (-0.51, 4.0),
+        (19.5, 4.0),
+        (4.0, -0.51),
+        (4.0, 17.5),
+        (nan, 4.0),
+        (4.0, nan),
+        (inf, 4.0),
+        (4.0, -inf),
+        (1e10, 4.0),
+        (4.0, 1e10),
+        (-1e10, 4.0),
+    ] {
+        let got = refine(&u8s, &[point], (3, 2), NO_ZONE, sub_pix_criteria());
+        assert!(
+            matches!(got, Err(PureCvError::InvalidInput(_))),
+            "{point:?}"
+        );
+    }
+    let data = (0..18).flat_map(|y| u8s.data[y * 20..y * 20 + 19].to_vec());
+    let narrow = Matrix::from_vec(18, 19, 1, data.collect());
+    let start = |x| refine(&narrow, &[(x, 4.0)], (3, 2), NO_ZONE, sub_pix_criteria());
+    assert!(start(18.5).is_ok(), "18.5 of 19 columns");
+    assert!(start(18.51).is_err(), "18.51 of 19 columns");
+}
+
+/// The new point inside the loop is rounded like the starting one: y = -0.44 is in the image, and
+/// y = 17.52 is not in its 18 rows ("u8_next_point_rounded_*" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_rounds_the_next_point_like_opencv() {
+    use ocv_corner_sub_pix::*;
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let got = refine(&sub_pix_u8(), &[(1.25, 1.0)], (2, 4), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_NEXT_POINT_ROUNDED_INSIDE, "inside");
+    let got = refine(&sub_pix_u8(), &[(15.0, 14.25)], (2, 4), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_NEXT_POINT_ROUNDED_OUTSIDE, "outside");
+}
+
+/// The determinant is compared with `f64::EPSILON` squared. It is about 1e-18 in the first image,
+/// where the corners move, and about 1e-35 in the second one, where they do not.
+#[test]
+fn corner_sub_pix_low_contrast_matches_opencv() {
+    use ocv_corner_sub_pix::*;
+    for (power, want) in [(20, F32_LOW_CONTRAST_2_20), (34, F32_LOW_CONTRAST_2_34)] {
+        let mut img = sub_pix_f32();
+        img.data.iter_mut().for_each(|v| *v /= 2f32.powi(power));
+        let points = &SUB_PIX_POINTS[..4];
+        let got = refine(&img, points, (3, 2), NO_ZONE, sub_pix_criteria()).unwrap();
+        assert_eq!(got, want, "2^-{power}");
+    }
+}
+
+/// A move of exactly the window, 2 pixels in x, in y or in both, is kept; one of 2.25 is not
+/// ("u8_moves_of_the_window" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_keeps_a_move_of_the_window_like_opencv() {
+    let data = (0..17 * 17).map(|i| {
+        if (i / 17 < 8) ^ (i % 17 < 8) {
+            200u8
+        } else {
+            0
+        }
+    });
+    let img = Matrix::from_vec(17, 17, 1, data.collect());
+    let points = [(5.5, 7.5), (7.5, 5.5), (5.5, 5.5), (5.25, 7.5)];
+    let criteria = TermCriteria::new(TermType::Count, 100, 0.0);
+    let got = refine(&img, &points, (2, 2), NO_ZONE, criteria).unwrap();
+    assert_eq!(got, ocv_corner_sub_pix::U8_MOVES_OF_THE_WINDOW);
+}
+
+/// A patch with a NaN ends the loop: the last valid point is the result ("f32_nan" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_with_nan_pixel_matches_opencv() {
+    let mut img = sub_pix_f32();
+    img.set(0, 9, 0, f32::NAN);
+    let points = &SUB_PIX_POINTS[..7];
+    let got = refine(&img, points, (3, 2), NO_ZONE, sub_pix_criteria()).unwrap();
+    assert_eq!(got, ocv_corner_sub_pix::F32_NAN);
+}
+
+/// "inputs" and "windows" in imgproc_feature.py. The depths are the ones getRectSubPix rejects,
+/// with -210; the other errors are -215.
+#[test]
+fn corner_sub_pix_rejects_what_opencv_rejects() {
+    fn rejected<T>(img: &Matrix<T>, win: (i32, i32)) -> bool
+    where
+        T: Default + Clone + Copy + Send + Sync + 'static,
+        T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+    {
+        let got = refine(img, &[(4.0, 4.0)], win, NO_ZONE, sub_pix_criteria());
+        matches!(got, Err(PureCvError::InvalidInput(_)))
+    }
+    let (img, win) = (sub_pix_u8(), (3, 2));
+    assert!(!rejected(&img, win), "u8");
+    assert!(!rejected(&sub_pix_f32(), win), "f32");
+    assert!(rejected(&img.convert_to::<i8>().unwrap(), win), "i8");
+    assert!(rejected(&img.convert_to::<u16>().unwrap(), win), "u16");
+    assert!(rejected(&img.convert_to::<i16>().unwrap(), win), "i16");
+    assert!(rejected(&img.convert_to::<i32>().unwrap(), win), "i32");
+    assert!(rejected(&img.convert_to::<f64>().unwrap(), win), "f64");
+    assert!(rejected(&Matrix::<u8>::new(18, 20, 3), win), "u8, 3 ch");
+    assert!(rejected(&Matrix::<f32>::new(18, 20, 3), win), "f32, 3 ch");
+    assert!(rejected(&Matrix::<u8>::new(0, 0, 1), win), "empty");
+    assert!(!rejected(&img, (7, 6)), "window 7x6");
+    for win in [(8, 6), (7, 7), (0, 2), (2, 0), (-1, 2), (2, -1)] {
+        assert!(rejected(&img, win), "window {win:?}");
+    }
+}
+
+/// An error leaves every corner as it was. OpenCV raises the error when it gets to the bad
+/// corner, with the ones before it refined already ("bad_second_corner" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_error_leaves_every_corner_unchanged() {
+    let start = [(4.0, 4.0), (30.0, 4.0), (12.0, 5.0)].map(|(x, y)| Point2f::new(x, y));
+    let mut corners = start;
+    let (win, zone) = (Size2i::new(3, 2), Size2i::new(-1, -1));
+    let got = corner_sub_pix(&sub_pix_u8(), &mut corners, win, zone, sub_pix_criteria());
+    assert!(matches!(got, Err(PureCvError::InvalidInput(_))));
+    assert_eq!(corners, start);
+}
+
+/// Without corners OpenCV returns before it looks at the other arguments ("no_corners" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_without_corners_accepts_any_image_like_opencv() {
+    let empty = Matrix::<f64>::new(0, 0, 1);
+    let got = refine(&empty, &[], (0, 0), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), [], "f64 0x0, window 0x0");
+    let colour = Matrix::<u8>::new(18, 20, 3);
+    let got = refine(&colour, &[], (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), [], "3 channels");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4440,7 +5304,7 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_CORNERS_EIGEN_VALS_VECS_F32_B3_K3: [f32; 1536] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 555.55566, 0.0, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 3238.0151, 95.3183, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 7402.5317, 375.24713, 0.16018224, 0.9870875, 0.9870875, -0.16018224, 11451.043, 215.6255, 0.074376225, 0.99723023, 0.99723023, -0.074376225, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 11451.043, 215.6255, -0.074376225, 0.99723023, -0.99723023, -0.074376225, 7402.5317, 375.24713, -0.16018224, 0.9870875, -0.9870875, -0.16018224, 3238.0151, 95.3183, -0.38268346, 0.9238795, -0.9238795, -0.38268346, 555.55566, 0.0, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3238.0156, 95.31828, 0.9238795, 0.38268343, 0.38268343, -0.9238795, 10000.001, 1111.1113, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 16285.3955, 3714.6074, 0.38268343, 0.9238795, 0.9238795, -0.38268343, 23318.707, 2236.8528, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23318.707, 2236.8528, -0.16018222, 0.9870875, -0.9870875, -0.16018222, 16285.3955, 3714.6074, -0.38268343, 0.9238795, -0.9238795, -0.38268343, 10000.001, 1111.1113, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 3238.0156, 95.31828, -0.9238795, 0.38268343, -0.38268343, -0.9238795, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7402.532, 375.24713, 0.9870874, 0.16018224, 0.16018224, -0.9870874, 16285.396, 3714.6067, 0.92387956, 0.3826834, 0.3826834, -0.92387956, 18888.893, 10000.002, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 23461.973, 6538.0312, 0.20106585, 0.9795777, 0.9795777, -0.20106585, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23461.973, 6538.0312, -0.20106585, 0.9795777, -0.9795777, -0.20106585, 18888.893, 10000.002, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 16285.396, 3714.6067, -0.92387956, 0.3826834, -0.3826834, -0.92387956, 7402.532, 375.24713, -0.9870874, 0.16018224, -0.16018224, -0.9870874, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11451.043, 215.62549, 0.99723023, 0.074376225, 0.074376225, -0.99723023, 23318.707, 2236.8523, 0.9870875, 0.16018224, 0.16018224, -0.9870875, 23461.975, 6538.031, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 13888.891, 8888.891, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13888.891, 8888.891, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 23461.975, 6538.031, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 23318.707, 2236.8523, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 11451.043, 215.62549, -0.99723023, 0.074376225, -0.074376225, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 26666.672, 0.0, 1.0, 0.0, 0.0, -1.0, 13333.336, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11451.043, 215.62549, -0.99723023, 0.074376225, -0.074376225, -0.99723023, 23318.707, 2236.8523, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 23461.975, 6538.031, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 13888.891, 8888.891, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13888.891, 8888.891, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 23461.975, 6538.031, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 23318.707, 2236.8523, 0.9870875, 0.16018224, 0.16018224, -0.9870875, 11451.043, 215.62549, 0.99723023, 0.074376225, 0.074376225, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7402.532, 375.24713, -0.9870874, 0.16018224, -0.16018224, -0.9870874, 16285.396, 3714.6067, -0.92387956, 0.3826834, -0.3826834, -0.92387956, 18888.893, 10000.002, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 23461.973, 6538.0312, -0.20106585, 0.9795777, -0.9795777, -0.20106585, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23461.973, 6538.0312, 0.20106585, 0.9795777, 0.9795777, -0.20106585, 18888.893, 10000.002, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 16285.396, 3714.6067, 0.92387956, 0.3826834, 0.3826834, -0.92387956, 7402.532, 375.24713, 0.9870874, 0.16018224, 0.16018224, -0.9870874, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3238.0156, 95.31828, -0.9238795, 0.38268343, -0.38268343, -0.9238795, 10000.001, 1111.1113, -0.7071068, 0.70710677, -0.70710677, -0.7071068, 16285.3955, 3714.6074, -0.38268343, 0.9238795, -0.9238795, -0.38268343, 23318.707, 2236.8528, -0.16018222, 0.9870875, -0.9870875, -0.16018222, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 26666.672, 0.0, 0.0, 1.0, -1.0, 0.0, 23318.707, 2236.8528, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 16285.3955, 3714.6074, 0.38268343, 0.9238795, 0.9238795, -0.38268343, 10000.001, 1111.1113, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 3238.0156, 95.31828, 0.9238795, 0.38268343, 0.38268343, -0.9238795, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 555.55566, 0.0, -0.70710677, 0.70710677, -0.70710677, -0.70710677, 3238.0151, 95.3183, -0.38268346, 0.9238795, -0.9238795, -0.38268346, 7402.5317, 375.24713, -0.16018224, 0.9870875, -0.9870875, -0.16018224, 11451.043, 215.6255, -0.074376225, 0.99723023, -0.99723023, -0.074376225, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 13333.336, 0.0, 0.0, 1.0, -1.0, 0.0, 11451.043, 215.6255, 0.074376225, 0.99723023, 0.99723023, -0.074376225, 7402.5317, 375.24713, 0.16018224, 0.9870875, 0.9870875, -0.16018224, 3238.0151, 95.3183, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 555.55566, 0.0, 0.70710677, 0.70710677, 0.70710677, -0.70710677, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     #[rustfmt::skip]
-    pub const OCV_CORNERS_HARRIS_F32_B3_K3_0_04: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12345.684, -135802.34, 358025.25, -2975308.8, -7111113.5, -7111113.5, -7111113.5, -7111113.5, -2975308.8, 358025.25, -135802.34, -12345.684, 0.0, 0.0, 0.0, 0.0, -135802.47, 6172841.5, 4.449384e+07, 26037052.0, -28444454.0, -28444454.0, -28444454.0, -28444454.0, 26037052.0, 4.449384e+07, 6172841.5, -135802.47, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 117395096.0, -28444454.0, -28444454.0, -28444454.0, -28444454.0, 117395096.0, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -2975309.0, 2.603704e+07, 117395096.0, 1.0270374e+08, -7111113.5, -7111113.5, -7111113.5, -7111113.5, 1.0270374e+08, 117395096.0, 2.603704e+07, -2975309.0, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -7111113.5, -28444454.0, -28444454.0, -7111113.5, 0.0, 0.0, 0.0, 0.0, -2975309.0, 2.603704e+07, 117395096.0, 1.0270374e+08, -7111113.5, -7111113.5, -7111113.5, -7111113.5, 1.0270374e+08, 117395096.0, 2.603704e+07, -2975309.0, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 117395096.0, -28444454.0, -28444454.0, -28444454.0, -28444454.0, 117395096.0, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -135802.47, 6172841.5, 4.449384e+07, 26037052.0, -28444454.0, -28444454.0, -28444454.0, -28444454.0, 26037052.0, 4.449384e+07, 6172841.5, -135802.47, 0.0, 0.0, 0.0, 0.0, -12345.684, -135802.34, 358025.25, -2975308.8, -7111113.5, -7111113.5, -7111113.5, -7111113.5, -2975308.8, 358025.25, -135802.34, -12345.684, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    pub const OCV_CORNERS_HARRIS_F32_B3_K3_0_04: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12345.683, -135802.38, 358025.25, -2.9753088e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -2.9753088e+06, 358025.25, -135802.38, -12345.683, 0.0, 0.0, 0.0, 0.0, -135802.5, 6.1728415e+06, 4.449384e+07, 2.6037052e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 2.6037052e+07, 4.449384e+07, 6.1728415e+06, -135802.5, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 1.17395096e+08, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 1.17395096e+08, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -2.975309e+06, 2.603704e+07, 1.17395096e+08, 1.0270374e+08, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, 1.0270374e+08, 1.17395096e+08, 2.603704e+07, -2.975309e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -2.975309e+06, 2.603704e+07, 1.17395096e+08, 1.0270374e+08, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, 1.0270374e+08, 1.17395096e+08, 2.603704e+07, -2.975309e+06, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 1.17395096e+08, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 1.17395096e+08, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -135802.5, 6.1728415e+06, 4.449384e+07, 2.6037052e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 2.6037052e+07, 4.449384e+07, 6.1728415e+06, -135802.5, 0.0, 0.0, 0.0, 0.0, -12345.683, -135802.38, 358025.25, -2.9753088e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -2.9753088e+06, 358025.25, -135802.38, -12345.683, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     #[rustfmt::skip]
     pub const OCV_CORNERS_MIN_EIGEN_F32_B3_K3: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 95.31824, 375.24707, 215.625, 0.0, 0.0, 0.0, 0.0, 215.625, 375.24707, 95.31824, 0.0, 0.0, 0.0, 0.0, 0.0, 95.31824, 1111.1113, 3714.608, 2236.8516, 0.0, 0.0, 0.0, 0.0, 2236.8516, 3714.608, 1111.1113, 95.31824, 0.0, 0.0, 0.0, 0.0, 375.2473, 3714.607, 10000.002, 6538.0303, 0.0, 0.0, 0.0, 0.0, 6538.0303, 10000.002, 3714.607, 375.2473, 0.0, 0.0, 0.0, 0.0, 215.625, 2236.8516, 6538.0303, 8888.891, 0.0, 0.0, 0.0, 0.0, 8888.891, 6538.0303, 2236.8516, 215.625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 215.625, 2236.8516, 6538.0303, 8888.891, 0.0, 0.0, 0.0, 0.0, 8888.891, 6538.0303, 2236.8516, 215.625, 0.0, 0.0, 0.0, 0.0, 375.2473, 3714.607, 10000.002, 6538.0303, 0.0, 0.0, 0.0, 0.0, 6538.0303, 10000.002, 3714.607, 375.2473, 0.0, 0.0, 0.0, 0.0, 95.31824, 1111.1113, 3714.608, 2236.8516, 0.0, 0.0, 0.0, 0.0, 2236.8516, 3714.608, 1111.1113, 95.31824, 0.0, 0.0, 0.0, 0.0, 0.0, 95.31824, 375.24707, 215.625, 0.0, 0.0, 0.0, 0.0, 215.625, 375.24707, 95.31824, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     #[rustfmt::skip]
@@ -5171,6 +6035,254 @@ fn assert_reference_output(what: &str, got: &Matrix<u8>, expected: &[u8]) {
         got.data[i],
         expected[i]
     );
+}
+
+/// Corner responses on the generic CPU path (`imgproc_feature.py`, "corners").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_corners {
+    #[rustfmt::skip]
+    pub const HARRIS_U8_B3_K3_0_04: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.9198084e-06, -3.2117874e-05, 8.467451e-05, -0.0007036738, -0.0016818097, -0.0016818097, -0.0016818097, -0.0016818097, -0.0007036738, 8.467451e-05, -3.2117874e-05, -2.9198084e-06, 0.0, 0.0, 0.0, 0.0, -3.2117874e-05, 0.0014599038, 0.01052299, 0.0061578765, -0.0067272387, -0.0067272387, -0.0067272387, -0.0067272387, 0.0061578765, 0.01052299, 0.0014599038, -3.2117874e-05, 0.0, 0.0, 0.0, 0.0, 8.467451e-05, 0.01052299, 0.03677791, 0.02776446, -0.0067272387, -0.0067272387, -0.0067272387, -0.0067272387, 0.02776446, 0.03677791, 0.01052299, 8.467451e-05, 0.0, 0.0, 0.0, 0.0, -0.0007036738, 0.0061578765, 0.02776446, 0.024289887, -0.0016818097, -0.0016818097, -0.0016818097, -0.0016818097, 0.024289887, 0.02776446, 0.0061578765, -0.0007036738, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0016818097, -0.0067272387, -0.0067272387, -0.0016818097, 0.0, 0.0, 0.0, 0.0, -0.0007036738, 0.0061578765, 0.02776446, 0.024289887, -0.0016818097, -0.0016818097, -0.0016818097, -0.0016818097, 0.024289887, 0.02776446, 0.0061578765, -0.0007036738, 0.0, 0.0, 0.0, 0.0, 8.467451e-05, 0.01052299, 0.03677791, 0.02776446, -0.0067272387, -0.0067272387, -0.0067272387, -0.0067272387, 0.02776446, 0.03677791, 0.01052299, 8.467451e-05, 0.0, 0.0, 0.0, 0.0, -3.2117874e-05, 0.0014599038, 0.01052299, 0.0061578765, -0.0067272387, -0.0067272387, -0.0067272387, -0.0067272387, 0.0061578765, 0.01052299, 0.0014599038, -3.2117874e-05, 0.0, 0.0, 0.0, 0.0, -2.9198084e-06, -3.2117874e-05, 8.467451e-05, -0.0007036738, -0.0016818097, -0.0016818097, -0.0016818097, -0.0016818097, -0.0007036738, 8.467451e-05, -3.2117874e-05, -2.9198084e-06, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const HARRIS_F32_B5_K3_0_04: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1600.0, -17600.0, 46400.0, -94400.0, -440000.0, -1.5504e+06, -2.56e+06, -2.56e+06, -1.5504e+06, -440000.0, -94400.0, 46400.0, -17600.0, -1600.0, 0.0, 0.0, -17600.0, 800000.0, 5.7664e+06, 9.9136e+06, 1.32416e+07, 3.4256e+06, -1.024e+07, -1.024e+07, 3.4256e+06, 1.32416e+07, 9.9136e+06, 5.7664e+06, 800000.0, -17600.0, 0.0, 0.0, 46400.0, 5.7664e+06, 2.01536e+07, 3.37216e+07, 4.64704e+07, 2.46864e+07, -1.024e+07, -1.024e+07, 2.46864e+07, 4.64704e+07, 3.37216e+07, 2.01536e+07, 5.7664e+06, 46400.0, 0.0, 0.0, -94400.0, 9.9136e+06, 3.37216e+07, 5.67104e+07, 7.888e+07, 4.57424e+07, -1.024e+07, -1.024e+07, 4.57424e+07, 7.888e+07, 5.67104e+07, 3.37216e+07, 9.9136e+06, -94400.0, 0.0, 0.0, -440000.0, 1.32416e+07, 4.64704e+07, 7.888e+07, 1.104704e+08, 6.65936e+07, -1.024e+07, -1.024e+07, 6.65936e+07, 1.104704e+08, 7.888e+07, 4.64704e+07, 1.32416e+07, -440000.0, 0.0, 0.0, -1.5504e+06, 3.4256e+06, 2.46864e+07, 4.57424e+07, 6.65936e+07, 4.39536e+07, -2.56e+06, -2.56e+06, 4.39536e+07, 6.65936e+07, 4.57424e+07, 2.46864e+07, 3.4256e+06, -1.5504e+06, 0.0, 0.0, -2.56e+06, -1.024e+07, -1.024e+07, -1.024e+07, -1.024e+07, -2.56e+06, 0.0, 0.0, -2.56e+06, -1.024e+07, -1.024e+07, -1.024e+07, -1.024e+07, -2.56e+06, 0.0, 0.0, -2.56e+06, -1.024e+07, -1.024e+07, -1.024e+07, -1.024e+07, -2.56e+06, 0.0, 0.0, -2.56e+06, -1.024e+07, -1.024e+07, -1.024e+07, -1.024e+07, -2.56e+06, 0.0, 0.0, -1.5504e+06, 3.4256e+06, 2.46864e+07, 4.57424e+07, 6.65936e+07, 4.39536e+07, -2.56e+06, -2.56e+06, 4.39536e+07, 6.65936e+07, 4.57424e+07, 2.46864e+07, 3.4256e+06, -1.5504e+06, 0.0, 0.0, -440000.0, 1.32416e+07, 4.64704e+07, 7.888e+07, 1.104704e+08, 6.65936e+07, -1.024e+07, -1.024e+07, 6.65936e+07, 1.104704e+08, 7.888e+07, 4.64704e+07, 1.32416e+07, -440000.0, 0.0, 0.0, -94400.0, 9.9136e+06, 3.37216e+07, 5.67104e+07, 7.888e+07, 4.57424e+07, -1.024e+07, -1.024e+07, 4.57424e+07, 7.888e+07, 5.67104e+07, 3.37216e+07, 9.9136e+06, -94400.0, 0.0, 0.0, 46400.0, 5.7664e+06, 2.01536e+07, 3.37216e+07, 4.64704e+07, 2.46864e+07, -1.024e+07, -1.024e+07, 2.46864e+07, 4.64704e+07, 3.37216e+07, 2.01536e+07, 5.7664e+06, 46400.0, 0.0, 0.0, -17600.0, 800000.0, 5.7664e+06, 9.9136e+06, 1.32416e+07, 3.4256e+06, -1.024e+07, -1.024e+07, 3.4256e+06, 1.32416e+07, 9.9136e+06, 5.7664e+06, 800000.0, -17600.0, 0.0, 0.0, -1600.0, -17600.0, 46400.0, -94400.0, -440000.0, -1.5504e+06, -2.56e+06, -2.56e+06, -1.5504e+06, -440000.0, -94400.0, 46400.0, -17600.0, -1600.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const HARRIS_F32_B3_SCHARR_0_04: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -62500.01, -3.070217e+06, -1.2847996e+07, -6.961807e+07, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -6.961807e+07, -1.2847996e+07, -3.070217e+06, -62500.01, 0.0, 0.0, 0.0, 0.0, -3.070214e+06, 1.9734874e+08, 8.8515136e+08, 5.030286e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, 5.030286e+08, 8.8515136e+08, 1.9734874e+08, -3.070214e+06, 0.0, 0.0, 0.0, 0.0, -1.2847988e+07, 8.8515136e+08, 2.7360161e+09, 2.0197699e+09, -4.551113e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, 2.0197699e+09, 2.7360161e+09, 8.8515136e+08, -1.2847988e+07, 0.0, 0.0, 0.0, 0.0, -6.961806e+07, 5.030286e+08, 2.0197699e+09, 1.7409256e+09, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, 1.7409256e+09, 2.0197699e+09, 5.030286e+08, -6.961806e+07, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -1.1377782e+08, -4.551113e+08, -4.551113e+08, -1.1377782e+08, 0.0, 0.0, 0.0, 0.0, -6.961806e+07, 5.030286e+08, 2.0197699e+09, 1.7409256e+09, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, 1.7409256e+09, 2.0197699e+09, 5.030286e+08, -6.961806e+07, 0.0, 0.0, 0.0, 0.0, -1.2847988e+07, 8.8515136e+08, 2.7360161e+09, 2.0197699e+09, -4.551113e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, 2.0197699e+09, 2.7360161e+09, 8.8515136e+08, -1.2847988e+07, 0.0, 0.0, 0.0, 0.0, -3.070214e+06, 1.9734874e+08, 8.8515136e+08, 5.030286e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, -4.551113e+08, 5.030286e+08, 8.8515136e+08, 1.9734874e+08, -3.070214e+06, 0.0, 0.0, 0.0, 0.0, -62500.01, -3.070217e+06, -1.2847996e+07, -6.961807e+07, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -1.1377782e+08, -6.961807e+07, -1.2847996e+07, -3.070217e+06, -62500.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const HARRIS_F32_B3_K5_0_06: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -72.33799, -22231.871, -380184.12, -1.822314e+06, -5.653407e+06, -9.695291e+06, -1.066667e+07, -1.066667e+07, -9.695291e+06, -5.653407e+06, -1.822314e+06, -380184.12, -22231.871, -72.33799, 0.0, 0.0, -22231.87, -4.2679415e+06, -3.614299e+07, -7.34655e+07, -4.1923712e+08, -9.4884205e+08, -1.0666671e+09, -1.0666671e+09, -9.4884205e+08, -4.1923712e+08, -7.34655e+07, -3.614299e+07, -4.2679415e+06, -22231.87, 0.0, 0.0, -380184.25, -3.6143e+07, 4.9384064e+07, 1.3100372e+09, 3.8729984e+08, -3.1633203e+09, -3.8506678e+09, -3.8506678e+09, -3.1633203e+09, 3.8729984e+08, 1.3100372e+09, 4.9384064e+07, -3.6143e+07, -380184.25, 0.0, 0.0, -1.8223146e+06, -7.34655e+07, 1.3100372e+09, 6.634063e+09, 5.8842993e+09, -2.4397868e+09, -3.8506678e+09, -3.8506678e+09, -2.4397868e+09, 5.8842993e+09, 6.634063e+09, 1.3100372e+09, -7.34655e+07, -1.8223146e+06, 0.0, 0.0, -5.653407e+06, -4.1923712e+08, 3.873001e+08, 5.8843003e+09, 6.7015977e+09, 3.169984e+07, -1.0666671e+09, -1.0666671e+09, 3.169984e+07, 6.7015977e+09, 5.8843003e+09, 3.873001e+08, -4.1923712e+08, -5.653407e+06, 0.0, 0.0, -9.695291e+06, -9.488417e+08, -3.1633193e+09, -2.4397855e+09, 3.1700224e+07, 1.0916507e+08, -1.066667e+07, -1.066667e+07, 1.0916507e+08, 3.1700224e+07, -2.4397855e+09, -3.1633193e+09, -9.488417e+08, -9.695291e+06, 0.0, 0.0, -1.066667e+07, -1.0666668e+09, -3.8506668e+09, -3.8506668e+09, -1.0666668e+09, -1.066667e+07, 0.0, 0.0, -1.066667e+07, -1.0666668e+09, -3.8506668e+09, -3.8506668e+09, -1.0666668e+09, -1.066667e+07, 0.0, 0.0, -1.066667e+07, -1.0666668e+09, -3.8506668e+09, -3.8506668e+09, -1.0666668e+09, -1.066667e+07, 0.0, 0.0, -1.066667e+07, -1.0666668e+09, -3.8506668e+09, -3.8506668e+09, -1.0666668e+09, -1.066667e+07, 0.0, 0.0, -9.695291e+06, -9.488417e+08, -3.1633193e+09, -2.4397855e+09, 3.1700224e+07, 1.0916507e+08, -1.066667e+07, -1.066667e+07, 1.0916507e+08, 3.1700224e+07, -2.4397855e+09, -3.1633193e+09, -9.488417e+08, -9.695291e+06, 0.0, 0.0, -5.653407e+06, -4.1923712e+08, 3.873001e+08, 5.8843003e+09, 6.7015977e+09, 3.169984e+07, -1.0666671e+09, -1.0666671e+09, 3.169984e+07, 6.7015977e+09, 5.8843003e+09, 3.873001e+08, -4.1923712e+08, -5.653407e+06, 0.0, 0.0, -1.8223146e+06, -7.34655e+07, 1.3100372e+09, 6.634063e+09, 5.8842993e+09, -2.4397868e+09, -3.8506678e+09, -3.8506678e+09, -2.4397868e+09, 5.8842993e+09, 6.634063e+09, 1.3100372e+09, -7.34655e+07, -1.8223146e+06, 0.0, 0.0, -380184.25, -3.6143e+07, 4.9384064e+07, 1.3100372e+09, 3.8729984e+08, -3.1633203e+09, -3.8506678e+09, -3.8506678e+09, -3.1633203e+09, 3.8729984e+08, 1.3100372e+09, 4.9384064e+07, -3.6143e+07, -380184.25, 0.0, 0.0, -22231.87, -4.2679415e+06, -3.614299e+07, -7.34655e+07, -4.1923712e+08, -9.4884205e+08, -1.0666671e+09, -1.0666671e+09, -9.4884205e+08, -4.1923712e+08, -7.34655e+07, -3.614299e+07, -4.2679415e+06, -22231.87, 0.0, 0.0, -72.33799, -22231.871, -380184.12, -1.822314e+06, -5.653407e+06, -9.695291e+06, -1.066667e+07, -1.066667e+07, -9.695291e+06, -5.653407e+06, -1.822314e+06, -380184.12, -22231.871, -72.33799, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const HARRIS_F32_B3_K3_REPLICATE: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12345.683, -135802.38, 358025.25, -2.9753088e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -2.9753088e+06, 358025.25, -135802.38, -12345.683, 0.0, 0.0, 0.0, 0.0, -135802.5, 6.1728415e+06, 4.449384e+07, 2.6037052e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 2.6037052e+07, 4.449384e+07, 6.1728415e+06, -135802.5, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 1.17395096e+08, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 1.17395096e+08, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -2.975309e+06, 2.603704e+07, 1.17395096e+08, 1.0270374e+08, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, 1.0270374e+08, 1.17395096e+08, 2.603704e+07, -2.975309e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -7.111114e+06, -2.8444456e+07, -2.8444456e+07, -7.111114e+06, 0.0, 0.0, 0.0, 0.0, -2.975309e+06, 2.603704e+07, 1.17395096e+08, 1.0270374e+08, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, 1.0270374e+08, 1.17395096e+08, 2.603704e+07, -2.975309e+06, 0.0, 0.0, 0.0, 0.0, 358025.0, 4.449383e+07, 1.5550622e+08, 1.17395096e+08, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 1.17395096e+08, 1.5550622e+08, 4.449383e+07, 358025.0, 0.0, 0.0, 0.0, 0.0, -135802.5, 6.1728415e+06, 4.449384e+07, 2.6037052e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, -2.8444456e+07, 2.6037052e+07, 4.449384e+07, 6.1728415e+06, -135802.5, 0.0, 0.0, 0.0, 0.0, -12345.683, -135802.38, 358025.25, -2.9753088e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -7.111114e+06, -2.9753088e+06, 358025.25, -135802.38, -12345.683, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const HARRIS_F32_B2_EVEN: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -62500.0, -687500.0, -4.3125e+06, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -4.3125e+06, -687500.0, -62500.0, 0.0, 0.0, 0.0, 0.0, 0.0, -687500.0, 3.125e+07, 8.28125e+07, -6.4e+07, -6.4e+07, -6.4e+07, -6.4e+07, -6.4e+07, 8.28125e+07, 3.125e+07, -687500.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.3125e+06, 8.28125e+07, 1.734375e+08, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, 1.734375e+08, 8.28125e+07, -4.3125e+06, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6e+07, -6.4e+07, -1.6e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -4.3125e+06, 8.28125e+07, 1.734375e+08, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, 1.734375e+08, 8.28125e+07, -4.3125e+06, 0.0, 0.0, 0.0, 0.0, 0.0, -687500.0, 3.125e+07, 8.28125e+07, -6.4e+07, -6.4e+07, -6.4e+07, -6.4e+07, -6.4e+07, 8.28125e+07, 3.125e+07, -687500.0, 0.0, 0.0, 0.0, 0.0, 0.0, -62500.0, -687500.0, -4.3125e+06, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -1.6e+07, -4.3125e+06, -687500.0, -62500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const MIN_EIGEN_U8_B3_K3: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0014658701, 0.00577081, 0.0033160448, 0.0, 0.0, 0.0, 0.0, 0.0033160448, 0.00577081, 0.0014658701, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0014658701, 0.017087445, 0.057125814, 0.034399882, 0.0, 0.0, 0.0, 0.0, 0.034399882, 0.057125814, 0.017087445, 0.0014658701, 0.0, 0.0, 0.0, 0.0, 0.00577081, 0.057125814, 0.15378702, 0.100546405, 0.0, 0.0, 0.0, 0.0, 0.100546405, 0.15378702, 0.057125814, 0.00577081, 0.0, 0.0, 0.0, 0.0, 0.0033160448, 0.034399882, 0.100546405, 0.13669957, 0.0, 0.0, 0.0, 0.0, 0.13669957, 0.100546405, 0.034399882, 0.0033160448, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0033160448, 0.034399882, 0.100546405, 0.13669957, 0.0, 0.0, 0.0, 0.0, 0.13669957, 0.100546405, 0.034399882, 0.0033160448, 0.0, 0.0, 0.0, 0.0, 0.00577081, 0.057125814, 0.15378702, 0.100546405, 0.0, 0.0, 0.0, 0.0, 0.100546405, 0.15378702, 0.057125814, 0.00577081, 0.0, 0.0, 0.0, 0.0, 0.0014658701, 0.017087445, 0.057125814, 0.034399882, 0.0, 0.0, 0.0, 0.0, 0.034399882, 0.057125814, 0.017087445, 0.0014658701, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0014658701, 0.00577081, 0.0033160448, 0.0, 0.0, 0.0, 0.0, 0.0033160448, 0.00577081, 0.0014658701, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const MIN_EIGEN_F32_B5_K3: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 34.314575, 135.08899, 160.39221, 171.57275, 87.52173, 0.0, 0.0, 87.52173, 171.57275, 160.39221, 135.08899, 34.314575, 0.0, 0.0, 0.0, 34.314575, 400.0, 1337.2583, 1622.2913, 1740.356, 894.9292, 0.0, 0.0, 894.9292, 1740.356, 1622.2913, 1337.2583, 400.0, 34.314575, 0.0, 0.0, 135.08899, 1337.2583, 3600.0, 4537.2583, 4822.291, 2481.1768, 0.0, 0.0, 2481.1768, 4822.291, 4537.2583, 3600.0, 1337.2583, 135.08899, 0.0, 0.0, 160.39221, 1622.2913, 4537.2583, 6800.0, 7737.2583, 4063.3345, 0.0, 0.0, 4063.3345, 7737.2583, 6800.0, 4537.2583, 1622.2913, 160.39221, 0.0, 0.0, 171.57275, 1740.356, 4822.291, 7737.2583, 10000.0, 5639.2983, 0.0, 0.0, 5639.2983, 10000.0, 7737.2583, 4822.291, 1740.356, 171.57275, 0.0, 0.0, 87.52173, 894.9292, 2481.1768, 4063.3345, 5639.2983, 6400.0, 0.0, 0.0, 6400.0, 5639.2983, 4063.3345, 2481.1768, 894.9292, 87.52173, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 87.52173, 894.9292, 2481.1768, 4063.3345, 5639.2983, 6400.0, 0.0, 0.0, 6400.0, 5639.2983, 4063.3345, 2481.1768, 894.9292, 87.52173, 0.0, 0.0, 171.57275, 1740.356, 4822.291, 7737.2583, 10000.0, 5639.2983, 0.0, 0.0, 5639.2983, 10000.0, 7737.2583, 4822.291, 1740.356, 171.57275, 0.0, 0.0, 160.39221, 1622.2913, 4537.2583, 6800.0, 7737.2583, 4063.3345, 0.0, 0.0, 4063.3345, 7737.2583, 6800.0, 4537.2583, 1622.2913, 160.39221, 0.0, 0.0, 135.08899, 1337.2583, 3600.0, 4537.2583, 4822.291, 2481.1768, 0.0, 0.0, 2481.1768, 4822.291, 4537.2583, 3600.0, 1337.2583, 135.08899, 0.0, 0.0, 34.314575, 400.0, 1337.2583, 1622.2913, 1740.356, 894.9292, 0.0, 0.0, 894.9292, 1740.356, 1622.2913, 1337.2583, 400.0, 34.314575, 0.0, 0.0, 0.0, 34.314575, 135.08899, 160.39221, 171.57275, 87.52173, 0.0, 0.0, 87.52173, 171.57275, 160.39221, 135.08899, 34.314575, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const PRE_CORNER_U8_K3: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, -0.54277766, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.54277766, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, -0.54277766, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.54277766, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.090462945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const PRE_CORNER_F32_K5: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -39062.5, -429687.5, -468750.0, 0.0, 0.0, 0.0, 0.0, -468750.0, -429687.5, -39062.5, 0.0, 0.0, 0.0, 0.0, 0.0, -39062.5, -3.515625e+06, -2.3203126e+07, -2.1679686e+07, 0.0, 0.0, 0.0, 0.0, -2.1679686e+07, -2.3203126e+07, -3.515625e+06, -39062.5, 0.0, 0.0, 0.0, 0.0, -429687.5, -2.3203126e+07, -8.507813e+07, -5.2851564e+07, 0.0, 0.0, 0.0, 0.0, -5.2851564e+07, -8.507813e+07, -2.3203126e+07, -429687.5, 0.0, 0.0, 0.0, 0.0, -468750.0, -2.1679686e+07, -5.2851564e+07, -1.40625e+07, 0.0, 0.0, 0.0, 0.0, -1.40625e+07, -5.2851564e+07, -2.1679686e+07, -468750.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -468750.0, -2.1679686e+07, -5.2851564e+07, -1.40625e+07, 0.0, 0.0, 0.0, 0.0, -1.40625e+07, -5.2851564e+07, -2.1679686e+07, -468750.0, 0.0, 0.0, 0.0, 0.0, -429687.5, -2.3203126e+07, -8.507813e+07, -5.2851564e+07, 0.0, 0.0, 0.0, 0.0, -5.2851564e+07, -8.507813e+07, -2.3203126e+07, -429687.5, 0.0, 0.0, 0.0, 0.0, -39062.5, -3.515625e+06, -2.3203126e+07, -2.1679686e+07, 0.0, 0.0, 0.0, 0.0, -2.1679686e+07, -2.3203126e+07, -3.515625e+06, -39062.5, 0.0, 0.0, 0.0, 0.0, 0.0, -39062.5, -429687.5, -468750.0, 0.0, 0.0, 0.0, 0.0, -468750.0, -429687.5, -39062.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const MIXED_HARRIS_U8_B3_K3: [f32; 256] = [-5.449063e-09, -5.449063e-09, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.6136403e-07, 3.6708989e-06, 6.2780804e-05, -0.00013400677, -0.00037118088, -0.00037118088, -0.00037118085, -0.00037118085, -0.00014788395, 1.6278398e-05, -2.4512756e-06, 3.8292507e-07, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.325897e-05, 0.00036978064, 0.002716743, 0.001554131, -0.0015870385, -0.0015870385, -0.0015870383, -0.0015870383, 0.0014505504, 0.0023749806, 0.0003510603, -1.4674788e-06, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, 3.0498486e-06, 0.0026790202, 0.009507548, 0.0071723983, -0.0015870385, -0.0015870385, -0.0015870383, -0.0015870383, 0.006202819, 0.008177941, 0.002380069, 3.3362885e-05, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00021817544, 0.0014839647, 0.00709696, 0.0062738652, -0.00037118088, -0.00037118088, -0.00037118085, -0.00037118085, 0.0054337895, 0.0062393183, 0.0014550778, -0.00013046632, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00048083614, -0.0019136446, -0.0019136446, -0.00048083614, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -0.00034162676, -0.0013583329, -0.0013583329, -0.00034162676, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00048083614, -0.0019136446, -0.0019136446, -0.00048083614, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -0.00034162676, -0.0013583329, -0.0013583329, -0.00034162676, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00048083614, -0.0019136446, -0.0019136446, -0.00048083614, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -0.00034162676, -0.0013583329, -0.0013583329, -0.00034162676, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00048083614, -0.0019136446, -0.0019136446, -0.00048083614, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -0.00034162676, -0.0013583329, -0.0013583329, -0.00034162676, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -0.00021817544, 0.0014839647, 0.00709696, 0.0062738652, -0.00037118088, -0.00037118088, -0.00037118085, -0.00037118085, 0.0054337895, 0.0062393183, 0.0014550778, -0.00013046632, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, 3.0498486e-06, 0.0026790202, 0.009507548, 0.0071723983, -0.0015870385, -0.0015870385, -0.0015870383, -0.0015870383, 0.006202819, 0.008177941, 0.002380069, 3.3362885e-05, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.325897e-05, 0.00036978064, 0.002716743, 0.001554131, -0.0015870385, -0.0015870385, -0.0015870383, -0.0015870383, 0.0014505504, 0.0023749806, 0.0003510603, -1.4674788e-06, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.6136403e-07, 3.6708989e-06, 6.2780804e-05, -0.00013400677, -0.00037118088, -0.00037118088, -0.00037118085, -0.00037118085, -0.00014788395, 1.6278398e-05, -2.4512756e-06, 3.8292507e-07, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -5.449063e-09, -5.449063e-09, -5.449063e-09, -5.449063e-09, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -1.2260391e-08, -5.449063e-09, -5.449063e-09];
+    #[rustfmt::skip]
+    pub const MIXED_MIN_EIGEN_U8_B3_K3: [f32; 256] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.00019576494, 0.0012801783, 0.0036839135, 0.002115056, 0.00036840513, 0.00036840513, 0.00036840513, 0.00036840513, 0.0018643737, 0.0027191956, 0.0009018965, 0.00027487823, 0.0, 0.0, 0.0, 0.0, 0.00069406256, 0.0085136965, 0.028905142, 0.017295413, 0.0001842156, 0.0001842156, 0.00018420815, 0.00018420815, 0.016700357, 0.027240235, 0.008539999, 0.0008818032, 0.0, 0.0, 0.0, 0.0, 0.0027606022, 0.027678318, 0.07517355, 0.051636904, 0.0001842156, 0.0001842156, 0.00018420815, 0.00018420815, 0.04685832, 0.07509953, 0.028380457, 0.0029211286, 0.0, 0.0, 0.0, 0.0, 0.0016175695, 0.016812846, 0.04879529, 0.0668714, 0.00036840513, 0.00036840513, 0.00036840513, 0.00036840513, 0.066813946, 0.049781468, 0.01691129, 0.0016370155, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0016175695, 0.016812846, 0.04879529, 0.0668714, 0.00036840513, 0.00036840513, 0.00036840513, 0.00036840513, 0.066813946, 0.049781468, 0.01691129, 0.0016370155, 0.0, 0.0, 0.0, 0.0, 0.0027606022, 0.027678318, 0.07517355, 0.051636904, 0.0001842156, 0.0001842156, 0.00018420815, 0.00018420815, 0.04685832, 0.07509953, 0.028380457, 0.0029211286, 0.0, 0.0, 0.0, 0.0, 0.00069406256, 0.0085136965, 0.028905142, 0.017295413, 0.0001842156, 0.0001842156, 0.00018420815, 0.00018420815, 0.016700357, 0.027240235, 0.008539999, 0.0008818032, 0.0, 0.0, 0.0, 0.0, 0.00019576494, 0.0012801783, 0.0036839135, 0.002115056, 0.00036840513, 0.00036840513, 0.00036840513, 0.00036840513, 0.0018643737, 0.0027191956, 0.0009018965, 0.00027487823, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B3_K3_CONSTANT: [f32; 99] = [7901.0293, 13714.871, -7965.8657, 4652.4146, 10066.719, 2526.8154, 440.17877, -4.7387667, -4.7387667, 39.58022, 22.829998, 26465.31, 44692.09, -7965.8657, 25081.766, 36367.926, 13326.992, 1493.238, -4.7387667, -4.7387667, 68.44062, 39.58022, 15463.646, 27695.979, -1213.1239, 17520.797, 20027.08, 4441.8027, -507.5744, 0.0, 0.0, -4.7387667, -4.7387667, 15463.646, 27695.979, -1213.1239, 17520.797, 20027.08, 4447.1733, -502.0531, -3.7998147, -40.300278, 2806.3706, 2124.838, 20600.469, 35815.066, -4852.4956, 20027.078, 26528.664, 7602.4307, 73.60828, -51.891083, 2232.3113, 36012.84, 24907.498, 6902.2773, 12816.259, -4852.4956, 4441.8027, 7590.449, 1094.1543, -6.684067, 36.11847, 15549.136, 83272.484, 58626.715, 994.6144, 1601.1766, -1213.1239, -507.57434, 61.077515, 30.776596, 8.633228, 950.8517, 28198.2, 74956.75, 53106.645, 39.58022, 68.44062, -4.7387667, -4.7387667, -4.7387667, 15.538136, 28.250195, 3270.6086, 24001.39, 94858.61, 66520.58, 22.829998, 39.58022, -4.7387667, -4.7387667, -4.7387667, 8.300034, 15.066944, 794.33026, 2803.422, 41278.367, 32103.889];
+    #[rustfmt::skip]
+    pub const ASYM_EIGEN_F32_B3_K3_REPLICATE: [f32; 594] = [522.4489, 0.0, 0.0, 1.0, -1.0, 0.0, 522.4489, 0.0, 0.0, 1.0, -1.0, 0.0, 522.4489, 0.0, 0.0, 1.0, -1.0, 0.0, 453.42087, 32.746914, -0.13048363, 0.9914505, -0.9914505, -0.13048363, 306.2469, 56.56489, -0.30517745, 0.9522955, -0.9522955, -0.30517745, 168.33044, 20.331686, -0.6339889, 0.77334213, -0.77334213, -0.6339889, 48.628117, 2.1655357, -0.90130323, 0.43318874, -0.43318874, -0.90130323, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 306.44205, 85.39468, -0.2010659, 0.9795777, -0.9795777, -0.2010659, 246.71202, 130.61224, -0.7071068, 0.7071067, -0.7071067, -0.7071068, 212.70718, 48.517303, -0.92387956, 0.38268343, -0.38268343, -0.92387956, 96.68612, 4.9011865, -0.9870874, 0.16018225, -0.16018225, -0.9870874, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 181.4059, 116.09977, -0.7071069, 0.7071067, -0.7071067, -0.7071069, 306.44208, 85.39468, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 304.57083, 29.216028, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 149.56462, 2.8163326, -0.99723023, 0.07437623, -0.07437623, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 181.4059, 116.09977, 0.7071069, 0.7071067, 0.7071067, -0.7071069, 306.44208, 85.39468, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 304.60742, 29.23502, 0.9870721, 0.16027668, 0.16027668, -0.9870721, 149.63342, 2.8612015, 0.9972305, 0.0743728, 0.0743728, -0.9972305, 10.4014635, 0.05516836, 0.7189217, 0.69509107, 0.69509107, -0.7189217, 60.828156, 1.9272195, 0.3861217, 0.92244786, 0.92244786, -0.3861217, 132.02917, 8.2023945, 0.14494827, 0.98943925, 0.98943925, -0.14494827, 202.2605, 5.1623845, 0.047457557, 0.99887323, 0.99887323, -0.047457557, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 306.44205, 85.39468, 0.2010659, 0.9795777, 0.9795777, -0.2010659, 246.71202, 130.61224, 0.7071068, 0.7071067, 0.7071067, -0.7071068, 213.08224, 48.525772, 0.92385787, 0.38273573, 0.38273573, -0.92385787, 97.34633, 5.0658116, 0.9872783, 0.15900189, 0.15900189, -0.9872783, 62.99588, 1.8459531, 0.9237076, 0.38309824, 0.38309824, -0.9237076, 192.74869, 21.069052, 0.7076693, 0.7065438, 0.7065438, -0.7076693, 292.7642, 79.30435, 0.36690372, 0.9302589, 0.9302589, -0.36690372, 414.7168, 52.026905, 0.10548946, 0.9944204, 0.9944204, -0.10548946, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 304.5708, 29.216028, 0.16018225, 0.9870874, 0.9870874, -0.16018225, 212.70718, 48.517303, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 131.32996, 14.838696, 0.7098217, 0.70438135, 0.70438135, -0.7098217, 43.772842, 1.7401979, 0.9296031, 0.36856213, 0.36856213, -0.9296031, 144.83542, 6.5812554, 0.9840616, 0.17782784, 0.17782784, -0.9840616, 317.49158, 67.66462, 0.91794544, 0.39670664, 0.39670664, -0.91794544, 350.74658, 194.43085, 0.7437708, 0.66843474, 0.66843474, -0.7437708, 416.7829, 139.90642, 0.14544623, 0.9893662, 0.9893662, -0.14544623, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 149.5646, 2.8163323, 0.07437624, 0.99723023, 0.99723023, -0.07437624, 96.68611, 4.901186, 0.16018227, 0.9870874, 0.9870874, -0.16018227, 42.7886, 2.6493225, 0.4010567, 0.91605324, 0.91605324, -0.4010567, 8.898914, 1.4517101, 0.8251916, 0.56485295, 0.56485295, -0.8251916, 174.5862, 13.556378, 0.9999317, 0.011685938, 0.011685938, -0.9999317, 391.40744, 96.356766, -0.9999955, 0.002989667, -0.002989667, -0.9999955, 397.30917, 182.7773, -0.99749035, 0.07080229, -0.07080229, -0.99749035, 279.0038, 209.55064, -0.54840493, 0.83621293, -0.83621293, -0.54840493, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.6949341, 0.0014944626, 0.9981447, 0.060886856, 0.060886856, -0.9981447, 3.5827188, 0.10945816, -0.9992313, 0.03920198, -0.03920198, -0.9992313, 129.20877, 14.304274, -0.9914437, 0.13053527, -0.13053527, -0.9914437, 423.89816, 42.20876, -0.9415646, 0.33683243, -0.33683243, -0.9415646, 498.19122, 46.493645, -0.9370673, 0.3491489, -0.3491489, -0.9370673, 455.31897, 29.118736, -0.9110626, 0.412268, -0.412268, -0.9110626, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.1587648, 0.0010992292, 0.9989617, 0.045558263, 0.045558263, -0.9989617, 3.7747138, 0.075626604, -0.9998778, 0.015633399, -0.015633399, -0.9998778, 53.106884, 13.58699, -0.84961045, 0.52741075, -0.52741075, -0.84961045, 411.62253, 12.550991, -0.8412716, 0.54061276, -0.54061276, -0.8412716, 548.547, 19.464426, -0.8639671, 0.50354826, -0.50354826, -0.8639671, 637.34204, 12.354202, -0.8797567, 0.4754242, -0.4754242, -0.8797567];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_F32_K3_CONSTANT: [f32; 99] = [-6367.347, 0.0, 0.0, 0.0, -4104.956, -6.1035156e-05, 0.0, 0.0, 0.0, 0.0, -209.91252, -20151.602, 0.0, 0.0, 0.0, -13434.401, -2239.0674, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -20151.602, 0.0, 0.0, 0.0, -13434.401, -2239.0674, 0.0, -0.3928578, 89.85504, -4856.64, -4854.9307, -3358.6003, 0.0, 0.0, 0.0, -2239.067, -6.1035156e-05, -1.6071417, -3.9489832, -3373.661, -26847.28, -33167.766, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.11152156, -2.2827945, 26.868021, -26.87179, -21.03715, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.13119522, -2.5779874, -4084.058, -19599.3, -13498.044, -209.91252, 0.0, 0.0, 0.0, 0.0, 0.0, 38.85679, -270.7183, 1179.4451, 2621.1367, -29181.574];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B2_K3: [f32; 99] = [-0.0015499563, -0.0015499563, -0.0015499563, -0.0015499563, 0.007047456, 0.0024278623, -0.00014530832, 0.0, 0.0, 0.0, 0.0, -0.0015499563, -0.0015499563, -0.0015499563, -0.0015499563, 0.007047456, 0.0024278623, -0.00014530832, 0.0, 0.0, 0.0, 0.0, -0.0015499563, -0.0015499563, -0.0015499563, -0.0015499563, 0.01680128, 0.008022235, -0.0004177615, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0015499556, -0.0061998223, -0.0015499556, 0.0, 0.0, 0.0, 0.0, -0.0015499563, -0.0015499563, -0.0015499563, -0.0015499563, 0.01680128, 0.008022235, -0.00041317276, 7.387069e-09, -1.079946e-05, -0.00012486675, -0.0008503649, -0.006199825, -0.006199825, -0.006199825, -0.006199825, 0.008022233, 0.0030272594, -6.807654e-05, 1.9940012e-07, -0.00014698267, 0.006223225, 0.017218828, -0.0015499563, -0.0015499563, -0.0015499563, -0.0015499563, -0.0004177619, -6.659972e-05, -9.300111e-07, 2.9707715e-07, -0.0010183877, 0.015953694, 0.036219098, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.8406308e-07, -3.1973173e-08, 0.00015810085, 0.009849697, 0.019182656, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.2651138e-07, -3.5882368e-07, -0.00014269866, 0.0038515092, 0.018317068];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B2_K3: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 0.050339706, 0.022008747, 0.001794979, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.050339706, 0.022008747, 0.001794979, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0984237, 0.04106848, 0.0038796365, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0984237, 0.04106848, 0.0039153025, 7.6057186e-05, 9.3510374e-05, 0.0031721666, 0.0057131127, 0.0, 0.0, 0.0, 0.0, 0.041068465, 0.02460593, 0.0021251962, 0.00023955619, 0.0031154864, 0.03507307, 0.060091212, 0.0, 0.0, 0.0, 0.0, 0.0038796365, 0.0021108575, 0.0005113231, 0.00023838063, 0.0053210333, 0.057038695, 0.14146334, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.1222437e-07, 0.00016005756, 0.010127895, 0.043379664, 0.079124466, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.631933e-06, 8.51145e-05, 0.0023880117, 0.028178558, 0.07570054];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B4_K3: [f32; 99] = [-0.0015499563, -0.0015499563, -0.0015499563, 0.0072934213, 0.011314375, 0.006434436, 0.0013607529, -5.676109e-05, 0.0, 0.0, 0.0, -0.0015499563, -0.0015499563, -0.0015499563, 0.0072934213, 0.011314375, 0.006434436, 0.0013607529, -5.676109e-05, 0.0, 0.0, 0.0, -0.00038748907, -0.00038748907, -0.00038748907, 0.004890535, 0.006950962, 0.003920677, 0.0008419564, -0.00011503576, 0.0, 0.0, 0.0, -0.0015499563, -0.0015499563, -0.0015499563, 0.010936348, 0.01666354, 0.010114867, 0.0033709384, 0.00012343258, -7.187111e-06, 2.789394e-05, -2.3559842e-06, -0.0015499563, -0.0015499563, -0.0015499563, 0.00868104, 0.013412265, 0.007984182, 0.002357402, 7.339896e-05, 0.00040306058, 0.0029500385, 0.004629894, -0.0015499563, -0.0015499563, -0.0015499563, 0.004815232, 0.00797531, 0.004792093, 0.0013885126, 3.8967526e-05, 0.0028039329, 0.010174061, 0.018954646, -0.0015499563, -0.0015499563, -0.0015499563, 0.00090098754, 0.002344611, 0.0014156139, 0.00022763401, 0.00050094514, 0.008509709, 0.021328948, 0.04517649, -0.00038748907, -0.00038748907, -0.00038748907, -0.00020471838, -2.2326072e-05, 5.4576325e-05, 2.1240478e-05, 0.00027328767, 0.006013955, 0.015409505, 0.033969007, 0.0, 0.0, 0.0, 0.0, 0.0, -8.6780396e-08, -4.6072557e-08, 4.5458e-05, 0.0017906594, 0.007390974, 0.01478554];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B4_K3: [f32; 99] = [0.0, 0.0, 0.0, 0.0522144, 0.08561163, 0.057158317, 0.017103925, 0.0015783682, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0522144, 0.08561163, 0.057158317, 0.017103925, 0.0015783682, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.061796773, 0.060234055, 0.0366382, 0.012670167, 0.0012247525, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0768935, 0.12918112, 0.079981044, 0.030776456, 0.0051531307, 0.00082028564, 0.0030905567, 0.0034919828, 0.0, 0.0, 0.0, 0.06159581, 0.10457519, 0.06978074, 0.025026206, 0.004821781, 0.008954085, 0.030224238, 0.03491102, 0.0, 0.0, 0.0, 0.03751324, 0.069777146, 0.055501614, 0.020778302, 0.004874617, 0.028712504, 0.07926066, 0.09970724, 0.0, 0.0, 0.0, 0.013276957, 0.024948731, 0.021169052, 0.0068905856, 0.00995104, 0.062255826, 0.14656149, 0.20133948, 0.0, 0.0, 0.0, 0.0012914166, 0.0024666227, 0.0032411832, 0.0020693354, 0.0072187223, 0.040865622, 0.091919914, 0.12696083, 0.0, 0.0, 0.0, 0.0, 0.0, 1.9525178e-06, 6.20872e-05, 0.004012689, 0.018573284, 0.044526987, 0.058139727];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B3_SCHARR: [f32; 99] = [-0.04408764, -0.04408764, -0.04408764, 0.1282829, 0.17367011, 0.0207794, -0.0025687583, 0.0, 0.0, 0.0, 0.0, -0.01102191, -0.01102191, -0.01102191, 0.10895018, 0.13236523, 0.03384736, -0.0029001874, 0.0, 0.0, 0.0, 0.0, -0.01102191, -0.01102191, -0.01102191, 0.16864733, 0.1956596, 0.04872952, -0.0067440574, 0.0, 0.0, 0.0, 0.0, -0.01102191, -0.01102191, -0.01102191, 0.16864733, 0.1956596, 0.048757765, -0.0066331634, -5.9528693e-06, -0.0005420202, -0.002416248, -0.0105451755, -0.04408764, -0.04408764, -0.04408764, 0.19565958, 0.26504394, 0.08588055, -0.0010284712, -0.0007012092, 0.045059998, 0.18222676, 0.14834258, -0.04408764, -0.04408764, -0.04408764, 0.048729505, 0.08574657, 0.01960221, -0.00012448285, -0.0040973853, 0.18826373, 0.5584625, 0.6810407, -0.01102191, -0.01102191, -0.01102191, -0.0067440574, -0.0012446144, 0.00029638765, 6.0296603e-05, -0.0022913907, 0.35389125, 0.6941775, 1.1359754, 0.0, 0.0, 0.0, 0.0, 0.0, -2.5011198e-06, -1.525297e-06, -0.00340109, 0.08000354, 0.1394575, 0.28488863, 0.0, 0.0, 0.0, 0.0, 0.0, -3.010066e-06, -1.5413673e-06, -0.0039916653, 0.050289106, 0.1557047, 0.29241508];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B3_SCHARR: [f32; 99] = [0.0, 0.0, 0.0, 0.18415833, 0.26498896, 0.06297693, 0.0011346638, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2524529, 0.24426547, 0.0846158, 0.0038683563, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.34995094, 0.2662307, 0.09741384, 0.0046096444, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.34995094, 0.2662307, 0.09744531, 0.004876271, 0.0002717534, 0.0054328293, 0.012615457, 0.0072830915, 0.0, 0.0, 0.0, 0.2662306, 0.4183007, 0.17087984, 0.009470969, 0.0043828413, 0.106384456, 0.24836561, 0.17752331, 0.0, 0.0, 0.0, 0.09741384, 0.17084803, 0.069466844, 0.004905626, 0.009534508, 0.2515951, 0.5934211, 0.56291854, 0.0, 0.0, 0.0, 0.0046096146, 0.008566543, 0.008190572, 0.004526929, 0.021048337, 0.36448428, 0.67018825, 0.989978, 0.0, 0.0, 0.0, 0.0, 0.0, 7.148832e-06, 0.00031325454, 0.009754002, 0.12464726, 0.1775291, 0.260247, 0.0, 0.0, 0.0, 0.0, 0.0, 6.4675696e-06, 0.00032515684, 0.0014689416, 0.09915823, 0.18544191, 0.24521166];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B3_K0: [f32; 99] = [-0.70540226, -0.70540226, -0.70540226, 2.0525265, 2.7787218, 0.3324704, -0.041100133, 0.0, 0.0, 0.0, 0.0, -0.17635056, -0.17635056, -0.17635056, 1.7432029, 2.1178436, 0.5415578, -0.046403, 0.0, 0.0, 0.0, 0.0, -0.17635056, -0.17635056, -0.17635056, 2.6983573, 3.1305535, 0.7796723, -0.10790492, 0.0, 0.0, 0.0, 0.0, -0.17635056, -0.17635056, -0.17635056, 2.6983573, 3.1305535, 0.78012425, -0.106130615, -9.524591e-05, -0.008672323, -0.038659967, -0.16872281, -0.70540226, -0.70540226, -0.70540226, 3.1305532, 4.240703, 1.3740888, -0.016455539, -0.011219347, 0.72095996, 2.9156282, 2.3734813, -0.70540226, -0.70540226, -0.70540226, 0.7796721, 1.3719451, 0.31363535, -0.0019917255, -0.065558165, 3.0122197, 8.9354, 10.896651, -0.17635056, -0.17635056, -0.17635056, -0.10790492, -0.01991383, 0.0047422023, 0.00096474565, -0.03666225, 5.66226, 11.10684, 18.175606, 0.0, 0.0, 0.0, 0.0, 0.0, -4.0017916e-05, -2.4404751e-05, -0.05441744, 1.2800566, 2.23132, 4.558218, 0.0, 0.0, 0.0, 0.0, 0.0, -4.8161055e-05, -2.4661877e-05, -0.063866645, 0.8046257, 2.4912753, 4.6786413];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B3_K0: [f32; 99] = [0.0, 0.0, 0.0, 0.7366333, 1.0599558, 0.2519077, 0.0045386553, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0098116, 0.97706187, 0.3384632, 0.015473425, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.3998038, 1.0649228, 0.38965535, 0.018438578, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.3998038, 1.0649228, 0.38978124, 0.019505084, 0.0010870136, 0.021731317, 0.05046183, 0.029132366, 0.0, 0.0, 0.0, 1.0649225, 1.6732028, 0.68351936, 0.037883878, 0.017531365, 0.42553782, 0.99346244, 0.71009326, 0.0, 0.0, 0.0, 0.38965535, 0.6833921, 0.27786738, 0.019622505, 0.038138032, 1.0063804, 2.3736844, 2.2516742, 0.0, 0.0, 0.0, 0.018438458, 0.034266174, 0.03276229, 0.018107716, 0.08419335, 1.4579371, 2.680753, 3.959912, 0.0, 0.0, 0.0, 0.0, 0.0, 2.8595328e-05, 0.0012530182, 0.03901601, 0.49858904, 0.7101164, 1.040988, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5870278e-05, 0.0013006274, 0.0058757663, 0.3966329, 0.74176764, 0.98084664];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B3_K1: [f32; 99] = [-0.0027554776, -0.0027554776, -0.0027554776, 0.010409579, 0.018063683, 0.0048986254, -0.00030616406, 0.0, 0.0, 0.0, 0.0, -0.0006888694, -0.0006888694, -0.0006888694, 0.0076541016, 0.010639203, 0.0038270517, -0.00030616406, 0.0, 0.0, 0.0, 0.0, -0.0006888694, -0.0006888694, -0.0006888694, 0.012552728, 0.016150158, 0.005817118, -0.00068886904, 0.0, 0.0, 0.0, 0.0, -0.0006888694, -0.0006888694, -0.0006888694, 0.012552728, 0.016150158, 0.005817118, -0.00064843846, -2.7472476e-08, -0.00022353759, -0.00065489125, -0.0016222773, -0.0027554776, -0.0027554776, -0.0027554776, 0.016150156, 0.023804259, 0.010661468, -0.00024492707, -9.687021e-05, 0.012227625, 0.023109024, 0.021466281, -0.0027554776, -0.0027554776, -0.0027554776, 0.005817117, 0.010639203, 0.004576797, -4.5703888e-05, -0.00047643716, 0.027753051, 0.0513621, 0.06677558, -0.0006888694, -0.0006888694, -0.0006888694, -0.0006888694, -0.00030616415, -1.5773432e-05, 6.082949e-07, -0.0013372273, 0.058002267, 0.07642709, 0.13604139, 0.0, 0.0, 0.0, 0.0, 0.0, -1.7326418e-07, -5.5656358e-08, -0.0007435228, 0.021659035, 0.021651484, 0.041957095, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0628339e-07, -4.7470138e-08, -0.00074441766, 0.032262586, 0.032246478, 0.028542515];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B3_K1: [f32; 99] = [0.0, 0.0, 0.0, 0.05124913, 0.08748773, 0.033417344, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.060452536, 0.06936844, 0.030499287, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.08748773, 0.0771612, 0.035319574, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.08748773, 0.0771612, 0.035319574, 0.0003349185, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.07716121, 0.13123159, 0.06941737, 0.00082595646, 0.0012448356, 0.07460304, 0.101643145, 0.07074839, 0.0, 0.0, 0.0, 0.03531955, 0.06936842, 0.044156272, 0.0008811299, 0.0016963631, 0.118163235, 0.189281, 0.1704901, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0015122406, 0.00035968388, 0.001064539, 0.1832586, 0.2379672, 0.3754367, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.809004e-05, 0.00014553219, 0.08288847, 0.08297655, 0.11663596, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.00010411476, 0.00014390796, 0.099375874, 0.09941426, 0.07444191];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B3_K5: [f32; 99] = [-0.04408764, -0.04408764, 0.005538918, 0.30228332, 0.24698362, 0.006272793, -0.013175746, -0.00015979056, 0.0, 0.0, 0.0, -0.017221734, -0.017221734, 0.020316357, 0.24061894, 0.17100698, -0.024063565, -0.020700626, -0.00023834509, 0.0, 0.0, 0.0, -0.024799298, -0.024799298, 0.043524347, 0.48114207, 0.45264173, 0.07642205, -0.020608762, 0.00028055056, -4.635119e-05, -8.4284664e-05, -0.00028596533, -0.0833532, -0.0833532, 0.04005289, 0.85315174, 0.9028851, 0.2526881, -0.0009624809, 0.004232942, -0.0036524385, 0.023580194, 6.7308545e-05, -0.24868184, -0.24868184, -0.115694165, 0.7040222, 0.75301564, 0.18407932, 0.0038730446, -0.00013115164, 0.03494831, 0.502975, 0.42205605, -0.24868184, -0.24868184, -0.18951559, 0.13481629, 0.17794931, 0.023847807, 0.00072392216, 0.023087591, 0.4738159, 1.6563536, 1.9672148, -0.06888694, -0.06888694, -0.059973247, -0.017581929, 0.0014580339, -0.0011873939, 0.002690983, 0.037859138, 0.69689214, 1.7857141, 2.4774597, -0.0006888694, -0.0006888694, -0.0006211531, -0.0003289387, -4.8478818e-05, 6.9841655e-05, 7.7154924e-05, -0.030632433, -0.065618575, 0.16353601, 0.25177974, 0.0, 0.0, 0.0, 0.0, -1.6594609e-07, -1.3407004e-06, -0.00020272219, -0.03061573, -0.107135065, 0.2938295, 0.35482955];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B3_K5: [f32; 99] = [0.0, 0.0, 0.05048281, 0.34122765, 0.24421853, 0.065672696, 0.009200603, 0.000346981, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06252167, 0.30726227, 0.18518358, 0.053037405, 0.007886261, 0.00029814616, 0.0, 0.0, 0.0, 0.0, 0.0, 0.09576464, 0.5362586, 0.3379718, 0.12773538, 0.022276938, 0.0074696057, 0.00050458126, 0.0026770718, 0.0019822083, 0.0, 0.0, 0.09203732, 0.7719544, 0.596813, 0.22867328, 0.041673362, 0.032511316, 0.012359276, 0.06783417, 0.050525248, 0.0, 0.0, 0.05225396, 0.45578456, 0.5257908, 0.20175004, 0.036556304, 0.022358239, 0.08623946, 0.36982214, 0.29413342, 0.0, 0.0, 0.018475056, 0.1611185, 0.19663888, 0.06782052, 0.018548131, 0.06722212, 0.35071105, 0.93011355, 0.9175909, 0.0, 0.0, 0.0031039119, 0.027230263, 0.03190133, 0.009699851, 0.025860697, 0.08579463, 0.4278466, 0.9743475, 1.2189751, 0.0, 0.0, 0.00011865795, 0.0010480359, 0.001988113, 0.004008608, 0.0048839115, 0.017829478, 0.07791209, 0.17866325, 0.21962953, 0.0, 0.0, 0.0, 0.0, 1.5487894e-06, 5.335384e-05, 0.00062130764, 0.01198709, 0.058314085, 0.23873103, 0.26021373];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_U8_B7_K7: [f32; 99] = [8.06409, 19.80104, 29.61243, 25.777206, 18.998259, 12.786837, 8.336058, 5.9169893, 3.7071993, 0.87952787, 0.04602007, 12.491536, 33.584633, 52.704437, 47.1233, 36.02108, 26.338167, 19.979164, 16.382084, 9.726678, 2.3017766, 0.38510603, 12.3061285, 39.74277, 65.6416, 59.56703, 46.804634, 36.697075, 28.965578, 25.349403, 15.940755, 6.229212, 3.8383572, 8.794118, 32.049973, 54.160984, 49.30227, 39.857986, 34.253384, 27.938076, 25.67918, 20.201893, 15.119514, 13.852095, 6.1880226, 26.196836, 45.42817, 41.638596, 35.118073, 34.544403, 31.61359, 29.758823, 29.023876, 28.72696, 28.520947, 2.7742968, 16.857811, 30.434076, 27.954378, 24.796772, 28.241802, 28.033993, 28.803791, 33.197544, 37.356804, 38.0935, -1.5190973, 6.8844404, 15.148842, 14.152809, 14.840354, 23.692074, 27.32878, 29.82135, 40.260918, 49.80253, 51.6771, -5.0167456, -0.9610195, 3.4501247, 3.984602, 8.62727, 23.26593, 28.192022, 28.833, 40.168037, 51.38205, 53.68048, -6.1453953, -3.9668353, -1.2372084, -0.07264471, 6.242797, 23.17308, 28.042639, 27.660051, 37.778786, 48.25371, 50.424957];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_U8_B7_K7: [f32; 99] = [1.9074267, 4.2742157, 4.139572, 3.3687353, 2.5832562, 1.8708622, 1.3667078, 1.1250181, 1.0517741, 0.85050213, 0.09362969, 1.8414598, 4.492041, 7.5443873, 6.3126454, 4.8787885, 3.6137688, 2.8096635, 2.5490065, 2.3935294, 0.97722054, 0.27152133, 1.5618906, 3.8099136, 6.752882, 7.421463, 7.0584784, 5.2335606, 3.909093, 3.7216733, 2.8869185, 1.4037049, 0.97254395, 1.2948189, 3.1751142, 5.597763, 6.0806346, 5.9501095, 4.803342, 3.5298543, 3.4837818, 3.0132446, 2.4505959, 2.2965019, 1.0979285, 2.6955338, 4.756803, 5.1893597, 5.380364, 4.90423, 3.8241553, 3.817044, 3.7656446, 3.6991637, 3.6764822, 0.80548716, 2.0194497, 3.544886, 3.8086944, 4.023609, 4.067405, 3.324347, 3.56085, 3.818268, 3.9537802, 3.9730663, 0.4314289, 1.1483526, 2.020423, 2.1391919, 2.568748, 3.587118, 3.2489347, 3.6426175, 4.1824927, 4.4193034, 4.45398, 0.16705513, 0.46469355, 0.8208232, 0.87674284, 1.6440051, 3.7938008, 3.3566923, 3.5058277, 3.84296, 4.016595, 4.045249, 0.0717473, 0.2004757, 0.34657812, 0.37550735, 1.2923043, 3.9691672, 3.3369384, 3.3473423, 3.5123086, 3.6454315, 3.670909];
+    #[rustfmt::skip]
+    pub const ASYM_EIGEN_U8_B3_K3: [f32; 594] = [0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.23781823, 0.046516918, -0.26693356, 0.96371496, -0.96371496, -0.26693356, 0.19775248, 0.06471071, -0.6463749, 0.76302004, -0.76302004, -0.6463749, 0.16084842, 0.014127042, -0.8506508, 0.52573115, -0.52573115, -0.8506508, 0.06469144, 0.00092435157, -0.9637149, 0.2669336, -0.2669336, -0.9637149, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.12526235, 0.06611706, -0.47185782, 0.88167465, -0.88167465, -0.47185782, 0.16950746, 0.06014782, -0.94868326, 0.3162278, -0.3162278, -0.94868326, 0.16631639, 0.019595023, -0.97324896, 0.22975294, -0.22975294, -0.97324896, 0.080154665, 0.0018650711, -0.99443513, 0.105350815, -0.105350815, -0.99443513, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.13669957, 0.08748773, -0.70710665, 0.70710695, -0.70710695, -0.70710665, 0.23092136, 0.06434971, -0.9795777, 0.2010659, -0.2010659, -0.9795777, 0.22951128, 0.02201593, -0.9870874, 0.16018225, -0.16018225, -0.9870874, 0.11270537, 0.002122265, -0.99723023, 0.07437623, -0.07437623, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.13669957, 0.08748773, 0.70710665, 0.70710695, 0.70710695, -0.70710665, 0.23092136, 0.06434971, 0.9795777, 0.2010659, 0.2010659, -0.9795777, 0.22953883, 0.02203024, 0.9870721, 0.16027671, 0.16027671, -0.9870721, 0.112757206, 0.002156076, 0.9972305, 0.074372806, 0.074372806, -0.9972305, 0.00783809, 4.157288e-05, 0.7189217, 0.695091, 0.695091, -0.7189217, 0.045837454, 0.0014522691, 0.38612163, 0.92244786, 0.92244786, -0.38612163, 0.10510803, 0.005457581, 0.16094293, 0.9869637, 0.9869637, -0.16094293, 0.13854966, 0.0036738701, 0.17989583, 0.9836857, 0.9836857, -0.17989583, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2309214, 0.0643497, 0.20106584, 0.9795777, 0.9795777, -0.20106584, 0.18591143, 0.0984237, 0.7071067, 0.7071068, 0.7071068, -0.7071067, 0.16056946, 0.036566906, 0.9238578, 0.38273582, 0.38273582, -0.9238578, 0.073355936, 0.0038173737, 0.9872783, 0.15900189, 0.15900189, -0.9872783, 0.047470957, 0.0013910303, 0.9237076, 0.38309827, 0.38309827, -0.9237076, 0.14524701, 0.015876718, 0.70766926, 0.70654386, 0.70654386, -0.70766926, 0.23601867, 0.05340082, 0.3844203, 0.92315817, 0.92315817, -0.3844203, 0.3136479, 0.040081926, 0.38384303, 0.9233984, 0.9233984, -0.38384303, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.2624632, 0.0, 0.0, 1.0, -1.0, 0.0, 0.22951132, 0.022015925, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 0.16028687, 0.036560528, 0.3826834, 0.92387956, 0.92387956, -0.3826834, 0.098964535, 0.011181795, 0.7098217, 0.7043814, 0.7043814, -0.7098217, 0.032985304, 0.0013113369, 0.9296031, 0.36856213, 0.36856213, -0.9296031, 0.109141655, 0.0049593463, 0.9840616, 0.17782791, 0.17782791, -0.9840616, 0.23924781, 0.0509891, 0.9179454, 0.39670676, 0.39670676, -0.9179454, 0.27789792, 0.14032672, 0.70657295, 0.7076402, 0.7076402, -0.70657295, 0.3472376, 0.13529739, 0.589739, 0.8075939, 0.8075939, -0.589739, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.1312316, 0.0, 0.0, 1.0, -1.0, 0.0, 0.11270539, 0.002122265, 0.07437622, 0.99723023, 0.99723023, -0.07437622, 0.072858445, 0.0036933196, 0.16018222, 0.9870875, 0.9870875, -0.16018222, 0.032243628, 0.001996415, 0.4010566, 0.9160533, 0.9160533, -0.4010566, 0.0067058327, 0.0010939452, 0.8251916, 0.56485295, 0.56485295, -0.8251916, 0.13156053, 0.0102155, 0.9999317, 0.011685977, 0.011685977, -0.9999317, 0.29494756, 0.07261027, -0.9999955, 0.0029896125, -0.0029896125, -0.9999955, 0.29415888, 0.16330242, -0.999996, 0.0028270853, -0.0028270853, -0.999996, 0.32971776, 0.21551321, -0.9994421, 0.033399146, -0.033399146, -0.9994421, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0019717712, 3.1102447e-06, 0.99883634, 0.048228618, 0.048228618, -0.99883634, 0.0026667411, 7.323059e-05, -0.99929357, 0.03758124, -0.03758124, -0.99929357, 0.10451954, 0.00466156, -0.993847, 0.11076141, -0.11076141, -0.993847, 0.3032843, 0.022347331, -0.9838046, 0.17924422, -0.17924422, -0.9838046, 0.30343625, 0.04692476, -0.9805646, 0.19619656, -0.19619656, -0.9805646, 0.40392527, 0.058420014, -0.97350854, 0.22865067, -0.22865067, -0.97350854, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0021617424, 2.8095685e-06, 0.99886924, 0.04754234, 0.04754234, -0.99886924, 0.0027262692, 7.521732e-05, 0.9996838, -0.025145568, -0.025145568, -0.9996838, 0.077974774, 0.0015220107, -0.9319491, 0.36258924, -0.36258924, -0.9319491, 0.30561993, 0.015509175, -0.91556567, 0.40216857, -0.40216857, -0.91556567, 0.31461304, 0.056745023, -0.8837198, 0.4680164, -0.4680164, -0.8837198, 0.46866065, 0.06979897, -0.8901754, 0.45561793, -0.45561793, -0.8901754];
+    #[rustfmt::skip]
+    pub const ASYM_EIGEN_U8_B2_K5: [f32; 594] = [0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7681252, 0.065400705, -0.20106584, 0.9795777, -0.9795777, -0.20106584, 1.2223134, 0.24789076, -0.8416218, 0.5400674, -0.5400674, -0.8416218, 1.8121421, 0.10096858, -0.9632196, 0.2687156, -0.2687156, -0.9632196, 0.96174717, 0.016338345, -0.98741496, 0.15815088, -0.15815088, -0.98741496, 0.09472375, 0.0006241956, -0.99513334, 0.098537646, -0.098537646, -0.99513334, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7873898, 0.0, 0.0, 1.0, -1.0, 0.0, 0.7681252, 0.065400705, -0.20106584, 0.9795777, -0.9795777, -0.20106584, 1.2223134, 0.24789076, -0.8416218, 0.5400674, -0.5400674, -0.8416218, 1.8121421, 0.10096858, -0.9632196, 0.2687156, -0.2687156, -0.9632196, 0.96174717, 0.016338345, -0.98741496, 0.15815088, -0.15815088, -0.98741496, 0.09472375, 0.0006241956, -0.99513334, 0.098537646, -0.098537646, -0.99513334, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98423725, 0.0, 0.0, 1.0, -1.0, 0.0, 0.98423725, 0.0, 0.0, 1.0, -1.0, 0.0, 0.98423725, 0.0, 0.0, 1.0, -1.0, 0.0, 0.98466647, 0.08184689, -0.25784186, 0.9661871, -0.9661871, -0.25784186, 1.8542886, 0.22952583, -0.85550994, 0.5177863, -0.5177863, -0.85550994, 2.7623622, 0.071932904, -0.96042603, 0.2785352, -0.2785352, -0.96042603, 1.4595184, 0.009147723, -0.98582274, 0.16779014, -0.16779014, -0.98582274, 0.14345703, 0.00033384355, -0.99443513, 0.10535083, -0.10535083, -0.99443513, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3936949, 0.0, 0.0, 1.0, -1.0, 0.0, 0.3936949, 0.0, 0.0, 1.0, -1.0, 0.0, 0.3936949, 0.0, 0.0, 1.0, -1.0, 0.0, 0.3698579, 0.1730104, 0.0, 1.0, -1.0, 0.0, 1.730104, 0.26605165, 1.0, 0.0, 0.0, -1.0, 3.1111636, 0.111930154, -0.9999998, 0.00055984315, -0.00055984315, -0.9999998, 1.7262938, 0.019488612, -0.99999833, 0.0018190751, -0.0018190751, -0.99999833, 0.17267805, 0.0013537847, -0.99998796, 0.0049050837, -0.0049050837, -0.99998796, 0.01991088, 1.9044342e-05, 0.512752, 0.8585368, 0.8585368, -0.512752, 0.08966785, 0.0010036975, 0.31642637, 0.9486171, 0.9486171, -0.31642637, 0.17766899, 0.0031161897, 0.106258616, 0.9943385, 0.9943385, -0.106258616, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.8928328, 0.08948265, 0.1553888, 0.9878534, 0.9878534, -0.1553888, 2.2160716, 0.44444466, 0.70710665, 0.7071069, 0.7071069, -0.70710665, 2.734137, 0.20358093, 0.92737955, 0.3741219, 0.3741219, -0.92737955, 1.3738718, 0.032359708, 0.97652346, 0.2154112, 0.2154112, -0.97652346, 0.1449325, 0.006295407, 0.98561, 0.16903506, 0.16903506, -0.98561, 0.2870537, 0.0013367583, 0.6889742, 0.72478586, 0.72478586, -0.6889742, 1.0532293, 0.024937162, 0.47522688, 0.8798633, 0.8798633, -0.47522688, 1.8298457, 0.080238186, 0.17243917, 0.98502016, 0.98502016, -0.17243917, 3.543254, 0.0, 0.0, 1.0, -1.0, 0.0, 3.543254, 0.0, 0.0, 1.0, -1.0, 0.0, 3.543254, 0.0, 0.0, 1.0, -1.0, 0.0, 3.3519711, 0.032882493, 0.08369508, 0.99649143, 0.99649143, -0.08369508, 2.7525578, 0.20322993, 0.37478736, 0.9271108, 0.9271108, -0.37478736, 1.866819, 0.12342839, 0.70377517, 0.7104228, 0.7104228, -0.70377517, 0.6785731, 0.021376105, 0.8804272, 0.47418135, 0.47418135, -0.8804272, 0.13615245, 0.0030527413, 0.93268, 0.36070493, 0.36070493, -0.93268, 1.0374864, 0.023765614, 0.8599025, 0.51045835, 0.51045835, -0.8599025, 2.801613, 0.16515598, 0.69708484, 0.7169886, 0.7169886, -0.69708484, 3.558936, 0.4513651, 0.3061909, 0.95197016, 0.95197016, -0.3061909, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.9684744, 0.0, 0.0, 1.0, -1.0, 0.0, 1.8539071, 0.005378707, 0.049979053, 0.99875027, 0.99875027, -0.049979053, 1.3974534, 0.032766506, 0.22189736, 0.97507, 0.97507, -0.22189736, 0.7058571, 0.016030269, 0.4650749, 0.8852714, 0.8852714, -0.4650749, 0.17118178, 0.0031583388, 0.6828811, 0.73052955, 0.73052955, -0.6828811, 0.16630176, 0.004181752, 0.9765834, 0.21513899, 0.21513899, -0.9765834, 1.7756544, 0.07762708, 0.97763664, 0.21030135, 0.21030135, -0.97763664, 3.6157625, 0.41388184, 0.939819, 0.34167272, 0.34167272, -0.939819, 2.4004574, 0.979834, 0.7090099, 0.7051985, 0.7051985, -0.7090099, 0.19684745, 0.0, 0.0, 1.0, -1.0, 0.0, 0.19684745, 0.0, 0.0, 1.0, -1.0, 0.0, 0.19684745, 0.0, 0.0, 1.0, -1.0, 0.0, 0.185109, 0.00020442402, 0.031204334, 0.99951303, 0.99951303, -0.031204334, 0.13561046, 0.0012600399, 0.13870119, 0.9903343, 0.9903343, -0.13870119, 0.059644308, 0.0013314534, 0.27249032, 0.9621585, 0.9621585, -0.27249032, 0.010824437, 0.0036583056, 0.51559275, 0.85683376, 0.85683376, -0.51559275, 0.15965618, 0.0021863836, -0.9999537, 0.009624975, -0.009624975, -0.9999537, 1.8880912, 0.036482334, -0.99620175, 0.0870752, -0.0870752, -0.99620175, 3.8920066, 0.15384892, -0.9913793, 0.13102315, -0.13102315, -0.9913793, 2.170525, 0.3413131, -0.98333365, 0.18181011, -0.18181011, -0.98333365, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0031384132, 2.5665627e-06, 0.9996333, 0.02707865, 0.02707865, -0.9996333, 0.009926314, 7.8252095e-05, 0.9975467, 0.07000435, 0.07000435, -0.9975467, 0.10651058, 0.0008354049, -0.9963644, 0.08519354, -0.08519354, -0.9963644, 1.4351559, 0.020481514, -0.98988426, 0.14187732, -0.14187732, -0.98988426, 3.3614097, 0.09661412, -0.9823835, 0.18687622, -0.18687622, -0.9823835, 2.041098, 0.2795483, -0.9707972, 0.23990166, -0.23990166, -0.9707972];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_U8_K1: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.9880966, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.9880966, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0014640522, 0.111975275, -2.1105094, 0.121147975, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.3422213e-05, 0.00055580435, -0.00055580435, 0.00013460885, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -6.296221e-05, 0.036497816, -1.5460006, 0.00013460885, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.3158515e-05, -0.0013909582, 1.1485064, -0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_U8_K3: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 0.09263405, 0.030878019, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.27790216, -0.046317026, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.27790216, -0.046317026, 0.0, -8.126588e-06, 0.0018587271, -0.1004638, 0.034639582, 0.0, 0.0, 0.0, 0.0, -0.046317026, 0.0, -3.324513e-05, -8.1688035e-05, -0.06978709, -0.5553591, 0.10718301, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.306805e-06, -4.7221656e-05, 0.00055580435, -0.00055580435, 0.00013460885, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.7138883e-06, -5.3327905e-05, -0.08448226, -0.40542838, -0.05924382, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.1816496e-05, -2.4492841e-05, 0.032049935, 0.5674439, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_U8_K5: [f32; 99] = [0.0, 0.0, 0.0, 0.18092589, 1.1941109, 0.54277766, 0.012061726, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.7381776, -0.9234457, -0.18816292, -0.0028948141, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.43422213, -1.6319515, -0.6694258, -0.014474071, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.43422213, -1.6319515, -0.65781456, -0.01110995, 3.31264e-05, -0.0016452185, -0.023240248, -0.041400094, 0.0, 0.0, 0.0, -1.6319515, -2.627044, -0.69913065, -0.010569687, -0.00020195098, -0.16284879, -1.2661839, -1.8852158, 0.0, 0.0, 0.0, -0.6694258, -0.7164665, -0.09330249, -0.0013401279, -0.016335823, -1.1415582, -4.6986885, -4.295808, 0.0, 0.0, 0.0, -0.014474071, -0.013267898, 0.0016440565, 6.7242705e-05, -0.03969082, -1.8378782, -4.144734, -0.08229902, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0208178e-05, -0.0001733991, -0.010037729, -0.2865343, -0.84166336, -1.3254553, 0.0, 0.0, 0.0, 0.0, 0.0, -1.9474975e-05, -0.00022085679, 0.01382637, 1.0153877, 3.0198672, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_U8_K7: [f32; 99] = [0.0, 0.0, 0.45973268, 10.398715, 30.648846, 16.054157, 1.2770352, 0.007297344, 0.0, 0.0, 0.0, 0.0, 0.0, -4.5845037, -11.317197, -4.266458, 1.0158231, 0.16160825, 0.0011081711, 0.0, 0.0, 0.0, 0.0, 0.0, -2.558213, -19.177895, -44.295143, -21.709242, -1.5253726, 0.026512133, -0.0017826322, -0.013477021, -0.024699993, 0.0, 0.0, -4.2021847, -27.48011, -59.542835, -28.378437, -1.6849196, 0.17966379, -0.4108327, -2.5282478, -4.3571334, 0.0, 0.0, -16.416447, -54.593254, -60.66727, -20.413145, -0.9755612, -0.013666599, -8.263434, -36.996643, -55.65142, 0.0, 0.0, -8.431914, -24.815115, -20.121447, -4.7992315, -0.04572715, -2.109933, -35.713554, -95.82482, -93.03919, 0.0, 0.0, -0.6665649, -1.8799331, -1.1138631, -0.14662209, 0.10616613, -3.5474355, -47.912647, -77.57126, -6.9868917, 0.0, 0.0, -0.0037994436, -0.010527625, 0.0074472427, 0.016208868, 0.022289908, -0.5062802, -5.2240996, -11.392545, -9.552002, 0.0, 0.0, 0.0, 0.0, -1.3825062e-05, -0.0011615028, 0.008048673, 1.935323, 27.885733, 45.965652, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B2_K3: [f32; 99] = [-2729.5293, -2729.5293, -2729.5293, -2729.5293, 12410.83, 4275.5493, -255.89337, 0.0, 0.0, 0.0, 0.0, -2729.5293, -2729.5293, -2729.5293, -2729.5293, 12410.83, 4275.5493, -255.89337, 0.0, 0.0, 0.0, 0.0, -2729.5293, -2729.5293, -2729.5293, -2729.5293, 29587.672, 14127.443, -735.6935, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2729.5293, -10918.117, -2729.5293, 0.0, 0.0, 0.0, 0.0, -2729.5293, -2729.5293, -2729.5293, -2729.5293, 29587.672, 14127.443, -727.6124, 0.013008885, -19.018229, -219.89441, -1497.5234, -10918.117, -10918.117, -10918.117, -10918.117, 14127.443, 5331.1074, -119.88562, 0.351151, -258.84204, 10959.322, 30322.975, -2729.5293, -2729.5293, -2729.5293, -2729.5293, -735.6935, -117.28458, -1.6377907, 0.5231642, -1793.4182, 28095.035, 63783.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5002457, -0.056306124, 278.42017, 17345.697, 33781.38, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.7511021, -0.63190186, -251.29778, 6782.662, 32257.049];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B2_K3: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 66.802826, 29.206482, 2.3820038, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 66.802826, 29.206482, 2.3820038, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 130.61224, 54.49951, 5.1484375, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 130.61224, 54.49951, 5.195755, 0.10093087, 0.124093056, 4.2095947, 7.581558, 0.0, 0.0, 0.0, 0.0, 54.49951, 32.653046, 2.820221, 0.31790072, 4.134369, 46.543365, 79.74347, 0.0, 0.0, 0.0, 0.0, 5.1484375, 2.8011894, 0.6785469, 0.31634104, 7.0612335, 75.69266, 187.72758, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.00014913082, 0.21240282, 13.440109, 57.56659, 105.00145, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.006146431, 0.112950325, 3.168991, 37.39412, 100.45772];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B4_K3: [f32; 99] = [-2729.5293, -2729.5293, -2729.5293, 12843.982, 19925.031, 11331.277, 2396.334, -99.958374, 0.0, 0.0, 0.0, -2729.5293, -2729.5293, -2729.5293, 12843.982, 19925.031, 11331.277, 2396.334, -99.958374, 0.0, 0.0, 0.0, -682.3823, -682.3823, -682.3823, 8612.41, 12240.898, 6904.456, 1482.7153, -202.58224, 0.0, 0.0, 0.0, -2729.5293, -2729.5293, -2729.5293, 19259.31, 29345.105, 17812.65, 5936.3447, 217.36923, -12.656754, 49.122253, -4.1488647, -2729.5293, -2729.5293, -2729.5293, 15287.631, 23619.492, 14060.439, 4151.47, 129.25818, 709.8043, 5195.124, 8153.412, -2729.5293, -2729.5293, -2729.5293, 8479.799, 14044.814, 8439.051, 2445.2207, 68.62323, 4937.828, 17916.895, 33379.824, -2729.5293, -2729.5293, -2729.5293, 1586.6716, 4128.9453, 2492.9478, 400.87164, 882.18256, 14985.909, 37561.062, 79557.47, -682.3823, -682.3823, -682.3823, -360.51648, -39.316956, 96.11096, 37.405247, 481.26935, 10590.797, 27136.703, 59820.68, 0.0, 0.0, 0.0, 0.0, 0.0, -0.15282345, -0.08113548, 80.05307, 3153.4194, 13015.782, 26037.889];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B4_K3: [f32; 99] = [0.0, 0.0, 0.0, 69.29062, 113.6101, 75.851395, 22.697594, 2.0945625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 69.29062, 113.6101, 75.851395, 22.697594, 2.0945625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 82.00683, 79.93303, 48.62037, 16.81382, 1.6252975, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 102.04082, 171.42856, 106.13806, 40.8416, 6.8384132, 1.0885506, 4.1012917, 4.633995, 0.0, 0.0, 0.0, 81.740135, 138.77551, 92.60186, 33.2108, 6.3987007, 11.882435, 40.10878, 46.32834, 0.0, 0.0, 0.0, 49.7816, 92.59711, 73.65289, 27.573643, 6.4688187, 38.102646, 105.1821, 132.31555, 0.0, 0.0, 0.0, 17.619064, 33.107986, 28.092194, 9.144085, 13.205429, 82.616, 194.49307, 267.1857, 0.0, 0.0, 0.0, 1.7137642, 3.2733116, 4.301178, 2.7460918, 9.57954, 54.230354, 121.981476, 168.48221, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0025909543, 0.082392335, 5.324997, 24.647522, 59.089134, 77.15381];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B3_SCHARR: [f32; 99] = [-77639.93, -77639.93, -77639.93, 225911.02, 305839.47, 36593.297, -4523.6807, 0.0, 0.0, 0.0, 0.0, -19409.982, -19409.982, -19409.982, 191865.28, 233100.0, 59606.43, -5107.338, 0.0, 0.0, 0.0, 0.0, -19409.982, -19409.982, -19409.982, 296994.16, 344563.66, 85814.445, -11876.535, 0.0, 0.0, 0.0, 0.0, -19409.982, -19409.982, -19409.982, 296994.16, 344563.66, 85864.18, -11681.25, -10.48321, -954.51733, -4255.1035, -18570.447, -77639.93, -77639.93, -77639.93, 344563.75, 466752.12, 151238.75, -1811.1777, -1234.8552, 79352.3, 320908.1, 261236.75, -77639.93, -77639.93, -77639.93, 85814.48, 151002.89, 34520.203, -219.21973, -7215.65, 331539.34, 983473.0, 1.1993381e+06, -19409.982, -19409.982, -19409.982, -11876.529, -2191.8096, 521.94946, 106.184555, -4035.2344, 623215.7, 1.2224725e+06, 2.0004951e+06, 0.0, 0.0, 0.0, 0.0, 0.0, -4.404564, -2.6861043, -5989.4473, 140889.22, 245589.78, 501699.53, 0.0, 0.0, 0.0, 0.0, 0.0, -5.300835, -2.7144084, -7029.4697, 88560.99, 274201.66, 514953.9];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B3_SCHARR: [f32; 99] = [0.0, 0.0, 0.0, 244.38556, 351.65112, 83.57297, 1.5057678, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 335.01526, 324.1502, 112.288574, 5.1334534, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 464.3991, 353.2989, 129.27203, 6.1171875, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 464.3991, 353.2989, 129.31384, 6.4710083, 0.36062813, 7.2095795, 16.741241, 9.664978, 0.0, 0.0, 0.0, 353.29898, 555.102, 226.76447, 12.568375, 5.8162155, 141.17651, 329.59128, 235.58075, 0.0, 0.0, 0.0, 129.27222, 226.72232, 92.1853, 6.5099716, 12.652679, 333.87695, 787.49384, 747.016, 0.0, 0.0, 0.0, 6.1171875, 11.368149, 10.869225, 6.0074177, 27.932007, 483.68536, 889.3671, 1313.7411, 0.0, 0.0, 0.0, 0.0, 0.0, 0.009485722, 0.4157014, 12.943909, 165.41193, 235.58838, 345.35846, 0.0, 0.0, 0.0, 0.0, 0.0, 0.008581638, 0.4314947, 1.9493408, 131.58704, 246.08899, 325.40588];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B3_K0: [f32; 99] = [-1.2422389e+06, -1.2422389e+06, -1.2422389e+06, 3.6145762e+06, 4.8934315e+06, 585492.75, -72378.89, 0.0, 0.0, 0.0, 0.0, -310559.72, -310559.72, -310559.72, 3.0698445e+06, 3.7296e+06, 953702.9, -81717.41, 0.0, 0.0, 0.0, 0.0, -310559.72, -310559.72, -310559.72, 4.7519065e+06, 5.5130185e+06, 1.3730311e+06, -190024.56, 0.0, 0.0, 0.0, 0.0, -310559.72, -310559.72, -310559.72, 4.7519065e+06, 5.5130185e+06, 1.3738269e+06, -186900.0, -167.73135, -15272.277, -68081.66, -297127.16, -1.2422389e+06, -1.2422389e+06, -1.2422389e+06, 5.51302e+06, 7.468034e+06, 2.41982e+06, -28978.844, -19757.684, 1.2696368e+06, 5.1345295e+06, 4.179788e+06, -1.2422389e+06, -1.2422389e+06, -1.2422389e+06, 1.3730316e+06, 2.4160462e+06, 552323.25, -3507.5156, -115450.4, 5.3046295e+06, 1.5735568e+07, 1.918941e+07, -310559.72, -310559.72, -310559.72, -190024.47, -35068.953, 8351.191, 1698.9529, -64563.75, 9.971451e+06, 1.955956e+07, 3.2007922e+07, 0.0, 0.0, 0.0, 0.0, 0.0, -70.47302, -42.97767, -95831.16, 2.2542275e+06, 3.9294365e+06, 8.0271925e+06, 0.0, 0.0, 0.0, 0.0, 0.0, -84.81336, -43.430534, -112471.516, 1.4169759e+06, 4.3872265e+06, 8.2392625e+06];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B3_K0: [f32; 99] = [0.0, 0.0, 0.0, 977.54224, 1406.6045, 334.29187, 6.0230713, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1340.061, 1296.6008, 449.1543, 20.533813, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1857.5964, 1413.1956, 517.08813, 24.46875, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1857.5964, 1413.1956, 517.2554, 25.884033, 1.4425125, 28.838318, 66.964966, 38.659912, 0.0, 0.0, 0.0, 1413.1959, 2220.408, 907.05786, 50.2735, 23.264862, 564.70605, 1318.3651, 942.323, 0.0, 0.0, 0.0, 517.08887, 906.8893, 368.7412, 26.039886, 50.610718, 1335.5078, 3149.9753, 2988.064, 0.0, 0.0, 0.0, 24.46875, 45.472595, 43.4769, 24.02967, 111.72803, 1934.7415, 3557.4685, 5254.9644, 0.0, 0.0, 0.0, 0.0, 0.0, 0.037942886, 1.6628056, 51.775635, 661.6477, 942.3535, 1381.4338, 0.0, 0.0, 0.0, 0.0, 0.0, 0.034326553, 1.7259789, 7.7973633, 526.34814, 984.35596, 1301.6235];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B3_K1: [f32; 99] = [-4852.4956, -4852.4956, -4852.4956, 18331.656, 31810.809, 8626.66, -539.1664, 0.0, 0.0, 0.0, 0.0, -1213.1239, -1213.1239, -1213.1239, 13479.158, 18736.03, 6739.5776, -539.1664, 0.0, 0.0, 0.0, 0.0, -1213.1239, -1213.1239, -1213.1239, 22105.818, 28441.023, 10244.159, -1213.1243, 0.0, 0.0, 0.0, 0.0, -1213.1239, -1213.1239, -1213.1239, 22105.818, 28441.023, 10244.159, -1141.9243, -0.048380062, -393.65784, -1153.2876, -2856.8894, -4852.4956, -4852.4956, -4852.4956, 28441.023, 41920.18, 18775.236, -431.32574, -170.59189, 21533.293, 40695.836, 37802.91, -4852.4956, -4852.4956, -4852.4956, 10244.161, 18736.03, 8059.908, -80.486275, -839.0234, 48874.152, 90450.55, 117594.266, -1213.1239, -1213.1239, -1213.1239, -1213.1239, -539.1662, -27.777534, 1.0712297, -2354.9067, 102144.15, 134590.95, 239573.95, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3051247, -0.09801328, -1309.3716, 38142.37, 38129.066, 73888.016, 0.0, 0.0, 0.0, 0.0, 0.0, -0.36327264, -0.083597064, -1310.9475, 56815.613, 56787.258, 50264.45];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B3_K1: [f32; 99] = [0.0, 0.0, 0.0, 68.00969, 116.09978, 44.34616, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 80.22297, 92.05471, 40.473793, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 116.09977, 102.39604, 46.870514, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 116.09977, 102.39604, 46.870514, 0.44444275, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 102.39607, 174.14966, 92.11965, 1.096077, 1.6519432, 99.00126, 134.88457, 93.88602, 0.0, 0.0, 0.0, 46.870514, 92.05473, 58.597164, 1.1692963, 2.2511444, 156.8074, 251.1836, 226.24733, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0068016, 0.4773153, 1.4126587, 243.19159, 315.7921, 498.21982, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.13016939, 0.19311523, 109.99635, 110.113266, 154.78065, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.13816452, 0.190979, 131.87582, 131.9268, 98.787445];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B3_K5: [f32; 99] = [-77639.93, -77639.93, 9754.273, 532331.94, 434946.94, 11046.656, -23202.977, -281.3972, 0.0, 0.0, 0.0, -30328.1, -30328.1, 35777.86, 423738.8, 301149.44, -42376.83, -36454.566, -419.73465, 0.0, 0.0, 0.0, -43672.46, -43672.46, 76647.984, 847308.9, 797118.6, 134582.06, -36292.79, 494.0598, -81.62608, -148.42825, -503.5954, -146787.98, -146787.98, 70534.66, 1.5024312e+06, 1.5900139e+06, 444992.97, -1694.9609, 7454.367, -6432.076, 41525.61, 118.60156, -437937.66, -437937.66, -203741.45, 1.2398088e+06, 1.3260882e+06, 324170.5, 6820.5977, -230.97266, 61545.344, 885757.5, 743256.8, -437937.66, -437937.66, -333743.72, 237416.4, 313375.2, 41996.86, 1274.8633, 40658.08, 834407.2, 2.9169e+06, 3.4643378e+06, -121312.375, -121312.375, -105615.055, -30962.398, 2567.6602, -2091.0488, 4738.921, 66671.305, 1.2272528e+06, 3.1447082e+06, 4.3628975e+06, -1213.1239, -1213.1239, -1093.8732, -579.27295, -85.373, 122.99369, 135.87268, -53944.86, -115556.78, 287992.94, 443393.25, 0.0, 0.0, 0.0, 0.0, -0.2922372, -2.361024, -357.00116, -53915.445, -188668.88, 517444.53, 624868.0];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B3_K5: [f32; 99] = [0.0, 0.0, 66.992676, 452.82288, 324.08777, 87.15045, 12.209564, 0.46045685, 0.0, 0.0, 0.0, 0.0, 0.0, 82.96884, 407.7495, 245.74615, 70.38281, 10.465454, 0.3956566, 0.0, 0.0, 0.0, 0.0, 0.0, 127.08353, 711.63684, 448.5022, 169.51013, 29.562439, 9.912468, 0.66959953, 3.5525742, 2.630478, 0.0, 0.0, 122.13727, 1024.415, 791.99506, 303.45886, 55.302307, 43.143837, 16.401245, 90.01868, 67.04907, 0.0, 0.0, 69.34302, 604.8446, 697.74567, 267.73047, 48.51169, 29.670258, 114.4433, 490.76917, 390.32703, 0.0, 0.0, 24.51709, 213.81079, 260.9477, 90.00061, 24.614166, 89.20654, 465.40784, 1234.2986, 1217.6807, 0.0, 0.0, 4.1191406, 36.13568, 42.33432, 12.87207, 34.318207, 113.85297, 567.7699, 1292.9987, 1617.6294, 0.0, 0.0, 0.1574707, 1.3907928, 2.6383095, 5.319584, 6.4811554, 23.660461, 103.392456, 237.09363, 291.45728, 0.0, 0.0, 0.0, 0.0, 0.0020551682, 0.070803165, 0.82450485, 15.90741, 77.38489, 316.8058, 345.3141];
+    #[rustfmt::skip]
+    pub const ASYM_HARRIS_F32_B7_K7: [f32; 99] = [1.420116e+07, 3.487036e+07, 5.214858e+07, 4.539461e+07, 3.3456632e+07, 2.251809e+07, 1.4680106e+07, 1.0420036e+07, 6.528515e+06, 1.5488811e+06, 81043.0, 2.1998058e+07, 5.914378e+07, 9.2814456e+07, 8.298586e+07, 6.343444e+07, 4.6382484e+07, 3.518405e+07, 2.8849458e+07, 1.712904e+07, 4.0535138e+06, 678186.2, 2.167155e+07, 6.99885e+07, 1.155973e+08, 1.04899736e+08, 8.242469e+07, 6.4624908e+07, 5.100947e+07, 4.464125e+07, 2.807226e+07, 1.0969872e+07, 6.759489e+06, 1.5486768e+07, 5.6441176e+07, 9.5379496e+07, 8.682311e+07, 7.019139e+07, 6.0321468e+07, 4.9199984e+07, 4.5221984e+07, 3.5576276e+07, 2.6626026e+07, 2.4394048e+07, 1.0897336e+07, 4.613359e+07, 8.000068e+07, 7.33271e+07, 6.184421e+07, 6.0833956e+07, 5.5672704e+07, 5.2406388e+07, 5.111212e+07, 5.0589244e+07, 5.022644e+07, 4.885639e+06, 2.9687228e+07, 5.3595532e+07, 4.922869e+07, 4.3668024e+07, 4.973485e+07, 4.9368896e+07, 5.0724544e+07, 5.84621e+07, 6.578671e+07, 6.7084056e+07, -2.675186e+06, 1.2123749e+07, 2.6677664e+07, 2.4923616e+07, 2.6134404e+07, 4.172261e+07, 4.812699e+07, 5.2516496e+07, 7.090097e+07, 8.77041e+07, 9.100529e+07, -8.834672e+06, -1.692393e+06, 6.075796e+06, 7.0170335e+06, 1.5192937e+07, 4.097215e+07, 4.964719e+07, 5.077598e+07, 7.073739e+07, 9.048571e+07, 9.453333e+07, -1.0822268e+07, -6.985742e+06, -2.1787705e+06, -127930.5, 1.0993791e+07, 4.0808644e+07, 4.9384116e+07, 4.8710384e+07, 6.652983e+07, 8.497658e+07, 8.8800216e+07];
+    #[rustfmt::skip]
+    pub const ASYM_MIN_EIGEN_F32_B7_K7: [f32; 99] = [2531.2327, 5672.0576, 5493.38, 4470.448, 3428.0864, 2482.7095, 1813.6763, 1492.9443, 1395.7468, 1128.651, 124.25037, 2443.6914, 5961.1226, 10011.709, 8377.136, 6474.35, 4795.6177, 3728.5376, 3382.635, 3176.3108, 1296.8114, 360.31995, 2072.6934, 5055.91, 8961.349, 9848.583, 9366.887, 6945.1465, 5187.5264, 4938.8125, 3831.0586, 1862.7739, 1290.605, 1718.2773, 4213.505, 7428.459, 8069.249, 7896.037, 6374.2295, 4684.2593, 4623.12, 3998.6982, 3252.0398, 3047.5515, 1456.9971, 3577.084, 6312.4717, 6886.491, 7139.9614, 6508.112, 5074.8105, 5065.372, 4997.1636, 4908.9404, 4878.8403, 1068.9141, 2679.8916, 4704.2085, 5054.2905, 5339.492, 5397.6113, 4411.5425, 4725.3926, 5066.997, 5246.8267, 5272.4214, 572.5244, 1523.9116, 2681.1826, 2838.7944, 3408.8323, 4760.2505, 4311.4683, 4833.9014, 5550.3384, 5864.5947, 5910.6113, 221.68848, 616.6675, 1089.2661, 1163.4727, 2181.6611, 5034.5273, 4454.4673, 4652.376, 5099.763, 5330.1836, 5368.209, 95.211914, 266.04004, 459.92383, 498.31348, 1714.9402, 5267.246, 4428.2534, 4442.059, 4660.9766, 4837.6367, 4871.4453];
+    #[rustfmt::skip]
+    pub const ASYM_EIGEN_F32_B3_K3: [f32; 594] = [348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 315.5944, 61.729847, -0.2669336, 0.9637149, -0.9637149, -0.2669336, 262.42557, 85.87374, -0.64637494, 0.76302, -0.76302, -0.64637494, 213.4524, 18.747152, -0.85065085, 0.5257311, -0.5257311, -0.85065085, 85.84818, 1.2266529, -0.9637149, 0.2669336, -0.2669336, -0.9637149, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 166.22821, 87.740036, -0.471858, 0.8816746, -0.8816746, -0.471858, 224.94331, 79.81859, -0.9486833, 0.31622773, -0.31622773, -0.9486833, 220.70863, 26.00339, -0.973249, 0.22975291, -0.22975291, -0.973249, 106.368515, 2.475026, -0.99443513, 0.105350815, -0.105350815, -0.99443513, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 181.4059, 116.09977, -0.7071069, 0.7071067, -0.7071067, -0.7071069, 306.44208, 85.39468, -0.9795777, 0.20106587, -0.20106587, -0.9795777, 304.57083, 29.216028, -0.9870875, 0.16018224, -0.16018224, -0.9870875, 149.56462, 2.8163326, -0.99723023, 0.07437623, -0.07437623, -0.99723023, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 181.4059, 116.09977, 0.7071069, 0.7071067, 0.7071067, -0.7071069, 306.44208, 85.39468, 0.9795777, 0.20106587, 0.20106587, -0.9795777, 304.60742, 29.23502, 0.9870721, 0.16027668, 0.16027668, -0.9870721, 149.63342, 2.8612015, 0.9972305, 0.0743728, 0.0743728, -0.9972305, 10.4014635, 0.05516836, 0.7189217, 0.69509107, 0.69509107, -0.7189217, 60.828156, 1.9272195, 0.3861217, 0.92244786, 0.92244786, -0.3861217, 139.4826, 7.242431, 0.16094294, 0.9869637, 0.9869637, -0.16094294, 183.861, 4.875376, 0.17989585, 0.9836857, 0.9836857, -0.17989585, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 306.44205, 85.39468, 0.2010659, 0.9795777, 0.9795777, -0.2010659, 246.71202, 130.61224, 0.7071068, 0.7071067, 0.7071067, -0.7071068, 213.08224, 48.525772, 0.92385787, 0.38273573, 0.38273573, -0.92385787, 97.34633, 5.0658116, 0.9872783, 0.15900189, 0.15900189, -0.9872783, 62.99588, 1.8459531, 0.9237076, 0.38309824, 0.38309824, -0.9237076, 192.74869, 21.069052, 0.7076693, 0.7065438, 0.7065438, -0.7076693, 313.20636, 70.86505, 0.3844203, 0.92315817, 0.92315817, -0.3844203, 416.22345, 53.190353, 0.38384306, 0.9233984, 0.9233984, -0.38384306, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 348.2993, 0.0, 0.0, 1.0, -1.0, 0.0, 304.5708, 29.216028, 0.16018225, 0.9870874, 0.9870874, -0.16018225, 212.70718, 48.517303, 0.38268346, 0.9238795, 0.9238795, -0.38268346, 131.32996, 14.838696, 0.7098217, 0.70438135, 0.70438135, -0.7098217, 43.772842, 1.7401979, 0.9296031, 0.36856213, 0.36856213, -0.9296031, 144.83542, 6.5812554, 0.9840616, 0.17782784, 0.17782784, -0.9840616, 317.49158, 67.66462, 0.91794544, 0.39670664, 0.39670664, -0.91794544, 368.78183, 186.21928, 0.70657307, 0.7076401, 0.7076401, -0.70657307, 460.79837, 179.54517, 0.58973914, 0.80759376, 0.80759376, -0.58973914, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 174.14964, 0.0, 0.0, 1.0, -1.0, 0.0, 149.5646, 2.8163323, 0.07437624, 0.99723023, 0.99723023, -0.07437624, 96.68611, 4.901186, 0.16018227, 0.9870874, 0.9870874, -0.16018227, 42.7886, 2.6493225, 0.4010567, 0.91605324, 0.91605324, -0.4010567, 8.898914, 1.4517101, 0.8251916, 0.56485295, 0.56485295, -0.8251916, 174.5862, 13.556378, 0.9999317, 0.011685938, 0.011685938, -0.9999317, 391.40744, 96.356766, -0.9999955, 0.002989667, -0.002989667, -0.9999955, 390.36084, 216.70892, -0.999996, 0.002827178, -0.002827178, -0.999996, 437.54895, 285.99475, -0.9994421, 0.033399258, -0.033399258, -0.9994421, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.6166205, 0.0041274154, 0.99883634, 0.048228614, 0.048228614, -0.99883634, 3.5388744, 0.09717985, -0.99929357, 0.037581198, -0.037581198, -0.99929357, 138.70169, 6.1860757, -0.993847, 0.11076141, -0.11076141, -0.993847, 402.47067, 29.65581, -0.98380464, 0.17924419, -0.17924419, -0.98380464, 402.6723, 62.27106, -0.9805646, 0.19619654, -0.19619654, -0.9805646, 536.02545, 77.525734, -0.97350854, 0.22865061, -0.22865061, -0.97350854, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.8687203, 0.003728435, 0.99886924, 0.047542483, 0.047542483, -0.99886924, 3.6178703, 0.099816345, -0.9996838, 0.0251454, -0.0251454, -0.9996838, 103.47569, 2.0197704, -0.9319491, 0.36258918, -0.36258918, -0.9319491, 405.57013, 20.581297, -0.91556567, 0.4021685, -0.4021685, -0.91556567, 417.50436, 75.30295, -0.8837198, 0.4680163, -0.4680163, -0.8837198, 621.9319, 92.62608, -0.89017546, 0.45561785, -0.45561785, -0.89017546];
+    #[rustfmt::skip]
+    pub const ASYM_EIGEN_F32_B2_K5: [f32; 594] = [1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1019.33295, 86.789406, -0.20106587, 0.9795777, -0.9795777, -0.20106587, 1622.0591, 328.96097, -0.8416219, 0.54006726, -0.54006726, -0.8416219, 2404.7856, 133.98933, -0.9632196, 0.26871556, -0.26871556, -0.9632196, 1276.2772, 21.681643, -0.98741496, 0.15815085, -0.15815085, -0.98741496, 125.70228, 0.82833236, -0.99513334, 0.0985376, -0.0985376, -0.99513334, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1044.898, 0.0, 0.0, 1.0, -1.0, 0.0, 1019.33295, 86.789406, -0.20106587, 0.9795777, -0.9795777, -0.20106587, 1622.0591, 328.96097, -0.8416219, 0.54006726, -0.54006726, -0.8416219, 2404.7856, 133.98933, -0.9632196, 0.26871556, -0.26871556, -0.9632196, 1276.2772, 21.681643, -0.98741496, 0.15815085, -0.15815085, -0.98741496, 125.70228, 0.82833236, -0.99513334, 0.0985376, -0.0985376, -0.99513334, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1306.1224, 0.0, 0.0, 1.0, -1.0, 0.0, 1306.1224, 0.0, 0.0, 1.0, -1.0, 0.0, 1306.1224, 0.0, 0.0, 1.0, -1.0, 0.0, 1306.6919, 108.61416, -0.2578419, 0.9661871, -0.9661871, -0.2578419, 2460.7158, 304.58994, -0.85551, 0.51778626, -0.51778626, -0.85551, 3665.7664, 95.45779, -0.96042603, 0.27853516, -0.27853516, -0.96042603, 1936.84, 12.139397, -0.98582274, 0.16779011, -0.16779011, -0.98582274, 190.3733, 0.4430233, -0.99443513, 0.1053508, -0.1053508, -0.99443513, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 522.449, 0.0, 0.0, 1.0, -1.0, 0.0, 522.449, 0.0, 0.0, 1.0, -1.0, 0.0, 522.449, 0.0, 0.0, 1.0, -1.0, 0.0, 490.81628, 229.59184, 0.0, 1.0, -1.0, 0.0, 2295.9182, 353.06116, 1.0, 0.0, 0.0, -1.0, 4128.64, 148.53578, -0.9999998, 0.0005598431, -0.0005598431, -0.9999998, 2290.862, 25.862171, -0.99999833, 0.0018190731, -0.0018190731, -0.99999833, 229.1508, 1.7965268, -0.99998796, 0.004905067, -0.004905067, -0.99998796, 26.42255, 0.025271842, 0.51275194, 0.8585368, 0.8585368, -0.51275194, 118.99284, 1.3319466, 0.3164264, 0.94861704, 0.94861704, -0.3164264, 235.77393, 4.1353106, 0.10625859, 0.9943385, 0.9943385, -0.10625859, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2511.8647, 118.747116, 0.15538885, 0.9878534, 0.9878534, -0.15538885, 2940.816, 589.7958, 0.7071068, 0.70710677, 0.70710677, -0.7071068, 3628.31, 270.15997, 0.92737955, 0.37412187, 0.37412187, -0.92737955, 1823.1833, 42.942635, 0.97652346, 0.21541119, 0.21541119, -0.97652346, 192.3313, 8.354261, 0.98561, 0.16903508, 0.16903508, -0.98561, 380.93195, 1.7739214, 0.6889742, 0.72478586, 0.72478586, -0.6889742, 1397.6776, 33.092587, 0.4752269, 0.87986326, 0.87986326, -0.4752269, 2428.279, 106.4793, 0.17243916, 0.98502016, 0.98502016, -0.17243916, 4702.0405, 0.0, 0.0, 1.0, -1.0, 0.0, 4702.0405, 0.0, 0.0, 1.0, -1.0, 0.0, 4702.0405, 0.0, 0.0, 1.0, -1.0, 0.0, 4448.1997, 43.636417, 0.08369509, 0.99649143, 0.99649143, -0.08369509, 3652.754, 269.69418, 0.37478745, 0.9271108, 0.9271108, -0.37478745, 2477.3438, 163.7944, 0.70377517, 0.71042275, 0.71042275, -0.70377517, 900.4938, 28.366947, 0.8804272, 0.47418135, 0.47418135, -0.8804272, 180.67981, 4.0511127, 0.93267995, 0.36070496, 0.36070496, -0.93267995, 1376.7865, 31.537897, 0.8599025, 0.5104583, 0.5104583, -0.8599025, 3717.854, 219.16862, 0.6970849, 0.71698856, 0.71698856, -0.6970849, 4722.8525, 598.98, 0.3061909, 0.95197016, 0.95197016, -0.3061909, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2612.2446, 0.0, 0.0, 1.0, -1.0, 0.0, 2460.2087, 7.1377654, 0.04997906, 0.99875027, 0.99875027, -0.04997906, 1854.4762, 43.482464, 0.22189745, 0.97507, 0.97507, -0.22189745, 936.7007, 21.272789, 0.465075, 0.8852713, 0.8852713, -0.465075, 227.16513, 4.191243, 0.6828812, 0.7305295, 0.7305295, -0.6828812, 220.68915, 5.5493546, 0.9765834, 0.21513905, 0.21513905, -0.9765834, 2356.3657, 103.01428, 0.97763664, 0.21030131, 0.21030131, -0.97763664, 4798.2637, 549.23785, 0.939819, 0.34167272, 0.34167272, -0.939819, 3185.5046, 1300.2793, 0.7090099, 0.7051985, 0.7051985, -0.7090099, 261.2245, 0.0, 0.0, 1.0, -1.0, 0.0, 261.2245, 0.0, 0.0, 1.0, -1.0, 0.0, 261.2245, 0.0, 0.0, 1.0, -1.0, 0.0, 245.64706, 0.271279, 0.031204341, 0.99951303, 0.99951303, -0.031204341, 179.9605, 1.6721232, 0.13870123, 0.9903343, 0.9903343, -0.13870123, 79.15038, 1.766892, 0.2724904, 0.9621585, 0.9621585, -0.2724904, 14.364466, 4.854719, 0.5155929, 0.8568337, 0.8568337, -0.5155929, 211.87021, 2.9014215, -0.9999537, 0.00962497, -0.00962497, -0.9999537, 2505.5737, 48.41352, -0.99620175, 0.08707522, -0.08707522, -0.99620175, 5164.851, 204.16379, -0.9913793, 0.13102312, -0.13102312, -0.9913793, 2880.3745, 452.9365, -0.98333365, 0.18181008, -0.18181008, -0.98333365, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.164802, 0.0034058967, 0.9996333, 0.027078504, 0.027078504, -0.9996333, 13.172621, 0.1038438, 0.9975467, 0.07000432, 0.07000432, -0.9975467, 141.34386, 1.1086171, -0.9963644, 0.08519356, -0.08519356, -0.9963644, 1904.5098, 27.17979, -0.98988426, 0.14187734, -0.14187734, -0.98988426, 4460.7266, 128.2108, -0.9823835, 0.18687624, -0.18687624, -0.9823835, 2708.6199, 370.9721, -0.9707972, 0.23990169, -0.23990169, -0.9707972];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_F32_K1: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -47766.766, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -47766.766, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -70.77552, 5413.131, -102026.66, 5856.558, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0991304, 26.86907, -26.871859, 6.5072975, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -3.0437257, 1764.3859, -74737.06, 6.5072656, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.1195341, -67.24202, 55521.33, -0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_F32_K3: [f32; 99] = [0.0, 0.0, 0.0, 0.0, 4478.134, 1492.7114, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -13434.401, -2239.0674, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -13434.401, -2239.0674, 0.0, -0.3928578, 89.85504, -4856.64, 1674.553, 0.0, 0.0, 0.0, 0.0, -2239.067, -6.1035156e-05, -1.6071417, -3.9489832, -3373.661, -26847.28, 5181.4604, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.11152156, -2.2827945, 26.868021, -26.87179, 6.507238, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.13119522, -2.5779874, -4084.058, -19599.3, -2863.977, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0214934, -1.1840388, 1549.3645, 27431.486, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_F32_K5: [f32; 99] = [0.0, 0.0, 0.0, 8746.355, 57725.93, 26239.057, 583.09033, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -35685.125, -44641.387, -9096.207, -139.94168, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -20991.25, -78892.11, -32361.512, -699.7082, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -20991.25, -78892.11, -31800.2, -537.0796, 1.6014042, -79.53345, -1123.4841, -2001.3716, 0.0, 0.0, 0.0, -78892.11, -126997.05, -33797.504, -510.96182, -9.762604, -7872.4688, -61210.098, -91135.48, 0.0, 0.0, 0.0, -32361.508, -34635.562, -4510.4473, -64.7847, -789.7091, -55185.434, -227144.95, -207668.8, 0.0, 0.0, 0.0, -699.7084, -641.3993, 79.47729, 3.2506554, -1918.7422, -88847.07, -200365.55, -3978.5122, 0.0, 0.0, 0.0, 0.0, 0.0, -0.49348038, -8.382494, -485.24628, -13851.7, -40687.86, -64075.457, 0.0, 0.0, 0.0, 0.0, 0.0, -0.94145954, -10.676681, 668.3974, 49086.066, 145987.05, 0.0];
+    #[rustfmt::skip]
+    pub const ASYM_PRE_CORNER_F32_K7: [f32; 99] = [1.6374153e-09, 1.6374153e-09, 22224.498, 502696.78, 1.4816325e+06, 776093.25, 61734.703, 352.7699, 1.7347235e-18, 1.7347235e-18, 1.7347235e-18, 0.054301053, 0.054301053, -221624.92, -547098.2, -206249.78, 49107.156, 7812.5137, 53.571297, 1.7347235e-18, 1.7347235e-18, 1.7347235e-18, 0.023472063, 0.023472063, -123669.625, -927101.6, -2.1413242e+06, -1.0494728e+06, -73739.86, 1281.6544, -86.17641, -651.50916, -1194.0521, 0.040856183, 0.040856183, -203142.81, -1.328449e+06, -2.8784312e+06, -1.3718762e+06, -81452.72, 8685.34, -19860.55, -122221.06, -210633.39, 0.17905724, 0.17905724, -793606.9, -2.6391582e+06, -2.932789e+06, -986816.0, -47160.785, -660.6797, -399472.66, -1.7884994e+06, -2.690312e+06, 0.07006587, 0.07006587, -407617.25, -1.1996172e+06, -972714.9, -232005.36, -2210.5527, -101998.766, -1.7264716e+06, -4.632382e+06, -4.49772e+06, -0.0029194115, -0.0029194115, -32223.215, -90880.12, -53846.58, -7088.037, 5132.3047, -171490.86, -2.3162025e+06, -3.7499648e+06, -337761.84, -0.00044375047, -0.00044375047, -183.67387, -508.92896, 360.0157, 783.5718, 1077.5416, -24474.727, -252544.33, -550740.4, -461764.9, 1.7347235e-18, 1.7347235e-18, 1.7347235e-18, 1.7347235e-18, -0.66832894, -56.14957, 389.08926, 93557.766, 1.3480576e+06, 2.2220808e+06, 1.7666935e-10];
+}
+
+/// Corners and qualities, `(x, y, quality)`, of goodFeaturesToTrackWithQuality on the generic
+/// CPU path (`imgproc_feature.py`, "good_features_to_track").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_good_features {
+    #[rustfmt::skip]
+    pub const F32_MAX10_Q0_01_D3: &[(f32, f32, f32)] = &[(19.0, 20.0, 9025.0), (12.0, 20.0, 9025.0), (19.0, 13.0, 9025.0), (12.0, 13.0, 9025.0), (9.0, 9.0, 7225.001), (3.0, 9.0, 7225.001), (9.0, 3.0, 7225.001), (3.0, 3.0, 7225.001)];
+    #[rustfmt::skip]
+    pub const F32_MAX10_Q0_01_D3_HARRIS: &[(f32, f32, f32)] = &[(19.0, 20.0, 1.2666075e+08), (12.0, 20.0, 1.2666075e+08), (19.0, 13.0, 1.2666075e+08), (12.0, 13.0, 1.2666075e+08), (9.0, 9.0, 8.117521e+07), (3.0, 9.0, 8.117521e+07), (9.0, 3.0, 8.117521e+07), (3.0, 3.0, 8.117521e+07)];
+    #[rustfmt::skip]
+    pub const F32_MAX3_Q0_01_D3: &[(f32, f32, f32)] = &[(19.0, 20.0, 9025.0), (12.0, 20.0, 9025.0), (19.0, 13.0, 9025.0)];
+    #[rustfmt::skip]
+    pub const F32_MAX0_Q0_01_D3: &[(f32, f32, f32)] = &[(19.0, 20.0, 9025.0), (12.0, 20.0, 9025.0), (19.0, 13.0, 9025.0), (12.0, 13.0, 9025.0), (9.0, 9.0, 7225.001), (3.0, 9.0, 7225.001), (9.0, 3.0, 7225.001), (3.0, 3.0, 7225.001)];
+    #[rustfmt::skip]
+    pub const F32_MAX10_Q0_01_D0: &[(f32, f32, f32)] = &[(19.0, 20.0, 9025.0), (12.0, 20.0, 9025.0), (19.0, 13.0, 9025.0), (12.0, 13.0, 9025.0), (9.0, 9.0, 7225.001), (3.0, 9.0, 7225.001), (9.0, 3.0, 7225.001), (3.0, 3.0, 7225.001)];
+    #[rustfmt::skip]
+    pub const F32_MAX10_Q0_5_D3: &[(f32, f32, f32)] = &[(19.0, 20.0, 9025.0), (12.0, 20.0, 9025.0), (19.0, 13.0, 9025.0), (12.0, 13.0, 9025.0), (9.0, 9.0, 7225.001), (3.0, 9.0, 7225.001), (9.0, 3.0, 7225.001), (3.0, 3.0, 7225.001)];
+    #[rustfmt::skip]
+    pub const F32_MAX10_Q0_01_D3_B5: &[(f32, f32, f32)] = &[(18.0, 19.0, 9025.0), (13.0, 19.0, 9025.0), (18.0, 14.0, 9025.0), (13.0, 14.0, 9025.0), (8.0, 8.0, 7225.0), (4.0, 8.0, 7225.0), (8.0, 4.0, 7225.0), (4.0, 4.0, 7225.0)];
+    #[rustfmt::skip]
+    pub const U8_MAX10_Q0_01_D3: &[(f32, f32, f32)] = &[(19.0, 20.0, 0.13879278), (12.0, 20.0, 0.13879278), (19.0, 13.0, 0.13879278), (12.0, 13.0, 0.13879278), (9.0, 9.0, 0.111111134), (9.0, 3.0, 0.111111134), (3.0, 9.0, 0.11111113), (3.0, 3.0, 0.11111113)];
+    #[rustfmt::skip]
+    pub const TILTED_U8: &[(f32, f32, f32)] = &[(12.0, 13.0, 0.034679256), (19.0, 20.0, 0.03466665), (12.0, 20.0, 0.03450256), (19.0, 13.0, 0.03446749), (3.0, 3.0, 0.027759314), (9.0, 9.0, 0.027745072), (3.0, 9.0, 0.027584583), (9.0, 3.0, 0.02754571)];
+    #[rustfmt::skip]
+    pub const TILTED_F32: &[(f32, f32, f32)] = &[(12.0, 13.0, 2255.0188), (19.0, 20.0, 2254.1992), (12.0, 20.0, 2243.5288), (19.0, 13.0, 2241.2485), (3.0, 3.0, 1805.0496), (9.0, 9.0, 1804.1233), (3.0, 9.0, 1793.6873), (9.0, 3.0, 1791.1594)];
+    #[rustfmt::skip]
+    pub const TILTED_F32_NAN: &[(f32, f32, f32)] = &[(12.0, 13.0, 2255.0188), (19.0, 20.0, 2254.1992), (12.0, 20.0, 2243.5288), (19.0, 13.0, 2241.2485), (3.0, 3.0, 1805.0496), (3.0, 9.0, 1793.6873), (9.0, 3.0, 1791.1594), (8.0, 8.0, 1604.1003)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_HARRIS: &[(f32, f32, f32)] = &[(12.0, 13.0, 0.0020849633), (12.0, 20.0, 0.0019427605), (19.0, 13.0, 0.0018043013), (19.0, 20.0, 0.0016695869), (3.0, 3.0, 0.0013526538), (3.0, 9.0, 0.0012505035), (9.0, 3.0, 0.0011513501), (9.0, 9.0, 0.0010551943)];
+    #[rustfmt::skip]
+    pub const TILTED_F32_HARRIS: &[(f32, f32, f32)] = &[(12.0, 13.0, 8.815746e+06), (12.0, 20.0, 8.2144775e+06), (19.0, 13.0, 7.6290395e+06), (19.0, 20.0, 7.0594325e+06), (3.0, 3.0, 5.7193595e+06), (3.0, 9.0, 5.2874415e+06), (9.0, 3.0, 4.8681965e+06), (9.0, 9.0, 4.461625e+06)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_B2: &[(f32, f32, f32)] = &[(13.0, 14.0, 0.03468898), (19.0, 20.0, 0.03468451), (13.0, 20.0, 0.034605272), (19.0, 14.0, 0.034592427), (4.0, 4.0, 0.027768753), (9.0, 9.0, 0.027763736), (4.0, 9.0, 0.027685735), (9.0, 4.0, 0.027671441)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_G5: &[(f32, f32, f32)] = &[(13.0, 14.0, 0.22371621), (18.0, 19.0, 0.22360605), (13.0, 19.0, 0.22242497), (18.0, 14.0, 0.22212385), (4.0, 4.0, 0.17907384), (8.0, 8.0, 0.17894918), (4.0, 8.0, 0.17780016), (8.0, 4.0, 0.17746711)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_SCHARR: &[(f32, f32, f32)] = &[(12.0, 13.0, 0.14739159), (19.0, 20.0, 0.14734116), (12.0, 20.0, 0.1466848), (19.0, 13.0, 0.14654452), (3.0, 3.0, 0.11798171), (9.0, 9.0, 0.117924735), (3.0, 9.0, 0.11728278), (9.0, 3.0, 0.117127284)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_Q0_9_MASK_LEFT: &[(f32, f32, f32)] = &[(3.0, 3.0, 0.027759314), (9.0, 9.0, 0.027745072), (3.0, 9.0, 0.027584583), (9.0, 3.0, 0.02754571)];
+    #[rustfmt::skip]
+    pub const TILTED_U8_MASK_NO_BEST: &[(f32, f32, f32)] = &[(19.0, 20.0, 0.03466665), (12.0, 20.0, 0.03450256), (19.0, 13.0, 0.03446749), (3.0, 3.0, 0.027759314), (9.0, 9.0, 0.027745072), (3.0, 9.0, 0.027584583), (9.0, 3.0, 0.02754571)];
+    #[rustfmt::skip]
+    pub const RAMP_U8_HARRIS_MASK_INNER_Q1_5: &[(f32, f32, f32)] = &[(8.0, 7.0, -1.5136284e-06), (6.0, 7.0, -1.5136284e-06), (4.0, 7.0, -1.5136284e-06), (8.0, 5.0, -1.5136284e-06), (6.0, 5.0, -1.5136284e-06), (4.0, 5.0, -1.5136284e-06), (8.0, 3.0, -1.5136284e-06), (6.0, 3.0, -1.5136284e-06), (4.0, 3.0, -1.5136284e-06), (8.0, 1.0, -1.5136284e-06), (6.0, 1.0, -1.5136284e-06), (4.0, 1.0, -1.5136284e-06)];
+    #[rustfmt::skip]
+    pub const NOISE_U8_MAX0_D0_5: &[(f32, f32, f32)] = &[(1.0, 11.0, 0.075047515), (36.0, 30.0, 0.036337793), (3.0, 30.0, 0.036337793), (11.0, 29.0, 0.036337793), (11.0, 28.0, 0.036337793), (19.0, 26.0, 0.036337793), (19.0, 25.0, 0.036337793), (27.0, 23.0, 0.036337793), (27.0, 22.0, 0.036337793), (35.0, 21.0, 0.036337793), (2.0, 21.0, 0.036337793), (35.0, 20.0, 0.036337793), (2.0, 20.0, 0.036337793), (10.0, 18.0, 0.036337793), (10.0, 17.0, 0.036337793), (18.0, 16.0, 0.036337793), (18.0, 15.0, 0.036337793), (26.0, 13.0, 0.036337793), (26.0, 12.0, 0.036337793), (34.0, 10.0, 0.036337793), (34.0, 9.0, 0.036337793), (9.0, 8.0, 0.036337793), (9.0, 7.0, 0.036337793), (17.0, 5.0, 0.036337793), (17.0, 4.0, 0.036337793), (25.0, 3.0, 0.036337793), (25.0, 2.0, 0.036337793)];
+    #[rustfmt::skip]
+    pub const NOISE_U8_MAX0_D2_5: &[(f32, f32, f32)] = &[(1.0, 11.0, 0.075047515), (36.0, 30.0, 0.036337793), (3.0, 30.0, 0.036337793), (11.0, 29.0, 0.036337793), (19.0, 26.0, 0.036337793), (27.0, 23.0, 0.036337793), (35.0, 21.0, 0.036337793), (2.0, 21.0, 0.036337793), (10.0, 18.0, 0.036337793), (18.0, 16.0, 0.036337793), (26.0, 13.0, 0.036337793), (34.0, 10.0, 0.036337793), (9.0, 8.0, 0.036337793), (17.0, 5.0, 0.036337793), (25.0, 3.0, 0.036337793)];
+    #[rustfmt::skip]
+    pub const NOISE_U8_MAX0_D12_5: &[(f32, f32, f32)] = &[(1.0, 11.0, 0.075047515), (36.0, 30.0, 0.036337793), (3.0, 30.0, 0.036337793), (19.0, 26.0, 0.036337793), (26.0, 13.0, 0.036337793), (17.0, 4.0, 0.036337793)];
+    #[rustfmt::skip]
+    pub const NOISE_U8_MAX0_D100: &[(f32, f32, f32)] = &[(1.0, 11.0, 0.075047515)];
+    #[rustfmt::skip]
+    pub const TILES_U8_MAX0_D0_5: &[(f32, f32, f32)] = &[(40.0, 32.0, 0.13123158), (39.0, 32.0, 0.13123158), (36.0, 32.0, 0.13123158), (35.0, 32.0, 0.13123158), (32.0, 32.0, 0.13123158), (31.0, 32.0, 0.13123158), (28.0, 32.0, 0.13123158), (27.0, 32.0, 0.13123158), (24.0, 32.0, 0.13123158), (23.0, 32.0, 0.13123158), (20.0, 32.0, 0.13123158), (19.0, 32.0, 0.13123158), (16.0, 32.0, 0.13123158), (15.0, 32.0, 0.13123158), (12.0, 32.0, 0.13123158), (11.0, 32.0, 0.13123158), (8.0, 32.0, 0.13123158), (7.0, 32.0, 0.13123158), (4.0, 32.0, 0.13123158), (3.0, 32.0, 0.13123158), (40.0, 31.0, 0.13123158), (39.0, 31.0, 0.13123158), (36.0, 31.0, 0.13123158), (35.0, 31.0, 0.13123158), (32.0, 31.0, 0.13123158), (31.0, 31.0, 0.13123158), (28.0, 31.0, 0.13123158), (27.0, 31.0, 0.13123158), (24.0, 31.0, 0.13123158), (23.0, 31.0, 0.13123158), (20.0, 31.0, 0.13123158), (19.0, 31.0, 0.13123158), (16.0, 31.0, 0.13123158), (15.0, 31.0, 0.13123158), (12.0, 31.0, 0.13123158), (11.0, 31.0, 0.13123158), (8.0, 31.0, 0.13123158), (7.0, 31.0, 0.13123158), (4.0, 31.0, 0.13123158), (3.0, 31.0, 0.13123158), (40.0, 28.0, 0.13123158), (39.0, 28.0, 0.13123158), (36.0, 28.0, 0.13123158), (35.0, 28.0, 0.13123158), (32.0, 28.0, 0.13123158), (31.0, 28.0, 0.13123158), (28.0, 28.0, 0.13123158), (27.0, 28.0, 0.13123158), (24.0, 28.0, 0.13123158), (23.0, 28.0, 0.13123158), (20.0, 28.0, 0.13123158), (19.0, 28.0, 0.13123158), (16.0, 28.0, 0.13123158), (15.0, 28.0, 0.13123158), (12.0, 28.0, 0.13123158), (11.0, 28.0, 0.13123158), (8.0, 28.0, 0.13123158), (7.0, 28.0, 0.13123158), (4.0, 28.0, 0.13123158), (3.0, 28.0, 0.13123158), (40.0, 27.0, 0.13123158), (39.0, 27.0, 0.13123158), (36.0, 27.0, 0.13123158), (35.0, 27.0, 0.13123158), (32.0, 27.0, 0.13123158), (31.0, 27.0, 0.13123158), (28.0, 27.0, 0.13123158), (27.0, 27.0, 0.13123158), (24.0, 27.0, 0.13123158), (23.0, 27.0, 0.13123158), (20.0, 27.0, 0.13123158), (19.0, 27.0, 0.13123158), (16.0, 27.0, 0.13123158), (15.0, 27.0, 0.13123158), (12.0, 27.0, 0.13123158), (11.0, 27.0, 0.13123158), (8.0, 27.0, 0.13123158), (7.0, 27.0, 0.13123158), (4.0, 27.0, 0.13123158), (3.0, 27.0, 0.13123158), (40.0, 24.0, 0.13123158), (39.0, 24.0, 0.13123158), (36.0, 24.0, 0.13123158), (35.0, 24.0, 0.13123158), (32.0, 24.0, 0.13123158), (31.0, 24.0, 0.13123158), (28.0, 24.0, 0.13123158), (27.0, 24.0, 0.13123158), (24.0, 24.0, 0.13123158), (23.0, 24.0, 0.13123158), (20.0, 24.0, 0.13123158), (19.0, 24.0, 0.13123158), (16.0, 24.0, 0.13123158), (15.0, 24.0, 0.13123158), (12.0, 24.0, 0.13123158), (11.0, 24.0, 0.13123158), (8.0, 24.0, 0.13123158), (7.0, 24.0, 0.13123158), (4.0, 24.0, 0.13123158), (3.0, 24.0, 0.13123158), (40.0, 23.0, 0.13123158), (39.0, 23.0, 0.13123158), (36.0, 23.0, 0.13123158), (35.0, 23.0, 0.13123158), (32.0, 23.0, 0.13123158), (31.0, 23.0, 0.13123158), (28.0, 23.0, 0.13123158), (27.0, 23.0, 0.13123158), (24.0, 23.0, 0.13123158), (23.0, 23.0, 0.13123158), (20.0, 23.0, 0.13123158), (19.0, 23.0, 0.13123158), (16.0, 23.0, 0.13123158), (15.0, 23.0, 0.13123158), (12.0, 23.0, 0.13123158), (11.0, 23.0, 0.13123158), (8.0, 23.0, 0.13123158), (7.0, 23.0, 0.13123158), (4.0, 23.0, 0.13123158), (3.0, 23.0, 0.13123158), (40.0, 20.0, 0.13123158), (39.0, 20.0, 0.13123158), (36.0, 20.0, 0.13123158), (35.0, 20.0, 0.13123158), (32.0, 20.0, 0.13123158), (31.0, 20.0, 0.13123158), (28.0, 20.0, 0.13123158), (27.0, 20.0, 0.13123158), (24.0, 20.0, 0.13123158), (23.0, 20.0, 0.13123158), (20.0, 20.0, 0.13123158), (19.0, 20.0, 0.13123158), (16.0, 20.0, 0.13123158), (15.0, 20.0, 0.13123158), (12.0, 20.0, 0.13123158), (11.0, 20.0, 0.13123158), (8.0, 20.0, 0.13123158), (7.0, 20.0, 0.13123158), (4.0, 20.0, 0.13123158), (3.0, 20.0, 0.13123158), (40.0, 19.0, 0.13123158), (39.0, 19.0, 0.13123158), (36.0, 19.0, 0.13123158), (35.0, 19.0, 0.13123158), (32.0, 19.0, 0.13123158), (31.0, 19.0, 0.13123158), (28.0, 19.0, 0.13123158), (27.0, 19.0, 0.13123158), (24.0, 19.0, 0.13123158), (23.0, 19.0, 0.13123158), (20.0, 19.0, 0.13123158), (19.0, 19.0, 0.13123158), (16.0, 19.0, 0.13123158), (15.0, 19.0, 0.13123158), (12.0, 19.0, 0.13123158), (11.0, 19.0, 0.13123158), (8.0, 19.0, 0.13123158), (7.0, 19.0, 0.13123158), (4.0, 19.0, 0.13123158), (3.0, 19.0, 0.13123158), (40.0, 16.0, 0.13123158), (39.0, 16.0, 0.13123158), (36.0, 16.0, 0.13123158), (35.0, 16.0, 0.13123158), (32.0, 16.0, 0.13123158), (31.0, 16.0, 0.13123158), (28.0, 16.0, 0.13123158), (27.0, 16.0, 0.13123158), (24.0, 16.0, 0.13123158), (23.0, 16.0, 0.13123158), (20.0, 16.0, 0.13123158), (19.0, 16.0, 0.13123158), (16.0, 16.0, 0.13123158), (15.0, 16.0, 0.13123158), (12.0, 16.0, 0.13123158), (11.0, 16.0, 0.13123158), (8.0, 16.0, 0.13123158), (7.0, 16.0, 0.13123158), (4.0, 16.0, 0.13123158), (3.0, 16.0, 0.13123158), (40.0, 15.0, 0.13123158), (39.0, 15.0, 0.13123158), (36.0, 15.0, 0.13123158), (35.0, 15.0, 0.13123158), (32.0, 15.0, 0.13123158), (31.0, 15.0, 0.13123158), (28.0, 15.0, 0.13123158), (27.0, 15.0, 0.13123158), (24.0, 15.0, 0.13123158), (23.0, 15.0, 0.13123158), (20.0, 15.0, 0.13123158), (19.0, 15.0, 0.13123158), (16.0, 15.0, 0.13123158), (15.0, 15.0, 0.13123158), (12.0, 15.0, 0.13123158), (11.0, 15.0, 0.13123158), (8.0, 15.0, 0.13123158), (7.0, 15.0, 0.13123158), (4.0, 15.0, 0.13123158), (3.0, 15.0, 0.13123158), (40.0, 12.0, 0.13123158), (39.0, 12.0, 0.13123158), (36.0, 12.0, 0.13123158), (35.0, 12.0, 0.13123158), (32.0, 12.0, 0.13123158), (31.0, 12.0, 0.13123158), (28.0, 12.0, 0.13123158), (27.0, 12.0, 0.13123158), (24.0, 12.0, 0.13123158), (23.0, 12.0, 0.13123158), (20.0, 12.0, 0.13123158), (19.0, 12.0, 0.13123158), (16.0, 12.0, 0.13123158), (15.0, 12.0, 0.13123158), (12.0, 12.0, 0.13123158), (11.0, 12.0, 0.13123158), (8.0, 12.0, 0.13123158), (7.0, 12.0, 0.13123158), (4.0, 12.0, 0.13123158), (3.0, 12.0, 0.13123158), (40.0, 11.0, 0.13123158), (39.0, 11.0, 0.13123158), (36.0, 11.0, 0.13123158), (35.0, 11.0, 0.13123158), (32.0, 11.0, 0.13123158), (31.0, 11.0, 0.13123158), (28.0, 11.0, 0.13123158), (27.0, 11.0, 0.13123158), (24.0, 11.0, 0.13123158), (23.0, 11.0, 0.13123158), (20.0, 11.0, 0.13123158), (19.0, 11.0, 0.13123158), (16.0, 11.0, 0.13123158), (15.0, 11.0, 0.13123158), (12.0, 11.0, 0.13123158), (11.0, 11.0, 0.13123158), (8.0, 11.0, 0.13123158), (7.0, 11.0, 0.13123158), (4.0, 11.0, 0.13123158), (3.0, 11.0, 0.13123158), (40.0, 8.0, 0.13123158), (39.0, 8.0, 0.13123158), (36.0, 8.0, 0.13123158), (35.0, 8.0, 0.13123158), (32.0, 8.0, 0.13123158), (31.0, 8.0, 0.13123158), (28.0, 8.0, 0.13123158), (27.0, 8.0, 0.13123158), (24.0, 8.0, 0.13123158), (23.0, 8.0, 0.13123158), (20.0, 8.0, 0.13123158), (19.0, 8.0, 0.13123158), (16.0, 8.0, 0.13123158), (15.0, 8.0, 0.13123158), (12.0, 8.0, 0.13123158), (11.0, 8.0, 0.13123158), (8.0, 8.0, 0.13123158), (7.0, 8.0, 0.13123158), (4.0, 8.0, 0.13123158), (3.0, 8.0, 0.13123158), (40.0, 7.0, 0.13123158), (39.0, 7.0, 0.13123158), (36.0, 7.0, 0.13123158), (35.0, 7.0, 0.13123158), (32.0, 7.0, 0.13123158), (31.0, 7.0, 0.13123158), (28.0, 7.0, 0.13123158), (27.0, 7.0, 0.13123158), (24.0, 7.0, 0.13123158), (23.0, 7.0, 0.13123158), (20.0, 7.0, 0.13123158), (19.0, 7.0, 0.13123158), (16.0, 7.0, 0.13123158), (15.0, 7.0, 0.13123158), (12.0, 7.0, 0.13123158), (11.0, 7.0, 0.13123158), (8.0, 7.0, 0.13123158), (7.0, 7.0, 0.13123158), (4.0, 7.0, 0.13123158), (3.0, 7.0, 0.13123158), (40.0, 4.0, 0.13123158), (39.0, 4.0, 0.13123158), (36.0, 4.0, 0.13123158), (35.0, 4.0, 0.13123158), (32.0, 4.0, 0.13123158), (31.0, 4.0, 0.13123158), (28.0, 4.0, 0.13123158), (27.0, 4.0, 0.13123158), (24.0, 4.0, 0.13123158), (23.0, 4.0, 0.13123158), (20.0, 4.0, 0.13123158), (19.0, 4.0, 0.13123158), (16.0, 4.0, 0.13123158), (15.0, 4.0, 0.13123158), (12.0, 4.0, 0.13123158), (11.0, 4.0, 0.13123158), (8.0, 4.0, 0.13123158), (7.0, 4.0, 0.13123158), (4.0, 4.0, 0.13123158), (3.0, 4.0, 0.13123158), (40.0, 3.0, 0.13123158), (39.0, 3.0, 0.13123158), (36.0, 3.0, 0.13123158), (35.0, 3.0, 0.13123158), (32.0, 3.0, 0.13123158), (31.0, 3.0, 0.13123158), (28.0, 3.0, 0.13123158), (27.0, 3.0, 0.13123158), (24.0, 3.0, 0.13123158), (23.0, 3.0, 0.13123158), (20.0, 3.0, 0.13123158), (19.0, 3.0, 0.13123158), (16.0, 3.0, 0.13123158), (15.0, 3.0, 0.13123158), (12.0, 3.0, 0.13123158), (11.0, 3.0, 0.13123158), (8.0, 3.0, 0.13123158), (7.0, 3.0, 0.13123158), (4.0, 3.0, 0.13123158), (3.0, 3.0, 0.13123158), (38.0, 34.0, 0.08748773), (34.0, 34.0, 0.08748773), (30.0, 34.0, 0.08748773), (26.0, 34.0, 0.08748773), (22.0, 34.0, 0.08748773), (18.0, 34.0, 0.08748773), (14.0, 34.0, 0.08748773), (10.0, 34.0, 0.08748773), (6.0, 34.0, 0.08748773), (2.0, 34.0, 0.08748773), (41.0, 34.0, 0.08748772)];
+    #[rustfmt::skip]
+    pub const TILES_U8_MAX0_D2_5: &[(f32, f32, f32)] = &[(40.0, 32.0, 0.13123158), (36.0, 32.0, 0.13123158), (32.0, 32.0, 0.13123158), (28.0, 32.0, 0.13123158), (24.0, 32.0, 0.13123158), (20.0, 32.0, 0.13123158), (16.0, 32.0, 0.13123158), (12.0, 32.0, 0.13123158), (8.0, 32.0, 0.13123158), (4.0, 32.0, 0.13123158), (40.0, 28.0, 0.13123158), (36.0, 28.0, 0.13123158), (32.0, 28.0, 0.13123158), (28.0, 28.0, 0.13123158), (24.0, 28.0, 0.13123158), (20.0, 28.0, 0.13123158), (16.0, 28.0, 0.13123158), (12.0, 28.0, 0.13123158), (8.0, 28.0, 0.13123158), (4.0, 28.0, 0.13123158), (40.0, 24.0, 0.13123158), (36.0, 24.0, 0.13123158), (32.0, 24.0, 0.13123158), (28.0, 24.0, 0.13123158), (24.0, 24.0, 0.13123158), (20.0, 24.0, 0.13123158), (16.0, 24.0, 0.13123158), (12.0, 24.0, 0.13123158), (8.0, 24.0, 0.13123158), (4.0, 24.0, 0.13123158), (40.0, 20.0, 0.13123158), (36.0, 20.0, 0.13123158), (32.0, 20.0, 0.13123158), (28.0, 20.0, 0.13123158), (24.0, 20.0, 0.13123158), (20.0, 20.0, 0.13123158), (16.0, 20.0, 0.13123158), (12.0, 20.0, 0.13123158), (8.0, 20.0, 0.13123158), (4.0, 20.0, 0.13123158), (40.0, 16.0, 0.13123158), (36.0, 16.0, 0.13123158), (32.0, 16.0, 0.13123158), (28.0, 16.0, 0.13123158), (24.0, 16.0, 0.13123158), (20.0, 16.0, 0.13123158), (16.0, 16.0, 0.13123158), (12.0, 16.0, 0.13123158), (8.0, 16.0, 0.13123158), (4.0, 16.0, 0.13123158), (40.0, 12.0, 0.13123158), (36.0, 12.0, 0.13123158), (32.0, 12.0, 0.13123158), (28.0, 12.0, 0.13123158), (24.0, 12.0, 0.13123158), (20.0, 12.0, 0.13123158), (16.0, 12.0, 0.13123158), (12.0, 12.0, 0.13123158), (8.0, 12.0, 0.13123158), (4.0, 12.0, 0.13123158), (40.0, 8.0, 0.13123158), (36.0, 8.0, 0.13123158), (32.0, 8.0, 0.13123158), (28.0, 8.0, 0.13123158), (24.0, 8.0, 0.13123158), (20.0, 8.0, 0.13123158), (16.0, 8.0, 0.13123158), (12.0, 8.0, 0.13123158), (8.0, 8.0, 0.13123158), (4.0, 8.0, 0.13123158), (40.0, 4.0, 0.13123158), (36.0, 4.0, 0.13123158), (32.0, 4.0, 0.13123158), (28.0, 4.0, 0.13123158), (24.0, 4.0, 0.13123158), (20.0, 4.0, 0.13123158), (16.0, 4.0, 0.13123158), (12.0, 4.0, 0.13123158), (8.0, 4.0, 0.13123158), (4.0, 4.0, 0.13123158), (38.0, 34.0, 0.08748773), (34.0, 34.0, 0.08748773), (30.0, 34.0, 0.08748773), (26.0, 34.0, 0.08748773), (22.0, 34.0, 0.08748773), (18.0, 34.0, 0.08748773), (14.0, 34.0, 0.08748773), (10.0, 34.0, 0.08748773), (6.0, 34.0, 0.08748773), (2.0, 34.0, 0.08748773)];
+    #[rustfmt::skip]
+    pub const TILES_U8_MAX15_D6_5: &[(f32, f32, f32)] = &[(40.0, 32.0, 0.13123158), (32.0, 32.0, 0.13123158), (24.0, 32.0, 0.13123158), (16.0, 32.0, 0.13123158), (8.0, 32.0, 0.13123158), (3.0, 27.0, 0.13123158), (40.0, 24.0, 0.13123158), (32.0, 24.0, 0.13123158), (24.0, 24.0, 0.13123158), (16.0, 24.0, 0.13123158), (8.0, 20.0, 0.13123158), (40.0, 16.0, 0.13123158), (32.0, 16.0, 0.13123158), (24.0, 16.0, 0.13123158), (16.0, 16.0, 0.13123158)];
+}
+
+/// Corners, `(x, y)`, refined by cornerSubPix (`imgproc_feature.py`, "corner_sub_pix").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_corner_sub_pix {
+    #[rustfmt::skip]
+    pub const F32_WIN3_ZERO1: &[(f32, f32)] = &[(3.4999137, 3.4999137), (11.499913, 3.5000863), (3.5000863, 11.500087), (11.500087, 11.500087)];
+    #[rustfmt::skip]
+    pub const F32_WIN2_ONE_ITER: &[(f32, f32)] = &[(3.5666766, 3.5666766), (11.346961, 3.6530392), (3.7579787, 11.512815), (11.433323, 11.433323)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.570961, 10.351115), (12.373293, 10.454198), (4.6028666, 3.6289575), (4.57095, 10.351094), (12.337775, 3.5317183), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN2X4: &[(f32, f32)] = &[(4.585602, 3.633441), (12.386772, 3.572829), (4.527472, 10.332178), (12.451129, 10.396738), (2.0, 2.0), (2.0, 9.0), (12.386726, 3.5725923), (3.0, 16.0), (1.6709046, 2.5437412), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN1X1: &[(f32, f32)] = &[(4.6014433, 3.7426093), (12.0, 5.0), (4.512354, 10.095736), (12.239719, 10.419208), (2.0, 2.0), (2.0, 9.0), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const U8_LARGEST_WIN7X6: &[(f32, f32)] = &[(7.28753, 6.3723645), (4.0522346, 6.6762624), (7.2874856, 6.372607)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE0X0: &[(f32, f32)] = &[(4.6030526, 3.6290221), (12.337517, 3.5318112), (4.5713563, 10.35107), (12.373066, 10.454111), (4.6025796, 3.6289058), (4.570889, 10.351188), (12.337845, 3.531655)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE1X1: &[(f32, f32)] = &[(4.5213823, 3.565787), (12.4761305, 3.4340503), (4.470918, 10.4309225), (12.532365, 10.569462), (4.5215755, 3.5657084), (4.470891, 10.430907), (12.476412, 3.4339802)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE2X1: &[(f32, f32)] = &[(4.523407, 3.5832646), (12.474111, 3.4160612), (4.473044, 10.4125595), (12.530008, 10.588329), (4.523578, 3.5831873), (4.4729266, 10.412533), (12.474159, 3.4160469)];
+    #[rustfmt::skip]
+    pub const U8_EDGES_ONE_ITER: &[(f32, f32)] = &[(1.5775176, 2.6036134), (17.418081, 8.398196), (3.906496, 1.1104625), (12.094173, 15.884508)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT1: &[(f32, f32)] = &[(4.5415573, 3.7075667), (12.41256, 3.7348309), (4.5863886, 10.315801), (12.36778, 10.512508), (4.4985805, 3.4626374), (4.327088, 9.813669), (12.324272, 3.3966026), (3.7278323, 14.168541), (1.0, 2.0), (12.100264, 15.679178), (1.5324109, 0.8867857), (9.100264, 15.679178), (17.27678, 8.358422)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT2: &[(f32, f32)] = &[(4.616201, 3.6228688), (12.334547, 3.5272765), (4.5678406, 10.352717), (12.3712435, 10.448831), (4.6233087, 3.6389096), (4.5689054, 10.196732), (12.332685, 3.541056), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT3: &[(f32, f32)] = &[(4.6000867, 3.6299706), (12.338109, 3.5321076), (4.571776, 10.35112), (12.3739605, 10.454662), (4.59891, 3.6290882), (4.567587, 10.349115), (12.339137, 3.531019), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.5709605, 10.351115), (12.373293, 10.454198), (4.602867, 3.6289575), (4.57095, 10.351094), (12.337775, 3.5317183), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN2X4: &[(f32, f32)] = &[(4.585602, 3.633441), (12.386772, 3.572829), (4.527472, 10.332179), (12.451129, 10.396739), (2.0, 2.0), (2.0, 9.0), (12.386726, 3.5725923), (3.0, 16.0), (1.6709046, 2.5437415), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN1X1: &[(f32, f32)] = &[(4.601444, 3.7426088), (12.0, 5.0), (4.512354, 10.095736), (12.239721, 10.419207), (2.0, 2.0), (2.0, 9.0), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const F32_LARGEST_WIN7X6: &[(f32, f32)] = &[(7.28753, 6.3723645), (4.0522346, 6.676263), (7.2874856, 6.3726077)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE0X0: &[(f32, f32)] = &[(4.6030526, 3.6290221), (12.337517, 3.5318115), (4.5713563, 10.35107), (12.373066, 10.454111), (4.6025796, 3.6289058), (4.570889, 10.351188), (12.337845, 3.531655)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE1X1: &[(f32, f32)] = &[(4.5213823, 3.565787), (12.4761305, 3.4340503), (4.470918, 10.4309225), (12.532366, 10.569462), (4.5215755, 3.5657084), (4.4708905, 10.430907), (12.476412, 3.4339805)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE2X1: &[(f32, f32)] = &[(4.523407, 3.5832644), (12.474111, 3.4160612), (4.473044, 10.4125595), (12.530008, 10.58833), (4.5235786, 3.5831878), (4.4729266, 10.412534), (12.474159, 3.4160466)];
+    #[rustfmt::skip]
+    pub const F32_EDGES_ONE_ITER: &[(f32, f32)] = &[(1.5775173, 2.6036136), (17.418081, 8.398195), (3.9064953, 1.110465), (12.094174, 15.884506)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT1: &[(f32, f32)] = &[(4.5415983, 3.7075841), (12.412611, 3.7348168), (4.586432, 10.315791), (12.367839, 10.512515), (4.4985805, 3.4626374), (4.327088, 9.813669), (12.324272, 3.3966026), (3.7278373, 14.1685295), (1.0, 2.0), (12.1002655, 15.679175), (1.5324116, 0.88678545), (9.100263, 15.679179), (17.276781, 8.35842)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT2: &[(f32, f32)] = &[(4.6161914, 3.622871), (12.334534, 3.5272741), (4.567832, 10.352716), (12.371231, 10.448831), (4.6233087, 3.6389096), (4.5689054, 10.196732), (12.3326845, 3.541056), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT3: &[(f32, f32)] = &[(4.600089, 3.6299698), (12.338111, 3.532108), (4.571778, 10.35112), (12.373963, 10.454662), (4.5989103, 3.6290882), (4.567587, 10.349115), (12.339137, 3.531019), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_NEXT_POINT_ROUNDED_INSIDE: &[(f32, f32)] = &[(3.2473493, -0.44316426)];
+    #[rustfmt::skip]
+    pub const U8_NEXT_POINT_ROUNDED_OUTSIDE: &[(f32, f32)] = &[(15.0, 14.25)];
+    #[rustfmt::skip]
+    pub const F32_LOW_CONTRAST_2_20: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.5709605, 10.351115), (12.373293, 10.454198)];
+    #[rustfmt::skip]
+    pub const F32_LOW_CONTRAST_2_34: &[(f32, f32)] = &[(4.0, 4.0), (12.0, 5.0), (5.0, 10.0), (13.0, 11.0)];
+    #[rustfmt::skip]
+    pub const U8_MOVES_OF_THE_WINDOW: &[(f32, f32)] = &[(7.5, 7.5), (7.5, 7.5), (7.5, 7.5), (5.25, 7.5)];
+    #[rustfmt::skip]
+    pub const F32_NAN: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.412611, 3.7348168), (4.5709605, 10.351115), (12.373293, 10.454198), (4.602867, 3.6289575), (4.57095, 10.351094), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT1: &[(f32, f32)] = &[(8.845246, 10.524361), (8.98595, 10.571699)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT99: &[(f32, f32)] = &[(8.75666, 10.5), (8.732839, 10.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT100: &[(f32, f32)] = &[(8.756656, 10.5), (8.7328415, 10.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT5_EPS100: &[(f32, f32)] = &[(8.760705, 10.50111), (8.74428, 10.503143)];
+    #[rustfmt::skip]
+    pub const SLOW_EPS0_01_COUNT1: &[(f32, f32)] = &[(8.754778, 10.499486), (8.735277, 10.500673)];
 }
 
 mod ocv_reference_image {

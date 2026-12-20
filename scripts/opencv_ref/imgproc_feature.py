@@ -2,9 +2,14 @@
 
 Rows: canny, corner_harris, corner_min_eigen_val, corner_eigen_vals_and_vecs,
 pre_corner_detect, good_features_to_track, corner_sub_pix, hough_lines, hough_lines_p,
-hough_circles.
+hough_circles; and getRectSubPix, a private helper of corner_sub_pix.
 
 Every input is defined here by a formula, so tests/parity_imgproc.rs can rebuild it.
+
+The corner responses ("corners") and "good_features_to_track" are measured on the generic CPU
+path (`generic`): the AVX code of corner.avx.cpp and the AVX2 / FMA3 filters round differently.
+`dispatched_path_differs` lists the cases the dispatched path changes, for the responses with the
+number of values that differ.
 
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_feature.py   # Windows
@@ -34,6 +39,22 @@ def attempt(fn):
         return f"cv2.error: {e.code} {e.err}".strip()
 
 
+def generic(fn):
+    """Runs `fn` on the generic CPU path, the reference of cpp_ref/AGENTS.md rule 6.
+
+    setUseOptimized also sets the IPP and OpenCL flags, so the three are restored:
+    https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/system.cpp#L892-L901
+    """
+    optimized, ipp, opencl = cv2.useOptimized(), cv2.ipp.useIPP(), cv2.ocl.useOpenCL()
+    cv2.setUseOptimized(False)
+    try:
+        return fn()
+    finally:
+        cv2.setUseOptimized(optimized)
+        cv2.ipp.setUseIPP(ipp)
+        cv2.ocl.setUseOpenCL(opencl)
+
+
 def pattern_u8(rows, cols):
     """Deterministic test image: ((7*y + 13*x) * 37) % 256."""
     y, x = np.mgrid[0:rows, 0:cols]
@@ -45,6 +66,400 @@ def square_u8(size=16, lo=20, hi=220, x0=4, x1=12):
     img = np.full((size, size), lo, np.uint8)
     img[x0:x1, x0:x1] = hi
     return img
+
+
+def asymmetric_u8():
+    """9x11, no symmetry: flat 40, a 4x5 block of 200 and a 4x4 corner of pattern_u8.
+
+    The top right and the bottom left stay flat. 99 pixels and 11 columns are not multiples of
+    4, so OpenCV's 4-lane loops leave a scalar tail.
+    """
+    img = np.full((9, 11), 40, np.uint8)
+    img[1:5, 0:5] = 200
+    img[5:9, 7:11] = pattern_u8(9, 11)[5:9, 7:11]
+    return img
+
+
+def corner_cases(sq, sq_f32, mixed):
+    """The corner responses: values, the cases the dispatched path changes, and the errors."""
+    calls = {
+        "harris_f32_b3_k3_0.04": lambda: cv2.cornerHarris(sq_f32, 3, 3, 0.04),
+        "harris_u8_b3_k3_0.04": lambda: cv2.cornerHarris(sq, 3, 3, 0.04),
+        "harris_f32_b5_k3_0.04": lambda: cv2.cornerHarris(sq_f32, 5, 3, 0.04),
+        "harris_f32_b3_scharr_0.04": lambda: cv2.cornerHarris(sq_f32, 3, -1, 0.04),
+        "harris_f32_b3_k5_0.06": lambda: cv2.cornerHarris(sq_f32, 3, 5, 0.06),
+        "harris_f32_b3_k3_replicate": lambda: cv2.cornerHarris(sq_f32, 3, 3, 0.04, borderType=cv2.BORDER_REPLICATE),
+        "harris_f32_b2_even": lambda: cv2.cornerHarris(sq_f32, 2, 3, 0.04),
+        "min_eigen_f32_b3_k3": lambda: cv2.cornerMinEigenVal(sq_f32, 3, ksize=3),
+        "min_eigen_u8_b3_k3": lambda: cv2.cornerMinEigenVal(sq, 3, ksize=3),
+        "min_eigen_f32_b5_k3": lambda: cv2.cornerMinEigenVal(sq_f32, 5, ksize=3),
+        "eigen_vals_vecs_f32_b3_k3": lambda: cv2.cornerEigenValsAndVecs(sq_f32, 3, 3),
+        "pre_corner_f32_k3": lambda: cv2.preCornerDetect(sq_f32, 3),
+        "pre_corner_u8_k3": lambda: cv2.preCornerDetect(sq, 3),
+        "pre_corner_f32_k5": lambda: cv2.preCornerDetect(sq_f32, 5),
+        "mixed_harris_u8_b3_k3": lambda: cv2.cornerHarris(mixed, 3, 3, 0.04),
+        "mixed_min_eigen_u8_b3_k3": lambda: cv2.cornerMinEigenVal(mixed, 3, ksize=3),
+        "asym_harris_f32_b3_k3_constant": lambda: cv2.cornerHarris(asym["f32"], 3, 3, 0.04, borderType=cv2.BORDER_CONSTANT),
+        "asym_eigen_f32_b3_k3_replicate": lambda: cv2.cornerEigenValsAndVecs(asym["f32"], 3, 3, borderType=cv2.BORDER_REPLICATE),
+        "asym_pre_corner_f32_k3_constant": lambda: cv2.preCornerDetect(asym["f32"], 3, borderType=cv2.BORDER_CONSTANT),
+    }
+    # The f32 image is asymmetric_u8 / 7 (an f32 division), so that its sums are not exact.
+    asym = {"u8": asymmetric_u8(), "f32": asymmetric_u8().astype(np.float32) / np.float32(7)}
+    for depth, img in asym.items():
+        # (block_size, ksize); ksize 0 and -1 are Scharr, with different scales.
+        for block, ksize in ((2, 3), (4, 3), (3, -1), (3, 0), (3, 1), (3, 5), (7, 7)):
+            key = f"{depth}_b{block}_k{ksize}"
+            calls[f"asym_harris_{key}"] = lambda i=img, b=block, k=ksize: cv2.cornerHarris(i, b, k, 0.04)
+            calls[f"asym_min_eigen_{key}"] = lambda i=img, b=block, k=ksize: cv2.cornerMinEigenVal(i, b, ksize=k)
+        for block, ksize in ((3, 3), (2, 5)):
+            key = f"{depth}_b{block}_k{ksize}"
+            calls[f"asym_eigen_{key}"] = lambda i=img, b=block, k=ksize: cv2.cornerEigenValsAndVecs(i, b, k)
+        for ksize in (1, 3, 5, 7):
+            calls[f"asym_pre_corner_{depth}_k{ksize}"] = lambda i=img, k=ksize: cv2.preCornerDetect(i, k)
+
+    co = {}
+    differs = {}
+    for key, fn in calls.items():
+        value = generic(fn)
+        co[key] = tolist(value)
+        n = int((fn() != value).sum())
+        if n:
+            differs[key] = f"{n} of {value.size}"
+    co["dispatched_path_differs"] = differs
+
+    # OpenCV's answer to every depth, to 3 channels and to an empty image.
+    zeros = {
+        "i8": np.zeros((8, 8), np.int8),
+        "u16": np.zeros((8, 8), np.uint16),
+        "i16": np.zeros((8, 8), np.int16),
+        "i32": np.zeros((8, 8), np.int32),
+        "f64": np.zeros((8, 8), np.float64),
+        "u8c3": np.zeros((8, 8, 3), np.uint8),
+        "f32c3": np.zeros((8, 8, 3), np.float32),
+        "empty": np.zeros((0, 0), np.uint8),
+    }
+    functions = {
+        "corner_harris": lambda i: cv2.cornerHarris(i, 3, 3, 0.04),
+        "corner_min_eigen_val": lambda i: cv2.cornerMinEigenVal(i, 3, ksize=3),
+        "corner_eigen_vals_and_vecs": lambda i: cv2.cornerEigenValsAndVecs(i, 3, 3),
+        "pre_corner_detect": lambda i: cv2.preCornerDetect(i, 3),
+        "good_features_to_track": lambda i: cv2.goodFeaturesToTrack(i, 10, 0.01, 3),
+    }
+    co["inputs"] = {
+        name: {fname: attempt(lambda: fn(img)) for fname, fn in functions.items()} for name, img in zeros.items()
+    }
+    u8 = np.zeros((8, 8), np.uint8)
+    co["arguments"] = {
+        **{f"harris_b{b}": attempt(lambda: cv2.cornerHarris(u8, b, 3, 0.04)) for b in (0, -1)},
+        **{f"harris_k{k}": attempt(lambda: cv2.cornerHarris(u8, 3, k, 0.04)) for k in (2, 33)},
+        **{f"pre_corner_k{k}": attempt(lambda: cv2.preCornerDetect(u8, k)) for k in (-1, 0, 2, 33)},
+    }
+    co["harris_f64_rejected"] = co["inputs"]["f64"]["corner_harris"]
+    return co
+
+
+def good_features_images():
+    """The images of the goodFeaturesToTrack cases, all u8 (the f32 ones are `astype`)."""
+    two = np.full((24, 24), 30, np.uint8)
+    two[3:10, 3:10] = 200
+    two[13:21, 12:20] = 220
+    y, x = np.mgrid[0:24, 0:24]
+    tilted = (two // 2 + y + 2 * x).astype(np.uint8)  # no two corners have the same response
+    y, x = np.mgrid[0:37, 0:43]
+    tiles = np.where((x // 4 + y // 4) % 2 == 0, 40, 200).astype(np.uint8)  # many equal corners
+    return two, tilted, tiles
+
+
+def good_features_cases():
+    """goodFeaturesToTrackWithQuality: corners and quality, and the rejected arguments.
+
+    mask, blockSize and gradientSize are passed by keyword: by position cv2 picks another
+    overload.
+    """
+    two, tilted, tiles = good_features_images()
+    two_f32, tilted_f32 = two.astype(np.float32), tilted.astype(np.float32)
+    noise = pattern_u8(33, 41)
+    # The responses of columns 7 to 11 are NaN from row 9 down: the block sums run down the image.
+    with_nan = tilted_f32.copy()
+    with_nan[11, 9] = np.nan
+
+    def track(image, max_corners=10, quality=0.01, distance=3, mask=None, **kwargs):
+        corners, response = cv2.goodFeaturesToTrackWithQuality(image, max_corners, quality, distance, mask, **kwargs)
+        if corners is None:
+            return {"corners": [], "quality": []}
+        return {"corners": tolist(corners.reshape(-1, 2)), "quality": tolist(response.reshape(-1))}
+
+    left = np.zeros((24, 24), np.uint8)
+    left[:, :12] = 1
+    no_best = np.full((24, 24), 255, np.uint8)  # the strongest corner of `tilted`
+    bx, by = generic(lambda: track(tilted, 1))["corners"][0]
+    no_best[int(by), int(bx)] = 0
+    # The Harris response of a ramp is one negative value, away from the left and right borders.
+    ramp = (np.mgrid[0:9, 0:12][1] * 10).astype(np.uint8)
+    inner = np.zeros((9, 12), np.uint8)
+    inner[:, 3:9] = 1
+    harris = {"useHarrisDetector": True, "k": 0.04}
+
+    calls = {
+        "f32_max10_q0.01_d3": lambda: track(two_f32),
+        "f32_max10_q0.01_d3_harris": lambda: track(two_f32, **harris),
+        "f32_max3_q0.01_d3": lambda: track(two_f32, 3),
+        "f32_max0_q0.01_d3": lambda: track(two_f32, 0),
+        "f32_max10_q0.01_d0": lambda: track(two_f32, distance=0),
+        "f32_max10_q0.5_d3": lambda: track(two_f32, quality=0.5),
+        "f32_max10_q0.01_d3_b5": lambda: track(two_f32, blockSize=5),
+        "u8_max10_q0.01_d3": lambda: track(two),
+        "f32_q1.5": lambda: track(two_f32, quality=1.5),
+        "f32_flat_image": lambda: track(np.full((16, 16), 5.0, np.float32)),
+        "tilted_u8": lambda: track(tilted),
+        "tilted_f32": lambda: track(tilted_f32),
+        "tilted_f32_nan": lambda: track(with_nan),
+        "tilted_u8_harris": lambda: track(tilted, **harris),
+        "tilted_f32_harris": lambda: track(tilted_f32, **harris),
+        "tilted_u8_b2": lambda: track(tilted, blockSize=2),
+        "tilted_u8_g5": lambda: track(tilted, gradientSize=5),
+        "tilted_u8_scharr": lambda: track(tilted, gradientSize=-1),
+        # The maximum is the one inside the mask: 0.9 of the global one leaves no corner there.
+        "tilted_u8_q0.9_mask_left": lambda: track(tilted, quality=0.9, mask=left),
+        "tilted_u8_mask_zero": lambda: track(tilted, mask=np.zeros((24, 24), np.uint8)),
+        "tilted_u8_mask_no_best": lambda: track(tilted, 0, distance=0, mask=no_best),
+        # The largest response inside the mask is negative: the threshold is too.
+        "ramp_u8_harris_mask_inner_q0.5": lambda: track(ramp, 0, 0.5, 2, mask=inner, **harris),
+        "ramp_u8_harris_mask_inner_q1.5": lambda: track(ramp, 0, 1.5, 2, mask=inner, **harris),
+        "noise_u8_max0_d0.5": lambda: track(noise, 0, distance=0.5),
+        "noise_u8_max0_d2.5": lambda: track(noise, 0, distance=2.5),
+        "noise_u8_max0_d12.5": lambda: track(noise, 0, distance=12.5),
+        "noise_u8_max0_d100": lambda: track(noise, 0, distance=100),
+        "tiles_u8_max0_d0.5": lambda: track(tiles, 0, distance=0.5),
+        "tiles_u8_max0_d2.5": lambda: track(tiles, 0, distance=2.5),
+        "tiles_u8_max15_d6.5": lambda: track(tiles, 15, distance=6.5),
+        "empty_image": lambda: track(np.zeros((0, 0), np.uint8)),
+        "empty_f64_image": lambda: track(np.zeros((0, 0), np.float64)),
+        "one_row": lambda: track(noise[:1]),
+        "2x2": lambda: track(noise[:2, :2]),
+    }
+    gf = {
+        "src_two_squares": tolist(two),
+        "src_tilted": tolist(tilted),
+        "mask_no_best_xy": [int(bx), int(by)],
+    }
+    differs = []
+    for key, fn in calls.items():
+        gf[key] = generic(fn)
+        if fn() != gf[key]:
+            differs.append(key)
+    gf["dispatched_path_differs"] = differs
+
+    nan = float("nan")
+    empty = np.zeros((0, 0), np.uint8)
+    rejected = {
+        "q0": lambda: track(two, quality=0.0),
+        "q-0.5": lambda: track(two, quality=-0.5),
+        "q_nan": lambda: track(two, quality=nan),
+        "d-1": lambda: track(two, distance=-1),
+        "d_nan": lambda: track(two, distance=nan),
+        "max-1": lambda: track(two, -1),
+        "mask_f32": lambda: track(two, mask=np.ones((24, 24), np.float32)),
+        "mask_3_channels": lambda: track(two, mask=np.ones((24, 24, 3), np.uint8)),
+        "mask_23x24": lambda: track(two, mask=np.ones((23, 24), np.uint8)),
+        "mask_24x23": lambda: track(two, mask=np.ones((24, 23), np.uint8)),
+        "mask_0x0": lambda: track(two, mask=empty),
+        "gradient_2": lambda: track(two, gradientSize=2),
+        "block_0": lambda: track(two, blockSize=0),
+        "empty_image_q0": lambda: track(empty, quality=0.0),
+        "empty_image_max-1": lambda: track(empty, -1),
+        "empty_image_mask_24x24": lambda: track(empty, mask=left),
+    }
+    gf["rejected"] = {name: attempt(fn) for name, fn in rejected.items()}
+    return gf
+
+
+def sub_pix_image():
+    """18x20, u8: flat 40, a 7x8 block of 200, and a ramp, so that no two corners are alike."""
+    y, x = np.mgrid[0:18, 0:20]
+    img = np.full((18, 20), 40, np.int64)
+    img[4:11, 5:13] = 200
+    return (img + y + 2 * x).astype(np.uint8)
+
+
+def corner_sub_pix_cases(sq, sq_f32):
+    """cornerSubPix: refined corners, accepted and rejected arguments.
+
+    The module has no dispatched code (cornersubpix.cpp, samplers.cpp); `dispatched_path_differs`
+    records it. `ipp_differs_by` has the largest difference in pixels that Intel IPP's getRectSubPix
+    makes in each case; IPP is on in cv2 by default.
+    """
+    # Corners near the square corners of `sq`.
+    corners = np.array([[[3.0, 3.0]], [[11.0, 4.0]], [[4.0, 12.0]], [[12.0, 12.0]]], np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
+    cs = {"initial": tolist(corners.reshape(-1, 2))}
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), crit)
+    cs["f32_win2_zero-1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq, corners.copy(), (2, 2), (-1, -1), crit)
+    cs["u8_win2_zero-1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (3, 3), (1, 1), crit)
+    cs["f32_win3_zero1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), (cv2.TERM_CRITERIA_MAX_ITER, 1, 0.0))
+    cs["f32_win2_one_iter"] = tolist(refined.reshape(-1, 2))
+    cs["win_too_large_rejected"] = attempt(lambda: cv2.cornerSubPix(sq_f32, corners.copy(), (6, 6), (-1, -1), crit))
+    u8 = sub_pix_image()
+    # An f32 division, so that the sums are not exact.
+    f32 = u8.astype(np.float32) / np.float32(7)
+    count, eps = cv2.TERM_CRITERIA_MAX_ITER, cv2.TERM_CRITERIA_EPS
+    no_zone = (-1, -1)
+
+    def refine(image, points, win=(3, 2), zone=no_zone, criteria=crit):
+        points = np.array(points, np.float32).reshape(-1, 1, 2)
+        return tolist(cv2.cornerSubPix(image, points, win, zone, criteria).reshape(-1, 2))
+
+    points = [
+        (4, 4), (12, 5), (5, 10), (13, 11),  # near the four corners of the block
+        (2, 2), (2, 9), (13.25, 2.5),  # the patch is partly outside the image
+        (3, 16),  # the second new point is outside the image: the first one is the result
+        (1, 2),  # the first new point is outside the image: the start is the result
+        (12, 17),  # leaves the image after moving more than the window: back to the start
+        (0, 0), (9, 17), (19, 8),  # move more than the window: back to the start
+    ]  # fmt: skip
+    cs["points"] = [list(map(float, p)) for p in points]
+    calls = {}
+    for depth, image in (("u8", u8), ("f32", f32)):
+        calls[f"{depth}_win3x2"] = lambda i=image: refine(i, points)
+        calls[f"{depth}_win2x4"] = lambda i=image: refine(i, points, (2, 4))
+        calls[f"{depth}_win1x1"] = lambda i=image: refine(i, points[:7], (1, 1))
+        calls[f"{depth}_largest_win7x6"] = lambda i=image: refine(i, [(9, 8), (4, 4), (13, 11)], (7, 6))
+        for zone in ((0, 0), (1, 1), (2, 1)):
+            calls[f"{depth}_win3x2_zone{zone[0]}x{zone[1]}"] = lambda i=image, z=zone: refine(i, points[:7], zone=z)
+        # The gradient is 0: the determinant too, and the corner does not move.
+        flat = np.full((18, 20), 50, image.dtype)
+        calls[f"{depth}_flat"] = lambda i=flat: refine(i, [(8.25, 7.5), (0, 0)])
+        # Starting points that round to the first or the last column or row, after one iteration.
+        edges = [(-0.5, 3), (19.49, 8), (4, -0.5), (12, 17.49)]
+        calls[f"{depth}_edges_one_iter"] = lambda i=image, e=edges: refine(i, e, criteria=(count, 1, 0.0))
+        for n in (1, 2, 3):
+            # Shows where points[7:10] go: the last valid point, then the same one again.
+            calls[f"{depth}_win3x2_count{n}"] = lambda i=image, n=n: refine(i, points, criteria=(count, n, 0.0))
+    # The gradient is the same everywhere: the determinant is 0.
+    calls["u8_ramp"] = lambda: refine(u8, [(8, 14), (6, 14)])
+    # New points that only rounding puts inside or outside the image: y is -0.44 and the corner
+    # moves there; y is 17.52, of 18 rows, and the corner stays at its start.
+    once = (count, 1, 0.0)
+    calls["u8_next_point_rounded_inside"] = lambda: refine(u8, [(1.25, 1.0)], (2, 4), criteria=once)
+    calls["u8_next_point_rounded_outside"] = lambda: refine(u8, [(15.0, 14.25)], (2, 4), criteria=once)
+    # Very low contrast: the determinants are about 1e-18, above DBL_EPSILON^2 (4.9e-32) and
+    # below DBL_EPSILON, then about 1e-35, below both, where the corners do not move.
+    for power in (20, 34):
+        faint = f32 / np.float32(2.0**power)
+        calls[f"f32_low_contrast_2^-{power}"] = lambda i=faint: refine(i, points[:4])
+    # Four squares around (7.5, 7.5). The first three corners end exactly 2 pixels away in x, in y
+    # and in both, which is not more than the window; the last one 2.25 pixels away.
+    y, x = np.mgrid[0:17, 0:17]
+    cross = np.where((x < 8) ^ (y < 8), 200, 0).astype(np.uint8)
+    exact = [(5.5, 7.5), (7.5, 5.5), (5.5, 5.5), (5.25, 7.5)]
+    calls["u8_moves_of_the_window"] = lambda: refine(cross, exact, (2, 2), criteria=(count, 100, 0.0))
+    # A NaN in the first patch, points[6], or in a later one, points[1]: the last valid point.
+    with_nan = f32.copy()
+    with_nan[0, 9] = np.nan
+    calls["f32_nan"] = lambda: refine(with_nan, points[:7])
+
+    # Criteria, on corners that still move after 100 iterations.
+    slow = [(8.5, 11), (8, 12)]
+    for name, criteria in {
+        "count0": (count, 0, 0.0),  # as 1
+        "count-5": (count, -5, 0.0),  # as 1
+        "count1": (count, 1, 0.0),
+        "count99": (count, 99, 0.0),
+        "count100": (count, 100, 0.0),
+        "count1000": (count, 1000, 0.0),  # as 100
+        "count5_eps100": (count, 5, 100.0),  # the epsilon is not used
+        "eps0.01_count1": (eps, 1, 0.01),  # the count is not used
+        "eps0.0": (eps, 1, 0.0),
+        "eps-1": (eps, 1, -1.0),  # as 0
+        "both_count8_eps0.01": (count + eps, 8, 0.01),
+        "both_count1000_eps-1": (count + eps, 1000, -1.0),
+        "both_count8_eps_nan": (count + eps, 8, float("nan")),  # one iteration
+    }.items():
+        calls[f"slow_{name}"] = lambda c=criteria: refine(f32, slow, (2, 4), criteria=c)
+    # A zero zone as large as the window in one direction, or negative in one, is not used.
+    for zone in ((3, 2), (3, 1), (1, 2), (30, 30), (1, -1), (-1, 1)):
+        calls[f"f32_zone_ignored{zone[0]}x{zone[1]}"] = lambda z=zone: refine(f32, points[:7], zone=z)
+
+    differs = []
+    for name, fn in calls.items():
+        cs[name] = generic(fn)
+        if fn() != cs[name]:
+            differs.append(name)
+    cs["dispatched_path_differs"] = differs
+    cv2.ipp.setUseIPP(True)
+    with_ipp = {name: np.abs(np.array(fn()) - np.array(cs[name])).max() for name, fn in calls.items()}
+    cv2.ipp.setUseIPP(False)
+    cs["ipp_differs_by"] = {name: tolist(d) for name, d in with_ipp.items() if d > 0}
+
+    # Whether cornerSubPix accepts a call, with its error.
+    def check(image, points=((4, 4),), win=(3, 2)):
+        result = attempt(lambda: refine(image, points, win))
+        return result if isinstance(result, str) else "accepted"
+
+    nan, inf = float("nan"), float("inf")
+    cs["inputs"] = {
+        **{
+            str(np.dtype(t)): check(u8.astype(t))
+            for t in (np.uint8, np.int8, np.uint16, np.int16, np.int32, np.float16, np.float32, np.float64)
+        },
+        "u8c3": check(np.dstack([u8] * 3)),
+        "f32c3": check(np.dstack([f32] * 3)),
+        "empty": check(np.zeros((0, 0), np.uint8)),
+        "f64_point_outside": check(u8.astype(np.float64), [(30, 30)]),
+    }
+    cs["windows"] = {
+        f"{w}x{h}": check(u8, win=(w, h)) for w, h in ((7, 6), (8, 6), (7, 7), (0, 2), (2, 0), (-1, 2), (2, -1))
+    }
+    cs["starts_20_columns_18_rows"] = {
+        f"{x},{y}": check(u8, [(x, y)])
+        for x, y in (
+            (-0.5, 4), (-0.51, 4), (19.49, 4), (19.5, 4), (4, -0.5), (4, -0.51), (4, 17.49), (4, 17.5),
+            (nan, 4), (4, nan), (inf, 4), (4, -inf), (1e10, 4), (4, 1e10), (-1e10, 4),
+        )
+    }  # fmt: skip
+    # Half to even: 18.5 is column 18, the last one of 19; 17.5 is row 18, outside the 18 rows.
+    cs["starts_19_columns"] = {f"{x},4": check(u8[:, :19], [(x, 4)]) for x in (18.5, 18.51)}
+    no_points = np.zeros((0, 1, 2), np.float32)
+    cs["no_corners"] = {
+        "f64_0x0_win0": check(np.zeros((0, 0)), no_points, (0, 0)),
+        "u8c3": check(np.dstack([u8] * 3), no_points),
+    }
+    # OpenCV checks each corner when it gets to it: those before are refined already.
+    partial = np.array([[[4, 4]], [[30, 4]], [[12, 5]]], np.float32)
+    error = attempt(lambda: cv2.cornerSubPix(u8, partial, (3, 2), no_zone, crit))
+    cs["bad_second_corner"] = {"error": error, "corners_after": tolist(partial.reshape(-1, 2))}
+    return cs
+
+
+def rect_sub_pix_cases():
+    """getRectSubPix to CV_32F, of asymmetric_u8 (9 rows, 11 columns) and of the same / 7."""
+    u8 = asymmetric_u8()
+    images = {"u8": u8, "f32": u8.astype(np.float32) / np.float32(7)}
+    # name: (patch size, centre); the patch starts at centre - (size - 1) / 2.
+    cases = {
+        "inside": ((3, 2), (4.3, 4.85)),
+        "inside_whole_pixels": ((3, 2), (8.0, 5.5)),  # u8: the column weight is 0.0001, not 0
+        "last_inside": ((3, 2), (8.9, 6.9)),  # columns 7 to 10, rows 6 to 8
+        "last_column": ((3, 2), (9.0, 6.9)),  # a whole column 8: the other code path for u8
+        "left": ((3, 2), (0.3, 3.85)),
+        "right": ((3, 2), (9.6, 6.2)),
+        "top": ((3, 2), (4.4, 0.2)),
+        "bottom": ((3, 2), (8.3, 7.9)),
+        "top_left": ((3, 2), (-0.5, -0.5)),
+        "bottom_right": ((3, 2), (10.45, 8.4)),
+        "outside_left": ((3, 2), (-7.6, 4.3)),
+        "outside_bottom_right": ((3, 2), (15.2, 12.7)),
+        "wider_than_the_image": ((13, 2), (5.3, 4.2)),
+        "taller_than_the_image": ((3, 11), (8.3, 4.2)),
+    }
+    out = {}
+    for name, (size, centre) in cases.items():
+        for depth, image in images.items():
+            out[f"{depth}_{name}"] = tolist(generic(lambda: cv2.getRectSubPix(image, size, centre, patchType=cv2.CV_32F)))
+    return out
 
 
 def main() -> None:
@@ -76,58 +491,20 @@ def main() -> None:
     cn["sobel_dx_16s_square"] = tolist(cv2.Sobel(sq, cv2.CV_16S, 1, 0, ksize=3))
     results["canny"] = cn
 
-    # --- corner responses (f32 input, block 3, ksize 3)
-    co = {"src_square_f32": tolist(sq_f32), "src_mixed_f32": tolist(mixed.astype(np.float32))}
-    co["harris_f32_b3_k3_0.04"] = tolist(cv2.cornerHarris(sq_f32, 3, 3, 0.04))
-    co["harris_u8_b3_k3_0.04"] = tolist(cv2.cornerHarris(sq, 3, 3, 0.04))
-    co["harris_f32_b5_k3_0.04"] = tolist(cv2.cornerHarris(sq_f32, 5, 3, 0.04))
-    co["harris_f32_b3_scharr_0.04"] = tolist(cv2.cornerHarris(sq_f32, 3, -1, 0.04))
-    co["harris_f32_b3_k5_0.06"] = tolist(cv2.cornerHarris(sq_f32, 3, 5, 0.06))
-    co["harris_f32_b3_k3_replicate"] = tolist(cv2.cornerHarris(sq_f32, 3, 3, 0.04, borderType=cv2.BORDER_REPLICATE))
-    co["harris_f32_b2_even"] = attempt(lambda: cv2.cornerHarris(sq_f32, 2, 3, 0.04))
-    co["min_eigen_f32_b3_k3"] = tolist(cv2.cornerMinEigenVal(sq_f32, 3, 3))
-    co["min_eigen_u8_b3_k3"] = tolist(cv2.cornerMinEigenVal(sq, 3, 3))
-    co["min_eigen_f32_b5_k3"] = tolist(cv2.cornerMinEigenVal(sq_f32, 5, 3))
-    co["eigen_vals_vecs_f32_b3_k3"] = tolist(cv2.cornerEigenValsAndVecs(sq_f32, 3, 3))
-    co["pre_corner_f32_k3"] = tolist(cv2.preCornerDetect(sq_f32, 3))
-    co["pre_corner_u8_k3"] = tolist(cv2.preCornerDetect(sq, 3))
-    co["pre_corner_f32_k5"] = tolist(cv2.preCornerDetect(sq_f32, 5))
-    co["harris_f64_rejected"] = attempt(lambda: cv2.cornerHarris(sq_f32.astype(np.float64), 3, 3, 0.04))
-    results["corners"] = co
+    # --- corner responses
+    results["corners"] = {
+        "src_square_f32": tolist(sq_f32),
+        "src_mixed_f32": tolist(mixed.astype(np.float32)),
+        "src_asymmetric_u8": tolist(asymmetric_u8()),
+        **corner_cases(sq, sq_f32, mixed),
+    }
 
     # --- goodFeaturesToTrack
-    two = np.full((24, 24), 30, np.uint8)
-    two[3:10, 3:10] = 200
-    two[13:21, 12:20] = 220
-    two_f32 = two.astype(np.float32)
-    gf = {"src_two_squares": tolist(two)}
-    gf["f32_max10_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3))
-    gf["f32_max10_q0.01_d3_harris"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3, useHarrisDetector=True, k=0.04))
-    gf["f32_max3_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 3, 0.01, 3))
-    gf["f32_max0_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 0, 0.01, 3))
-    gf["f32_max10_q0.01_d0"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 0))
-    gf["f32_max10_q0.5_d3"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.5, 3))
-    gf["f32_max10_q0.01_d3_b5"] = tolist(cv2.goodFeaturesToTrack(two_f32, 10, 0.01, 3, blockSize=5))
-    gf["u8_max10_q0.01_d3"] = tolist(cv2.goodFeaturesToTrack(two, 10, 0.01, 3))
-    gf["f32_q0_rejected"] = attempt(lambda: cv2.goodFeaturesToTrack(two_f32, 10, 0.0, 3))
-    gf["f32_q1.5_accepted_empty"] = attempt(lambda: cv2.goodFeaturesToTrack(two_f32, 10, 1.5, 3))
-    gf["f32_flat_image"] = attempt(lambda: cv2.goodFeaturesToTrack(np.full((16, 16), 5.0, np.float32), 10, 0.01, 3))
-    results["good_features_to_track"] = gf
+    results["good_features_to_track"] = good_features_cases()
 
-    # --- cornerSubPix (corners near the square corners of `sq`)
-    corners = np.array([[[3.0, 3.0]], [[11.0, 4.0]], [[4.0, 12.0]], [[12.0, 12.0]]], np.float32)
-    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
-    cs = {"initial": tolist(corners.reshape(-1, 2))}
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), crit)
-    cs["f32_win2_zero-1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq, corners.copy(), (2, 2), (-1, -1), crit)
-    cs["u8_win2_zero-1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (3, 3), (1, 1), crit)
-    cs["f32_win3_zero1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), (cv2.TERM_CRITERIA_MAX_ITER, 1, 0.0))
-    cs["f32_win2_one_iter"] = tolist(refined.reshape(-1, 2))
-    cs["win_too_large_rejected"] = attempt(lambda: cv2.cornerSubPix(sq_f32, corners.copy(), (6, 6), (-1, -1), crit))
-    results["corner_sub_pix"] = cs
+    # --- cornerSubPix and the getRectSubPix patches it takes
+    results["corner_sub_pix"] = corner_sub_pix_cases(sq, sq_f32)
+    results["get_rect_sub_pix"] = rect_sub_pix_cases()
 
     # --- HoughLines (a horizontal and a vertical line, plus a diagonal)
     lines_img = np.zeros((20, 20), np.uint8)

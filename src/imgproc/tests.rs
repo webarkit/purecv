@@ -728,6 +728,38 @@ mod imgproc_tests {
         }
     }
 
+    /// Images smaller than the block and the kernels, with every border, and a matrix whose data
+    /// is shorter than its size: no panic, and finite values.
+    #[test]
+    fn test_corner_responses_small_and_malformed_images() {
+        let borders = [
+            BorderTypes::Constant,
+            BorderTypes::Replicate,
+            BorderTypes::Reflect,
+            BorderTypes::Wrap,
+            BorderTypes::Reflect101,
+            BorderTypes::Transparent,
+            BorderTypes::Isolated,
+        ];
+        for (rows, cols) in [(1, 1), (1, 4), (3, 1), (2, 3)] {
+            let data = (0..rows * cols).map(|i| (i * i) as f32).collect();
+            let src = Matrix::<f32>::from_vec(rows, cols, 1, data);
+            for border in borders {
+                for (block, ksize) in [(1, 1), (3, -1), (5, 5), (6, 7)] {
+                    let r = corner_eigen_vals_and_vecs(&src, block, ksize, border).unwrap();
+                    assert!(r.data.iter().all(|v| v.is_finite()));
+                    let r = pre_corner_detect(&src, ksize.max(1), border).unwrap();
+                    assert!(r.data.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+
+        let mut short = Matrix::<u8>::new(4, 4, 1);
+        short.data.truncate(15);
+        assert!(corner_harris(&short, 3, 3, 0.04, BorderTypes::Reflect101).is_err());
+        assert!(pre_corner_detect(&short, 3, BorderTypes::Reflect101).is_err());
+    }
+
     #[test]
     fn test_good_features_to_track_count() {
         let src = make_corner_image();
@@ -765,7 +797,37 @@ mod imgproc_tests {
     fn test_good_features_to_track_invalid_quality() {
         let src = make_corner_image();
         assert!(good_features_to_track(&src, 10, 0.0, 3.0, 3, false, 0.04).is_err());
-        assert!(good_features_to_track(&src, 10, 1.5, 3.0, 3, false, 0.04).is_err());
+        // No response is above 1.5 times the largest one: no corners, as in OpenCV.
+        let corners = good_features_to_track(&src, 10, 1.5, 3.0, 3, false, 0.04).unwrap();
+        assert!(corners.is_empty());
+    }
+
+    #[test]
+    fn test_good_features_to_track_odd_input() {
+        let src = make_corner_image();
+        let params = GoodFeaturesParams::default();
+        let track = |src: &Matrix<f32>, distance, mask: Option<&Matrix<u8>>| {
+            good_features_to_track_with(src, 0, 0.01, distance, mask, &params)
+        };
+        // OpenCV's grid cell is an int: a huge distance leaves the strongest corner.
+        for distance in [1e10, f64::MAX, f64::INFINITY] {
+            assert_eq!(track(&src, distance, None).unwrap().0.len(), 1);
+        }
+
+        let mut mask = Matrix::<u8>::new(src.rows, src.cols, 1);
+        mask.data.pop();
+        assert!(track(&src, 1.0, Some(&mask)).is_err());
+        let mut short = src.clone();
+        short.data.pop();
+        assert!(track(&short, 1.0, None).is_err());
+
+        for odd in [f32::NAN, f32::INFINITY, f32::MAX] {
+            let mut src = src.clone();
+            src.set(2, 3, 0, odd);
+            let (corners, quality) = track(&src, 1.0, None).unwrap();
+            assert_eq!(corners.len(), quality.len());
+            assert!(quality.iter().all(|q| !q.is_nan()));
+        }
     }
 
     #[test]
@@ -830,6 +892,82 @@ mod imgproc_tests {
             dx <= 6.0 && dy <= 6.0,
             "corner moved too far: Δx={dx:.2}, Δy={dy:.2}"
         );
+    }
+
+    /// The private helper of `corner_sub_pix`, exact on 9x11 images: `asymmetric_u8`, and the same
+    /// divided by 7 for f32. The values are "get_rect_sub_pix" of
+    /// scripts/opencv_ref/imgproc_feature.py, where the last comment of each line names the case.
+    #[test]
+    #[allow(clippy::approx_constant, clippy::excessive_precision)]
+    fn test_get_rect_sub_pix_matches_opencv() {
+        use crate::imgproc::feature::{get_rect_sub_pix, CornerPixels};
+        let u8s: Vec<u8> = (0..99)
+            .map(|i| match (i / 11, i % 11) {
+                (1..5, 0..5) => 200,
+                (y @ 5.., x @ 7..) => ((7 * y + 13 * x) * 37 % 256) as u8,
+                _ => 40,
+            })
+            .collect();
+        let f32s: Vec<f32> = u8s.iter().map(|&v| v as f32 / 7.0).collect();
+        // Columns of the patch, centre, the patch of the u8 image, the patch of the f32 one.
+        type Case = (usize, (f32, f32), &'static [f32], &'static [f32]);
+        #[rustfmt::skip]
+        let cases: &[Case] = &[
+            (3, (4.3, 4.85), &[144.00002, 112.79999, 40.0, 40.0, 40.0, 40.0], &[20.57143, 16.114285, 5.7142863, 5.7142863, 5.7142863, 5.7142863]), // inside
+            (3, (8.0, 5.5), &[53.9969, 23.022501, 247.99689, 56.996902, 26.022501, 250.99692], &[7.714286, 3.2857144, 35.42857, 8.142858, 3.7142856, 35.857143]), // inside_whole_pixels
+            (3, (8.9, 6.9), &[30.30001, 229.6999, 224.3, 33.30001, 140.53992, 217.05997], &[4.328573, 32.81427, 32.04286, 4.757145, 20.07713, 31.008566]), // last_inside
+            (3, (9.0, 6.9), &[27.2, 252.2, 221.20001, 30.2, 152.79997, 224.2], &[3.885714, 36.028572, 31.6, 4.3142858, 21.828568, 32.028572]), // last_column
+            (3, (0.3, 3.85), &[200.0, 200.00002, 200.00002, 144.00002, 144.00003, 144.00003], &[28.571426, 28.57143, 28.57143, 20.57143, 20.571432, 20.571432]), // left
+            (3, (9.6, 6.2), &[160.1001, 231.49998, 219.1, 163.10008, 234.49998, 222.1], &[22.87144, 33.071426, 31.3, 23.300013, 33.5, 31.72857]), // right
+            (3, (4.4, 0.2), &[40.0, 40.0, 40.0, 152.0, 107.19999, 40.0], &[5.714286, 5.714286, 5.714286, 21.714287, 15.314284, 5.714286]), // top
+            (3, (8.3, 7.9), &[51.899994, 66.98002, 174.22, 53.699993, 22.699995, 68.50004], &[7.4142847, 9.568573, 24.88857, 7.6714277, 3.2428565, 9.78572]), // bottom
+            (3, (-0.5, -0.5), &[40.0, 40.0, 40.0, 40.0, 40.0, 40.0], &[5.714286, 5.714286, 5.714286, 5.714286, 5.714286, 5.714286]), // top_left
+            (3, (10.45, 8.4), &[116.030014, 225.7, 225.7, 102.249954, 226.0, 226.0], &[16.575716, 32.242855, 32.242855, 14.607136, 32.285713, 32.285713]), // bottom_right
+            (3, (-7.6, 4.3), &[200.0, 200.0, 200.0, 71.99997, 71.99997, 71.99997], &[28.571426, 28.571426, 28.571426, 10.285709, 10.285709, 10.285709]), // outside_left
+            (3, (15.2, 12.7), &[226.0, 226.0, 226.0, 226.0, 226.0, 226.0], &[32.285713, 32.285713, 32.285713, 32.285713, 32.285713, 32.285713]), // outside_bottom_right
+            (13, (5.3, 4.2), &[200.0, 200.0, 200.0, 200.0, 200.0, 151.99998, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 88.00003, 88.00003, 88.00003, 88.00003, 88.00003, 73.60001, 40.0, 42.940002, 43.289993, 75.35002, 179.08997, 163.89996, 163.89996], &[28.571428, 28.571428, 28.571428, 28.571428, 28.571428, 21.714283, 5.714286, 5.714286, 5.714286, 5.714286, 5.714286, 5.714286, 5.714286, 12.571433, 12.571433, 12.571433, 12.571433, 12.571433, 10.514288, 5.714286, 6.1342864, 6.184285, 10.764288, 25.584278, 23.41428, 23.41428]), // wider_than_the_image
+            (3, (8.3, 4.2), &[39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 39.999996, 40.94, 50.1, 79.73996, 45.299995, 91.10004, 239.3, 48.29999, 94.100044, 242.29999, 51.29999, 81.74004, 209.46005, 53.699993, 22.699993, 68.500046, 53.699993, 22.699993, 68.500046], &[5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.7142854, 5.848571, 7.1571426, 11.391423, 6.471428, 13.014292, 34.185715, 6.8999996, 13.4428625, 34.614285, 7.3285704, 11.677149, 29.922863, 7.671428, 3.2428565, 9.78572, 7.671428, 3.2428565, 9.78572]), // taller_than_the_image
+        ];
+        for &(patch_cols, (x, y), want_u8, want_f32) in cases {
+            let center = Point2f::new(x, y);
+            let mut patch = vec![0.0f32; want_u8.len()];
+            get_rect_sub_pix(&CornerPixels::U8(&u8s), 11, center, patch_cols, &mut patch);
+            assert_eq!(patch, want_u8, "u8 {x}, {y}");
+            get_rect_sub_pix(
+                &CornerPixels::F32(&f32s),
+                11,
+                center,
+                patch_cols,
+                &mut patch,
+            );
+            assert_eq!(patch, want_f32, "f32 {x}, {y}");
+        }
+    }
+
+    /// The largest and the smallest `i32` as window, data shorter than the image, and pixels
+    /// that are not finite or are huge: errors or finite corners, no panic.
+    #[test]
+    fn test_corner_sub_pix_odd_input() {
+        use crate::core::types::{TermCriteria, TermType};
+        let src = make_corner_image();
+        let refine = |src: &Matrix<f32>, win: i32, zone: i32| {
+            let mut corners = [Point2f::new(4.0, 4.0), Point2f::new(0.0, 7.0)];
+            let (win, zone) = (Size2i::new(win, win), Size2i::new(zone, zone));
+            let criteria = TermCriteria::new(TermType::Both, i32::MAX, -1.0);
+            corner_sub_pix(src, &mut corners, win, zone, criteria).map(|()| corners)
+        };
+        assert!(refine(&src, i32::MAX, -1).is_err());
+        assert!(refine(&src, i32::MIN, -1).is_err());
+        assert!(refine(&src, 2, i32::MAX).is_ok());
+        let mut short = src.clone();
+        short.data.pop();
+        assert!(refine(&short, 2, -1).is_err());
+        for odd in [f32::NAN, f32::INFINITY, f32::MAX] {
+            let mut src = src.clone();
+            src.set(4, 5, 0, odd);
+            let corners = refine(&src, 2, -1).unwrap();
+            assert!(corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        }
     }
 
     #[test]
