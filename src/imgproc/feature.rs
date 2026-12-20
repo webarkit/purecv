@@ -47,14 +47,14 @@
 //!     ↘                 ↙
 //!     good_features_to_track   ← outputs Vec<Point2f>; `_with` adds a mask and the responses
 //!           ↓
-//!      corner_sub_pix           ← sub-pixel refinement (issue #24)
+//!      corner_sub_pix           ← sub-pixel refinement, from the image itself
 //! ```
 //!
 //! `pre_corner_detect` is an independent simpler map using first + second derivatives.
 //!
-//! The four response functions accept `u8` and `f32` images of one channel and scale their
-//! values as OpenCV does: each describes its factor. The response of a `u8` image is the one of
-//! the same image with intensities in `[0, 1]`.
+//! All of them accept `u8` and `f32` images of one channel. The four response functions scale
+//! their values as OpenCV does: each describes its factor. The response of a `u8` image is the
+//! one of the same image with intensities in `[0, 1]`.
 
 use alloc::{format, vec, vec::Vec};
 use core::any::Any;
@@ -68,7 +68,7 @@ use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
 use crate::imgproc::depth::{depth_of, Depth};
 use crate::imgproc::derivatives::{
-    column_filter_row_f32, row_filter_f32, scaled_deriv_kernels_f32, sobel,
+    column_filter_row_f32, row_filter_f32, scaled_deriv_kernels_f32,
 };
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
@@ -112,31 +112,8 @@ fn eigen_2x2(a: f32, b: f32, c: f32) -> [f32; 6] {
     [l1 as f32, l2 as f32, x1, y1, x2, y2]
 }
 
-/// Bilinear interpolation of a single-channel f32 matrix at a fractional position.
-/// Out-of-bounds positions clamp to the nearest border pixel.
-#[inline]
-fn bilinear_interp_f32(mat: &Matrix<f32>, y: f64, x: f64) -> f32 {
-    let rows = mat.rows as i32;
-    let cols = mat.cols as i32;
-
-    let x0 = (x.floor() as i32).clamp(0, cols - 1);
-    let y0 = (y.floor() as i32).clamp(0, rows - 1);
-    let x1 = (x0 + 1).clamp(0, cols - 1);
-    let y1 = (y0 + 1).clamp(0, rows - 1);
-
-    let ax = (x - x.floor()) as f32;
-    let ay = (y - y.floor()) as f32;
-
-    let v00 = *mat.at(y0, x0, 0).unwrap_or(&0.0);
-    let v01 = *mat.at(y0, x1, 0).unwrap_or(&0.0);
-    let v10 = *mat.at(y1, x0, 0).unwrap_or(&0.0);
-    let v11 = *mat.at(y1, x1, 0).unwrap_or(&0.0);
-
-    v00 * (1.0 - ax) * (1.0 - ay) + v01 * ax * (1.0 - ay) + v10 * (1.0 - ax) * ay + v11 * ax * ay
-}
-
 /// The pixels of an image of a depth the corner functions accept.
-enum CornerPixels<'a> {
+pub(crate) enum CornerPixels<'a> {
     U8(&'a [u8]),
     F32(&'a [f32]),
 }
@@ -175,6 +152,179 @@ impl CornerPixels<'_> {
             Self::F32(data) => row_filter_f32(data, cols, kernel, border_type),
         }
     }
+}
+
+/// OpenCV's `getRectSubPix` from one channel to `CV_32F`: the `patch` of `patch_cols` columns
+/// centred on `center`, with bilinear weights. Pixels outside the image of `cols` columns
+/// replicate its border.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L365-L421>
+pub(crate) fn get_rect_sub_pix(
+    src: &CornerPixels,
+    cols: usize,
+    center: Point2f,
+    patch_cols: usize,
+    patch: &mut [f32],
+) {
+    match src {
+        CornerPixels::U8(data) => {
+            if !rect_sub_pix_inside_u8(data, cols, center, patch_cols, patch) {
+                rect_sub_pix(data, cols, center, patch_cols, patch);
+            }
+        }
+        CornerPixels::F32(data) => rect_sub_pix(data, cols, center, patch_cols, patch),
+    }
+}
+
+/// The first pixel of a patch along one axis, and the fraction of a pixel after it.
+fn patch_origin(center: f32, size: usize) -> (i64, f32) {
+    let start = center - (size as f32 - 1.0) * 0.5;
+    let first = start.floor() as i32;
+    (first as i64, start - first as f32)
+}
+
+/// OpenCV's `getRectSubPix_Cn_<_Tp, float, float>` with its `adjustRect`.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L48-L216>
+fn rect_sub_pix<T: Copy + Into<f32>>(
+    src: &[T],
+    cols: usize,
+    center: Point2f,
+    patch_cols: usize,
+    patch: &mut [f32],
+) {
+    if cols == 0 || patch_cols == 0 || src.len() < cols {
+        // Leaves the patch as it is. `corner_sub_pix` never gets here: it has checked the image
+        // and the window. A public function would have to return an error.
+        return;
+    }
+    let (last_col, last_row) = (cols as i64 - 1, (src.len() / cols) as i64 - 1);
+    let (left, a) = patch_origin(center.x, patch_cols);
+    let (top, b) = patch_origin(center.y, patch.len() / patch_cols);
+    let (a11, a12) = ((1.0 - a) * (1.0 - b), a * (1.0 - b));
+    let (a21, a22) = ((1.0 - a) * b, a * b);
+    let (b1, b2) = (1.0 - b, b);
+
+    // The columns of the patch with two image columns to interpolate, first..end. Those before
+    // take the first image column, and those after the last one.
+    let width = patch_cols as i64;
+    let first = (-left).clamp(0, width);
+    let end = (last_col - left).clamp(first, width);
+    let image_col = (left + first).clamp(0, last_col) as usize;
+    let (first, end) = (first as usize, end as usize);
+
+    for (y, out) in patch.chunks_exact_mut(patch_cols).enumerate() {
+        let y = top + y as i64;
+        // Outside the image both rows are the one of the border.
+        let inside = (0..last_row).contains(&y);
+        let start = y.clamp(0, last_row) as usize * cols;
+        let row = &src[start..start + cols];
+        let below = if inside {
+            &src[start + cols..start + 2 * cols]
+        } else {
+            row
+        };
+        let border = |x: usize| row[x].into() * b1 + below[x].into() * b2;
+        out[..first].fill(border(0));
+        out[end..].fill(border(cols - 1));
+        let pixels = row[image_col..]
+            .windows(2)
+            .zip(below[image_col..].windows(2));
+        for (d, (r, s)) in out[first..end].iter_mut().zip(pixels) {
+            *d = r[0].into() * a11 + r[1].into() * a12 + s[0].into() * a21 + s[1].into() * a22;
+        }
+    }
+}
+
+/// OpenCV's `getRectSubPix_8u32f` for a patch inside the image: each column reuses the products
+/// of the one before, with a column weight of at least 0.0001. `false` for other patches.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L219-L268>
+fn rect_sub_pix_inside_u8(
+    src: &[u8],
+    cols: usize,
+    center: Point2f,
+    patch_cols: usize,
+    patch: &mut [f32],
+) -> bool {
+    if cols == 0 || patch_cols == 0 {
+        return false;
+    }
+    let (rows, patch_rows) = (src.len() / cols, patch.len() / patch_cols);
+    let (left, a) = patch_origin(center.x, patch_cols);
+    let (top, b) = patch_origin(center.y, patch_rows);
+    if left < 0
+        || left + patch_cols as i64 >= cols as i64
+        || top < 0
+        || top + patch_rows as i64 >= rows as i64
+    {
+        return false;
+    }
+    let a = if a < 0.0001 { 0.0001 } else { a };
+    let (a12, a22) = (a * (1.0 - b), a * b);
+    let (b1, b2) = (1.0 - b, b);
+    let s = (1.0 - a as f64) / a as f64;
+
+    let (left, top) = (left as usize, top as usize);
+    for (y, out) in patch.chunks_exact_mut(patch_cols).enumerate() {
+        let start = (top + y) * cols + left;
+        let row = &src[start..start + patch_cols + 1];
+        let below = &src[start + cols..start + cols + patch_cols + 1];
+        let mut prev = (1.0 - a) * (b1 * row[0] as f32 + b2 * below[0] as f32);
+        for ((d, &r), &s1) in out.iter_mut().zip(&row[1..]).zip(&below[1..]) {
+            let t = a12 * r as f32 + a22 * s1 as f32;
+            *d = prev + t;
+            prev = (t as f64 * s) as f32;
+        }
+    }
+    true
+}
+
+/// OpenCV's `Rect(0, 0, cols, rows).contains(p)` for a `Point2f`: the point is converted to
+/// integers first, rounding half to even, so that -0.5 is inside. A NaN is outside.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/include/opencv2/core/types.hpp#L1224-L1227>
+fn contains_rounded(p: Point2f, rows: usize, cols: usize) -> bool {
+    let inside = |v: f32, size: usize| {
+        let v = round_half_even(v as f64);
+        v >= 0.0 && v < size as f64
+    };
+    inside(p.x, cols) && inside(p.y, rows)
+}
+
+/// The window weights of `cornerSubPix`: a Gaussian, and 0 in the zero zone.
+///
+/// The exponentials are rounded from `f64`, so that they do not depend on the platform.
+/// OpenCV calls the C library's `expf`; the Windows one gives the same values for every window
+/// up to 100, and differs in the last bit of a few for larger ones.
+///
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/cornersubpix.cpp#L71-L93>
+fn sub_pix_mask(win: (usize, usize), zero_zone: Size2i) -> Vec<f32> {
+    let gauss = |half: usize| -> Vec<f32> {
+        (0..=2 * half)
+            .map(|i| {
+                let v = (i as f32 - half as f32) / half as f32;
+                (-(v * v) as f64).exp() as f32
+            })
+            .collect()
+    };
+    let (gauss_x, gauss_y) = (gauss(win.0), gauss(win.1));
+    let mut mask: Vec<f32> = gauss_y
+        .iter()
+        .flat_map(|vy| gauss_x.iter().map(move |vx| vy * vx))
+        .collect();
+    if let (Ok(w), Ok(h)) = (
+        usize::try_from(zero_zone.width),
+        usize::try_from(zero_zone.height),
+    ) {
+        if w < win.0 && h < win.1 {
+            let rows = mask.chunks_exact_mut(gauss_x.len());
+            for row in rows.skip(win.1 - h).take(2 * h + 1) {
+                row[win.0 - w..=win.0 + w].fill(0.0);
+            }
+        }
+    }
+    mask
 }
 
 /// The sums of `block` consecutive values of a row, as OpenCV's `RowSum<float, double>`.
@@ -786,20 +936,53 @@ where
 
 /// Refines the corner locations to sub-pixel accuracy.
 ///
-/// For each corner the algorithm iteratively solves the over-determined linear
-/// system derived from the orthogonality condition
-/// `∇I(q) · (q − p) = 0` for every sample `q` in the search window, obtaining
-/// the sub-pixel offset `p`.  Iteration stops when the shift magnitude drops
-/// below `criteria.epsilon` or `criteria.max_count` iterations are reached.
+/// For each corner the algorithm solves the least-squares system of the orthogonality condition
+/// `∇I(q) · (q − p) = 0` for the samples `q` of the search window around the corner, and moves
+/// the corner to the solution `p`. It repeats this until the corner moves by `criteria.epsilon`
+/// pixels or less, or for `criteria.max_count` iterations.
+///
+/// # OpenCV parity
+///
+/// A port of OpenCV 4.10.0's `cornerSubPix`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/cornersubpix.cpp#L44-L158>):
+///
+/// * The samples have Gaussian weights, 1 at the centre and `exp(-1)` at the middle of each side
+///   of the window.
+/// * The gradients are central differences of a patch of the image, interpolated around the
+///   corner at each iteration. The border of the image is replicated.
+/// * When the system has no solution, as on a flat area, or the next position is outside the
+///   image, the last position is the result.
+/// * A corner that ends more than `win_size` away from its start, in x or in y, goes back to it.
+///
+/// For windows up to 100 the corners are those of OpenCV's generic CPU path, bit for bit,
+/// measured with its Windows build. The weights are exponentials rounded from `f64`, while
+/// OpenCV calls the C library's `expf`: with a larger window, or another C library, a weight can
+/// differ in its last bit. A corner that converges hardly changes then, but one that does not
+/// can end elsewhere. A default `cv2` run uses
+/// Intel IPP to interpolate, which changes the last bits of the patch: corners that converge
+/// differ little, but one that does not can end elsewhere, or go back to its start.
+///
+/// One difference: all the corners are checked first, and an error leaves every one unchanged.
+/// OpenCV checks each corner after it has refined the ones before.
 ///
 /// # Arguments
-/// * `src`       — Single-channel input image (grayscale, any numeric type).
-/// * `corners`   — Initial corner positions; updated in place.
-/// * `win_size`  — Half-size of the search window (e.g. `Size2i::new(5,5)` gives
+/// * `src`       — Single-channel `u8` or `f32` image.
+/// * `corners`   — Initial corner positions; updated in place. With no corners the function
+///   returns before it checks the other arguments, as OpenCV does.
+/// * `win_size`  — Half-size of the search window (e.g. `Size2i::new(5, 5)` gives
 ///   an 11×11 window).
-/// * `zero_zone` — Half-size of the dead zone in the window centre.  Pass
-///   `Size2i::new(-1,-1)` to disable.
-/// * `criteria`  — Termination criteria ([`TermCriteria`]).
+/// * `zero_zone` — Half-size of the dead zone in the window centre, whose samples are not used.
+///   Pass `Size2i::new(-1, -1)` to disable it. As in OpenCV, a zone that is negative, or not
+///   smaller than the window, in either direction is ignored.
+/// * `criteria`  — Termination criteria ([`TermCriteria`]). The count is limited to 1..=100, and
+///   is 100 with `TermType::Eps`; a negative epsilon is 0, as with `TermType::Count`.
+///
+/// # Errors
+///
+/// `InvalidInput`, where OpenCV raises an error: a `win_size` below 1, an image smaller than
+/// `2 * win_size + 5` in either direction, one that is not `u8` or `f32` or has more than one
+/// channel, and a corner outside the image. The corner is rounded to integers, half to even,
+/// for this check: an x of -0.5 is inside, -0.51 is not.
 pub fn corner_sub_pix<T>(
     src: &Matrix<T>,
     corners: &mut [Point2f],
@@ -810,92 +993,103 @@ pub fn corner_sub_pix<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
-    if src.channels != 1 {
-        return Err(PureCvError::InvalidInput(
-            "corner_sub_pix only supports single-channel images".into(),
-        ));
+    if corners.is_empty() {
+        return Ok(());
     }
-    if win_size.width < 1 || win_size.height < 1 {
+    let (rows, cols) = (src.rows, src.cols);
+    let pixels = corner_pixels(src, "corner_sub_pix")?;
+    let half_size = |win: i32, size: usize| {
+        let win = usize::try_from(win).ok().filter(|&win| win > 0)?;
+        (win <= size.checked_sub(5)? / 2).then_some(win)
+    };
+    let (Some(win_w), Some(win_h)) = (
+        half_size(win_size.width, cols),
+        half_size(win_size.height, rows),
+    ) else {
         return Err(PureCvError::InvalidInput(
-            "win_size must be at least 1 in each dimension".into(),
+            "corner_sub_pix needs a win_size of at least 1 and an image of at least 2 * win_size + 5"
+                .into(),
+        ));
+    };
+    if !corners.iter().all(|&p| contains_rounded(p, rows, cols)) {
+        return Err(PureCvError::InvalidInput(
+            "corner_sub_pix needs corners inside the image".into(),
         ));
     }
 
-    // Pre-compute gradient images (f32 precision).
-    let src_f32 = src.convert_to::<f32>()?;
-    let grad_x: Matrix<f32> = sobel(&src_f32, 1, 0, 3, 1.0, 0.0, BorderTypes::Reflect101)?;
-    let grad_y: Matrix<f32> = sobel(&src_f32, 0, 1, 3, 1.0, 0.0, BorderTypes::Reflect101)?;
+    let max_iters = match criteria.type_ {
+        TermType::Count | TermType::Both => criteria.max_count.clamp(1, 100),
+        TermType::Eps => 100,
+    };
+    // Not `max`: a NaN stays, and ends the loop after one iteration as in OpenCV.
+    let eps = match criteria.type_ {
+        TermType::Eps | TermType::Both if criteria.epsilon < 0.0 => 0.0,
+        TermType::Eps | TermType::Both => criteria.epsilon,
+        TermType::Count => 0.0,
+    };
+    let eps = eps * eps;
 
-    let eps_sq = criteria.epsilon * criteria.epsilon;
-    let max_iter = criteria.max_count;
-    let use_count = matches!(criteria.type_, TermType::Count | TermType::Both);
-    let use_eps = matches!(criteria.type_, TermType::Eps | TermType::Both);
+    let mask = sub_pix_mask((win_w, win_h), zero_zone);
+    let mask_cols = 2 * win_w + 1;
+    // One pixel more than the window on each side, for the central differences.
+    let patch_cols = mask_cols + 2;
+    let mut patch = vec![0.0f32; patch_cols * (2 * win_h + 3)];
 
     for corner in corners.iter_mut() {
-        let mut cx = corner.x as f64;
-        let mut cy = corner.y as f64;
-
-        for _iter in 0..max_iter {
-            // Accumulate the 2×2 normal-equation matrix G and right-hand side b.
-            let mut g00: f64 = 0.0;
-            let mut g01: f64 = 0.0;
-            let mut g11: f64 = 0.0;
-            let mut b0: f64 = 0.0;
-            let mut b1: f64 = 0.0;
-
-            for ky in -win_size.height..=win_size.height {
-                for kx in -win_size.width..=win_size.width {
-                    // Skip dead zone.
-                    if zero_zone.width >= 0
-                        && zero_zone.height >= 0
-                        && kx.abs() <= zero_zone.width
-                        && ky.abs() <= zero_zone.height
-                    {
-                        continue;
-                    }
-
-                    let qx = cx + kx as f64;
-                    let qy = cy + ky as f64;
-
-                    let ix = bilinear_interp_f32(&grad_x, qy, qx) as f64;
-                    let iy = bilinear_interp_f32(&grad_y, qy, qx) as f64;
-
-                    g00 += ix * ix;
-                    g01 += ix * iy;
-                    g11 += iy * iy;
-                    b0 += ix * (ix * qx + iy * qy);
-                    b1 += iy * (ix * qx + iy * qy);
+        let start = *corner;
+        let mut current = start;
+        for _ in 0..max_iters {
+            get_rect_sub_pix(&pixels, cols, current, patch_cols, &mut patch);
+            let (mut a, mut b, mut c, mut bb1, mut bb2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let triples = patch.windows(3 * patch_cols).step_by(patch_cols);
+            for ((i, mask), triple) in mask.chunks_exact(mask_cols).enumerate().zip(triples) {
+                let py = i as f64 - win_h as f64;
+                let (above, rest) = triple.split_at(patch_cols);
+                let (here, below) = rest.split_at(patch_cols);
+                let vertical = above[1..].iter().zip(&below[1..]);
+                let samples = mask.iter().zip(here.windows(3)).zip(vertical);
+                for (j, ((&m, h), (up, down))) in samples.enumerate() {
+                    let m = m as f64;
+                    let tgx = (h[2] - h[0]) as f64;
+                    let tgy = (down - up) as f64;
+                    let gxx = tgx * tgx * m;
+                    let gxy = tgx * tgy * m;
+                    let gyy = tgy * tgy * m;
+                    let px = j as f64 - win_w as f64;
+                    a += gxx;
+                    b += gxy;
+                    c += gyy;
+                    bb1 += gxx * px + gxy * py;
+                    bb2 += gxy * px + gyy * py;
                 }
             }
-
-            // Solve G * [px; py] = b using the 2×2 closed-form inverse.
-            let det = g00 * g11 - g01 * g01;
-            if det.abs() < f64::EPSILON {
-                // Degenerate: leave corner unchanged.
+            let det = a * c - b * b;
+            if det.abs() <= f64::EPSILON * f64::EPSILON {
                 break;
             }
-
-            let px = (g11 * b0 - g01 * b1) / det;
-            let py = (-g01 * b0 + g00 * b1) / det;
-
-            let dx = px - cx;
-            let dy = py - cy;
-
-            cx = px;
-            cy = py;
-
-            if use_eps && (dx * dx + dy * dy) < eps_sq {
+            let scale = 1.0 / det;
+            let next = Point2f::new(
+                (current.x as f64 + c * scale * bb1 - b * scale * bb2) as f32,
+                (current.y as f64 - b * scale * bb1 + a * scale * bb2) as f32,
+            );
+            let (dx, dy) = (next.x - current.x, next.y - current.y);
+            let err = (dx * dx + dy * dy) as f64;
+            if !contains_rounded(next, rows, cols) {
                 break;
             }
-            if use_count && _iter + 1 >= max_iter {
+            current = next;
+            // Also stops on a NaN epsilon.
+            let moving = err > eps;
+            if !moving {
                 break;
             }
         }
-
-        corner.x = cx as f32;
-        corner.y = cy as f32;
+        let far = (current.x - start.x).abs() > win_w as f32
+            || (current.y - start.y).abs() > win_h as f32;
+        if !far {
+            *corner = current;
+        }
     }
-
     Ok(())
 }
 

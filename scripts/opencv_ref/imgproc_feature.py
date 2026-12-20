@@ -2,7 +2,7 @@
 
 Rows: canny, corner_harris, corner_min_eigen_val, corner_eigen_vals_and_vecs,
 pre_corner_detect, good_features_to_track, corner_sub_pix, hough_lines, hough_lines_p,
-hough_circles.
+hough_circles; and getRectSubPix, a private helper of corner_sub_pix.
 
 Every input is defined here by a formula, so tests/parity_imgproc.rs can rebuild it.
 
@@ -274,6 +274,194 @@ def good_features_cases():
     return gf
 
 
+def sub_pix_image():
+    """18x20, u8: flat 40, a 7x8 block of 200, and a ramp, so that no two corners are alike."""
+    y, x = np.mgrid[0:18, 0:20]
+    img = np.full((18, 20), 40, np.int64)
+    img[4:11, 5:13] = 200
+    return (img + y + 2 * x).astype(np.uint8)
+
+
+def corner_sub_pix_cases(sq, sq_f32):
+    """cornerSubPix: refined corners, accepted and rejected arguments.
+
+    The module has no dispatched code (cornersubpix.cpp, samplers.cpp); `dispatched_path_differs`
+    records it. `ipp_differs_by` has the largest difference in pixels that Intel IPP's getRectSubPix
+    makes in each case; IPP is on in cv2 by default.
+    """
+    # Corners near the square corners of `sq`.
+    corners = np.array([[[3.0, 3.0]], [[11.0, 4.0]], [[4.0, 12.0]], [[12.0, 12.0]]], np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
+    cs = {"initial": tolist(corners.reshape(-1, 2))}
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), crit)
+    cs["f32_win2_zero-1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq, corners.copy(), (2, 2), (-1, -1), crit)
+    cs["u8_win2_zero-1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (3, 3), (1, 1), crit)
+    cs["f32_win3_zero1"] = tolist(refined.reshape(-1, 2))
+    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), (cv2.TERM_CRITERIA_MAX_ITER, 1, 0.0))
+    cs["f32_win2_one_iter"] = tolist(refined.reshape(-1, 2))
+    cs["win_too_large_rejected"] = attempt(lambda: cv2.cornerSubPix(sq_f32, corners.copy(), (6, 6), (-1, -1), crit))
+    u8 = sub_pix_image()
+    # An f32 division, so that the sums are not exact.
+    f32 = u8.astype(np.float32) / np.float32(7)
+    count, eps = cv2.TERM_CRITERIA_MAX_ITER, cv2.TERM_CRITERIA_EPS
+    no_zone = (-1, -1)
+
+    def refine(image, points, win=(3, 2), zone=no_zone, criteria=crit):
+        points = np.array(points, np.float32).reshape(-1, 1, 2)
+        return tolist(cv2.cornerSubPix(image, points, win, zone, criteria).reshape(-1, 2))
+
+    points = [
+        (4, 4), (12, 5), (5, 10), (13, 11),  # near the four corners of the block
+        (2, 2), (2, 9), (13.25, 2.5),  # the patch is partly outside the image
+        (3, 16),  # the second new point is outside the image: the first one is the result
+        (1, 2),  # the first new point is outside the image: the start is the result
+        (12, 17),  # leaves the image after moving more than the window: back to the start
+        (0, 0), (9, 17), (19, 8),  # move more than the window: back to the start
+    ]  # fmt: skip
+    cs["points"] = [list(map(float, p)) for p in points]
+    calls = {}
+    for depth, image in (("u8", u8), ("f32", f32)):
+        calls[f"{depth}_win3x2"] = lambda i=image: refine(i, points)
+        calls[f"{depth}_win2x4"] = lambda i=image: refine(i, points, (2, 4))
+        calls[f"{depth}_win1x1"] = lambda i=image: refine(i, points[:7], (1, 1))
+        calls[f"{depth}_largest_win7x6"] = lambda i=image: refine(i, [(9, 8), (4, 4), (13, 11)], (7, 6))
+        for zone in ((0, 0), (1, 1), (2, 1)):
+            calls[f"{depth}_win3x2_zone{zone[0]}x{zone[1]}"] = lambda i=image, z=zone: refine(i, points[:7], zone=z)
+        # The gradient is 0: the determinant too, and the corner does not move.
+        flat = np.full((18, 20), 50, image.dtype)
+        calls[f"{depth}_flat"] = lambda i=flat: refine(i, [(8.25, 7.5), (0, 0)])
+        # Starting points that round to the first or the last column or row, after one iteration.
+        edges = [(-0.5, 3), (19.49, 8), (4, -0.5), (12, 17.49)]
+        calls[f"{depth}_edges_one_iter"] = lambda i=image, e=edges: refine(i, e, criteria=(count, 1, 0.0))
+        for n in (1, 2, 3):
+            # Shows where points[7:10] go: the last valid point, then the same one again.
+            calls[f"{depth}_win3x2_count{n}"] = lambda i=image, n=n: refine(i, points, criteria=(count, n, 0.0))
+    # The gradient is the same everywhere: the determinant is 0.
+    calls["u8_ramp"] = lambda: refine(u8, [(8, 14), (6, 14)])
+    # New points that only rounding puts inside or outside the image: y is -0.44 and the corner
+    # moves there; y is 17.52, of 18 rows, and the corner stays at its start.
+    once = (count, 1, 0.0)
+    calls["u8_next_point_rounded_inside"] = lambda: refine(u8, [(1.25, 1.0)], (2, 4), criteria=once)
+    calls["u8_next_point_rounded_outside"] = lambda: refine(u8, [(15.0, 14.25)], (2, 4), criteria=once)
+    # Very low contrast: the determinants are about 1e-18, above DBL_EPSILON^2 (4.9e-32) and
+    # below DBL_EPSILON, then about 1e-35, below both, where the corners do not move.
+    for power in (20, 34):
+        faint = f32 / np.float32(2.0**power)
+        calls[f"f32_low_contrast_2^-{power}"] = lambda i=faint: refine(i, points[:4])
+    # Four squares around (7.5, 7.5). The first three corners end exactly 2 pixels away in x, in y
+    # and in both, which is not more than the window; the last one 2.25 pixels away.
+    y, x = np.mgrid[0:17, 0:17]
+    cross = np.where((x < 8) ^ (y < 8), 200, 0).astype(np.uint8)
+    exact = [(5.5, 7.5), (7.5, 5.5), (5.5, 5.5), (5.25, 7.5)]
+    calls["u8_moves_of_the_window"] = lambda: refine(cross, exact, (2, 2), criteria=(count, 100, 0.0))
+    # A NaN in the first patch, points[6], or in a later one, points[1]: the last valid point.
+    with_nan = f32.copy()
+    with_nan[0, 9] = np.nan
+    calls["f32_nan"] = lambda: refine(with_nan, points[:7])
+
+    # Criteria, on corners that still move after 100 iterations.
+    slow = [(8.5, 11), (8, 12)]
+    for name, criteria in {
+        "count0": (count, 0, 0.0),  # as 1
+        "count-5": (count, -5, 0.0),  # as 1
+        "count1": (count, 1, 0.0),
+        "count99": (count, 99, 0.0),
+        "count100": (count, 100, 0.0),
+        "count1000": (count, 1000, 0.0),  # as 100
+        "count5_eps100": (count, 5, 100.0),  # the epsilon is not used
+        "eps0.01_count1": (eps, 1, 0.01),  # the count is not used
+        "eps0.0": (eps, 1, 0.0),
+        "eps-1": (eps, 1, -1.0),  # as 0
+        "both_count8_eps0.01": (count + eps, 8, 0.01),
+        "both_count1000_eps-1": (count + eps, 1000, -1.0),
+        "both_count8_eps_nan": (count + eps, 8, float("nan")),  # one iteration
+    }.items():
+        calls[f"slow_{name}"] = lambda c=criteria: refine(f32, slow, (2, 4), criteria=c)
+    # A zero zone as large as the window in one direction, or negative in one, is not used.
+    for zone in ((3, 2), (3, 1), (1, 2), (30, 30), (1, -1), (-1, 1)):
+        calls[f"f32_zone_ignored{zone[0]}x{zone[1]}"] = lambda z=zone: refine(f32, points[:7], zone=z)
+
+    differs = []
+    for name, fn in calls.items():
+        cs[name] = generic(fn)
+        if fn() != cs[name]:
+            differs.append(name)
+    cs["dispatched_path_differs"] = differs
+    cv2.ipp.setUseIPP(True)
+    with_ipp = {name: np.abs(np.array(fn()) - np.array(cs[name])).max() for name, fn in calls.items()}
+    cv2.ipp.setUseIPP(False)
+    cs["ipp_differs_by"] = {name: tolist(d) for name, d in with_ipp.items() if d > 0}
+
+    # Whether cornerSubPix accepts a call, with its error.
+    def check(image, points=((4, 4),), win=(3, 2)):
+        result = attempt(lambda: refine(image, points, win))
+        return result if isinstance(result, str) else "accepted"
+
+    nan, inf = float("nan"), float("inf")
+    cs["inputs"] = {
+        **{
+            str(np.dtype(t)): check(u8.astype(t))
+            for t in (np.uint8, np.int8, np.uint16, np.int16, np.int32, np.float16, np.float32, np.float64)
+        },
+        "u8c3": check(np.dstack([u8] * 3)),
+        "f32c3": check(np.dstack([f32] * 3)),
+        "empty": check(np.zeros((0, 0), np.uint8)),
+        "f64_point_outside": check(u8.astype(np.float64), [(30, 30)]),
+    }
+    cs["windows"] = {
+        f"{w}x{h}": check(u8, win=(w, h)) for w, h in ((7, 6), (8, 6), (7, 7), (0, 2), (2, 0), (-1, 2), (2, -1))
+    }
+    cs["starts_20_columns_18_rows"] = {
+        f"{x},{y}": check(u8, [(x, y)])
+        for x, y in (
+            (-0.5, 4), (-0.51, 4), (19.49, 4), (19.5, 4), (4, -0.5), (4, -0.51), (4, 17.49), (4, 17.5),
+            (nan, 4), (4, nan), (inf, 4), (4, -inf), (1e10, 4), (4, 1e10), (-1e10, 4),
+        )
+    }  # fmt: skip
+    # Half to even: 18.5 is column 18, the last one of 19; 17.5 is row 18, outside the 18 rows.
+    cs["starts_19_columns"] = {f"{x},4": check(u8[:, :19], [(x, 4)]) for x in (18.5, 18.51)}
+    no_points = np.zeros((0, 1, 2), np.float32)
+    cs["no_corners"] = {
+        "f64_0x0_win0": check(np.zeros((0, 0)), no_points, (0, 0)),
+        "u8c3": check(np.dstack([u8] * 3), no_points),
+    }
+    # OpenCV checks each corner when it gets to it: those before are refined already.
+    partial = np.array([[[4, 4]], [[30, 4]], [[12, 5]]], np.float32)
+    error = attempt(lambda: cv2.cornerSubPix(u8, partial, (3, 2), no_zone, crit))
+    cs["bad_second_corner"] = {"error": error, "corners_after": tolist(partial.reshape(-1, 2))}
+    return cs
+
+
+def rect_sub_pix_cases():
+    """getRectSubPix to CV_32F, of asymmetric_u8 (9 rows, 11 columns) and of the same / 7."""
+    u8 = asymmetric_u8()
+    images = {"u8": u8, "f32": u8.astype(np.float32) / np.float32(7)}
+    # name: (patch size, centre); the patch starts at centre - (size - 1) / 2.
+    cases = {
+        "inside": ((3, 2), (4.3, 4.85)),
+        "inside_whole_pixels": ((3, 2), (8.0, 5.5)),  # u8: the column weight is 0.0001, not 0
+        "last_inside": ((3, 2), (8.9, 6.9)),  # columns 7 to 10, rows 6 to 8
+        "last_column": ((3, 2), (9.0, 6.9)),  # a whole column 8: the other code path for u8
+        "left": ((3, 2), (0.3, 3.85)),
+        "right": ((3, 2), (9.6, 6.2)),
+        "top": ((3, 2), (4.4, 0.2)),
+        "bottom": ((3, 2), (8.3, 7.9)),
+        "top_left": ((3, 2), (-0.5, -0.5)),
+        "bottom_right": ((3, 2), (10.45, 8.4)),
+        "outside_left": ((3, 2), (-7.6, 4.3)),
+        "outside_bottom_right": ((3, 2), (15.2, 12.7)),
+        "wider_than_the_image": ((13, 2), (5.3, 4.2)),
+        "taller_than_the_image": ((3, 11), (8.3, 4.2)),
+    }
+    out = {}
+    for name, (size, centre) in cases.items():
+        for depth, image in images.items():
+            out[f"{depth}_{name}"] = tolist(generic(lambda: cv2.getRectSubPix(image, size, centre, patchType=cv2.CV_32F)))
+    return out
+
+
 def main() -> None:
     results = {}
 
@@ -314,20 +502,9 @@ def main() -> None:
     # --- goodFeaturesToTrack
     results["good_features_to_track"] = good_features_cases()
 
-    # --- cornerSubPix (corners near the square corners of `sq`)
-    corners = np.array([[[3.0, 3.0]], [[11.0, 4.0]], [[4.0, 12.0]], [[12.0, 12.0]]], np.float32)
-    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
-    cs = {"initial": tolist(corners.reshape(-1, 2))}
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), crit)
-    cs["f32_win2_zero-1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq, corners.copy(), (2, 2), (-1, -1), crit)
-    cs["u8_win2_zero-1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (3, 3), (1, 1), crit)
-    cs["f32_win3_zero1"] = tolist(refined.reshape(-1, 2))
-    refined = cv2.cornerSubPix(sq_f32, corners.copy(), (2, 2), (-1, -1), (cv2.TERM_CRITERIA_MAX_ITER, 1, 0.0))
-    cs["f32_win2_one_iter"] = tolist(refined.reshape(-1, 2))
-    cs["win_too_large_rejected"] = attempt(lambda: cv2.cornerSubPix(sq_f32, corners.copy(), (6, 6), (-1, -1), crit))
-    results["corner_sub_pix"] = cs
+    # --- cornerSubPix and the getRectSubPix patches it takes
+    results["corner_sub_pix"] = corner_sub_pix_cases(sq, sq_f32)
+    results["get_rect_sub_pix"] = rect_sub_pix_cases()
 
     # --- HoughLines (a horizontal and a vertical line, plus a diagonal)
     lines_img = np.zeros((20, 20), np.uint8)

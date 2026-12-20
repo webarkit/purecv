@@ -4717,10 +4717,68 @@ fn good_features_to_track_rejects_what_opencv_rejects() {
     }
 }
 
+/// `sub_pix_image` of imgproc_feature.py: 18x20, flat 40, a 7x8 block of 200, and a ramp.
+fn sub_pix_u8() -> Matrix<u8> {
+    let data = (0..18 * 20).map(|i| {
+        let (y, x) = (i / 20, i % 20);
+        let block = (4..11).contains(&y) && (5..13).contains(&x);
+        (if block { 200 } else { 40 } + y + 2 * x) as u8
+    });
+    Matrix::from_vec(18, 20, 1, data.collect())
+}
+
+/// `sub_pix_u8() / 7` in f32, whose sums are not exact.
+fn sub_pix_f32() -> Matrix<f32> {
+    let img = to_f32(&sub_pix_u8());
+    Matrix::from_vec(18, 20, 1, img.data.iter().map(|v| v / 7.0).collect())
+}
+
+/// `points` of imgproc_feature.py, which says what each one shows.
+const SUB_PIX_POINTS: [(f32, f32); 13] = [
+    (4.0, 4.0),
+    (12.0, 5.0),
+    (5.0, 10.0),
+    (13.0, 11.0),
+    (2.0, 2.0),
+    (2.0, 9.0),
+    (13.25, 2.5),
+    (3.0, 16.0),
+    (1.0, 2.0),
+    (12.0, 17.0),
+    (0.0, 0.0),
+    (9.0, 17.0),
+    (19.0, 8.0),
+];
+
+const NO_ZONE: (i32, i32) = (-1, -1);
+
+/// The criteria of most cases: at most 40 iterations, 0.001 pixels.
+fn sub_pix_criteria() -> TermCriteria {
+    TermCriteria::new(TermType::Both, 40, 0.001)
+}
+
+/// `corner_sub_pix` on a copy of the points.
+fn refine<T>(
+    img: &Matrix<T>,
+    points: &[(f32, f32)],
+    win: (i32, i32),
+    zone: (i32, i32),
+    criteria: TermCriteria,
+) -> Result<Vec<(f32, f32)>, PureCvError>
+where
+    T: Default + Clone + Copy + Send + Sync + 'static,
+    T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+{
+    let mut corners: Vec<_> = points.iter().map(|p| Point2f::new(p.0, p.1)).collect();
+    let (win, zone) = (Size2i::new(win.0, win.1), Size2i::new(zone.0, zone.1));
+    corner_sub_pix(img, &mut corners, win, zone, criteria)?;
+    Ok(corners.iter().map(|p| (p.x, p.y)).collect())
+}
+
 /// OpenCV weights the window with a Gaussian, takes central differences of a sub-pixel patch
-/// (`getRectSubPix`) and resets corners that move more than the window.
+/// (`getRectSubPix`) and resets corners that move more than the window. All the corners of these
+/// tests are compared exactly.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #245"]
 fn corner_sub_pix_matches_opencv() {
     let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
     let mut corners = vec![
@@ -4739,7 +4797,266 @@ fn corner_sub_pix_matches_opencv() {
     )
     .unwrap();
     let flat: Vec<f32> = corners.iter().flat_map(|p| [p.x, p.y]).collect();
-    assert_close(&flat, &OCV_CORNER_SUB_PIX_F32_WIN2_ZERO_1, 1e-4, "refined");
+    assert_eq!(flat, OCV_CORNER_SUB_PIX_F32_WIN2_ZERO_1, "refined");
+}
+
+/// The same square: a zero zone, and one iteration.
+#[test]
+fn corner_sub_pix_of_a_square_matches_opencv() {
+    use ocv_corner_sub_pix::*;
+    let sq = to_f32(&square_u8(16, 20, 220, 4, 12));
+    let points = [(3.0, 3.0), (11.0, 4.0), (4.0, 12.0), (12.0, 12.0)];
+    let got = refine(&sq, &points, (3, 3), (1, 1), sub_pix_criteria()).unwrap();
+    assert_eq!(got, F32_WIN3_ZERO1, "zero zone");
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let got = refine(&sq, &points, (2, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, F32_WIN2_ONE_ITER, "one iteration");
+}
+
+/// Several windows, up to the largest one the image accepts. Some patches are partly outside the
+/// image. A corner whose next point is outside the image keeps the last one inside, (3, 16), and
+/// one that moves more than the window goes back to its start, from (12, 17) on: one, two and
+/// three iterations show both.
+#[test]
+fn corner_sub_pix_windows_and_borders_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let check = |what: &str, points: &[(f32, f32)], win, criteria, u8_want, f32_want| {
+        let got = refine(&u8s, points, win, NO_ZONE, criteria).unwrap();
+        assert_eq!(got, u8_want, "u8 {what}");
+        let got = refine(&f32s, points, win, NO_ZONE, criteria).unwrap();
+        assert_eq!(got, f32_want, "f32 {what}");
+    };
+    let (all, crit) = (&SUB_PIX_POINTS[..], sub_pix_criteria());
+    check("3x2", all, (3, 2), crit, U8_WIN3X2, F32_WIN3X2);
+    check("2x4", all, (2, 4), crit, U8_WIN2X4, F32_WIN2X4);
+    check("1x1", &all[..7], (1, 1), crit, U8_WIN1X1, F32_WIN1X1);
+    let points = [(9.0, 8.0), (4.0, 4.0), (13.0, 11.0)];
+    let (u8_want, f32_want) = (U8_LARGEST_WIN7X6, F32_LARGEST_WIN7X6);
+    check("7x6", &points, (7, 6), crit, u8_want, f32_want);
+
+    let count = |n| TermCriteria::new(TermType::Count, n, 0.0);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT1, F32_WIN3X2_COUNT1);
+    check("1 iteration", all, (3, 2), count(1), u8_want, f32_want);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT2, F32_WIN3X2_COUNT2);
+    check("2 iterations", all, (3, 2), count(2), u8_want, f32_want);
+    let (u8_want, f32_want) = (U8_WIN3X2_COUNT3, F32_WIN3X2_COUNT3);
+    check("3 iterations", all, (3, 2), count(3), u8_want, f32_want);
+}
+
+/// Where the gradient is 0, or the same in the whole window, the determinant is 0 and the corner
+/// does not move ("u8_flat", "f32_flat" and "u8_ramp" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_does_not_move_on_flat_areas_like_opencv() {
+    let points = [(8.25, 7.5), (0.0, 0.0)];
+    let flat = Matrix::from_vec(18, 20, 1, vec![50u8; 360]);
+    let got = refine(&flat, &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "flat u8");
+    let got = refine(&to_f32(&flat), &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "flat f32");
+    let points = [(8.0, 14.0), (6.0, 14.0)];
+    let got = refine(&sub_pix_u8(), &points, (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), points, "ramp");
+}
+
+/// A zero zone is used only if it is not negative and smaller than the window in both directions.
+#[test]
+fn corner_sub_pix_zero_zones_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let points = &SUB_PIX_POINTS[..7];
+    for (zone, u8_want, f32_want) in [
+        ((0, 0), U8_WIN3X2_ZONE0X0, F32_WIN3X2_ZONE0X0),
+        ((1, 1), U8_WIN3X2_ZONE1X1, F32_WIN3X2_ZONE1X1),
+        ((2, 1), U8_WIN3X2_ZONE2X1, F32_WIN3X2_ZONE2X1),
+    ] {
+        let got = refine(&u8s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, u8_want, "u8 {zone:?}");
+        let got = refine(&f32s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, f32_want, "f32 {zone:?}");
+    }
+    // "f32_zone_ignored*": the corners of the window without a zone.
+    for zone in [(3, 2), (3, 1), (1, 2), (30, 30), (1, -1), (-1, 1)] {
+        let got = refine(&f32s, points, (3, 2), zone, sub_pix_criteria()).unwrap();
+        assert_eq!(got, F32_WIN3X2[..7], "ignored {zone:?}");
+    }
+}
+
+/// The count is 1 to 100, and 100 without one; the epsilon is at least 0, and 0 without one
+/// ("slow_*" in imgproc_feature.py, corners that still move after 100 iterations).
+#[test]
+fn corner_sub_pix_criteria_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    use TermType::{Both, Count, Eps};
+    let img = sub_pix_f32();
+    for (kind, count, epsilon, want) in [
+        (Count, 0, 0.0, SLOW_COUNT1),
+        (Count, -5, 0.0, SLOW_COUNT1),
+        (Count, 1, 0.0, SLOW_COUNT1),
+        (Count, 99, 0.0, SLOW_COUNT99),
+        (Count, 100, 0.0, SLOW_COUNT100),
+        (Count, 1000, 0.0, SLOW_COUNT100),
+        (Count, 5, 100.0, SLOW_COUNT5_EPS100),
+        (Eps, 1, 0.01, SLOW_EPS0_01_COUNT1),
+        (Eps, 1, 0.0, SLOW_COUNT100),
+        (Eps, 1, -1.0, SLOW_COUNT100),
+        (Both, 8, 0.01, SLOW_EPS0_01_COUNT1),
+        (Both, 1000, -1.0, SLOW_COUNT100),
+        (Both, 8, f64::NAN, SLOW_COUNT1),
+    ] {
+        let criteria = TermCriteria::new(kind, count, epsilon);
+        let got = refine(&img, &[(8.5, 11.0), (8.0, 12.0)], (2, 4), NO_ZONE, criteria);
+        assert_eq!(got.unwrap(), want, "{criteria:?}");
+    }
+}
+
+/// OpenCV rounds the starting point to integers, half to even, before it checks that the point is
+/// in the image: -0.5 is column 0, and 18.5 is column 18 ("edges_one_iter" and "starts_*" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_starting_points_match_opencv() {
+    use ocv_corner_sub_pix::*;
+    let (u8s, f32s) = (sub_pix_u8(), sub_pix_f32());
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let points = [(-0.5, 3.0), (19.49, 8.0), (4.0, -0.5), (12.0, 17.49)];
+    let got = refine(&u8s, &points, (3, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_EDGES_ONE_ITER, "u8");
+    let got = refine(&f32s, &points, (3, 2), NO_ZONE, once).unwrap();
+    assert_eq!(got, F32_EDGES_ONE_ITER, "f32");
+
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    for point in [
+        (-0.51, 4.0),
+        (19.5, 4.0),
+        (4.0, -0.51),
+        (4.0, 17.5),
+        (nan, 4.0),
+        (4.0, nan),
+        (inf, 4.0),
+        (4.0, -inf),
+        (1e10, 4.0),
+        (4.0, 1e10),
+        (-1e10, 4.0),
+    ] {
+        let got = refine(&u8s, &[point], (3, 2), NO_ZONE, sub_pix_criteria());
+        assert!(
+            matches!(got, Err(PureCvError::InvalidInput(_))),
+            "{point:?}"
+        );
+    }
+    let data = (0..18).flat_map(|y| u8s.data[y * 20..y * 20 + 19].to_vec());
+    let narrow = Matrix::from_vec(18, 19, 1, data.collect());
+    let start = |x| refine(&narrow, &[(x, 4.0)], (3, 2), NO_ZONE, sub_pix_criteria());
+    assert!(start(18.5).is_ok(), "18.5 of 19 columns");
+    assert!(start(18.51).is_err(), "18.51 of 19 columns");
+}
+
+/// The new point inside the loop is rounded like the starting one: y = -0.44 is in the image, and
+/// y = 17.52 is not in its 18 rows ("u8_next_point_rounded_*" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_rounds_the_next_point_like_opencv() {
+    use ocv_corner_sub_pix::*;
+    let once = TermCriteria::new(TermType::Count, 1, 0.0);
+    let got = refine(&sub_pix_u8(), &[(1.25, 1.0)], (2, 4), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_NEXT_POINT_ROUNDED_INSIDE, "inside");
+    let got = refine(&sub_pix_u8(), &[(15.0, 14.25)], (2, 4), NO_ZONE, once).unwrap();
+    assert_eq!(got, U8_NEXT_POINT_ROUNDED_OUTSIDE, "outside");
+}
+
+/// The determinant is compared with `f64::EPSILON` squared. It is about 1e-18 in the first image,
+/// where the corners move, and about 1e-35 in the second one, where they do not.
+#[test]
+fn corner_sub_pix_low_contrast_matches_opencv() {
+    use ocv_corner_sub_pix::*;
+    for (power, want) in [(20, F32_LOW_CONTRAST_2_20), (34, F32_LOW_CONTRAST_2_34)] {
+        let mut img = sub_pix_f32();
+        img.data.iter_mut().for_each(|v| *v /= 2f32.powi(power));
+        let points = &SUB_PIX_POINTS[..4];
+        let got = refine(&img, points, (3, 2), NO_ZONE, sub_pix_criteria()).unwrap();
+        assert_eq!(got, want, "2^-{power}");
+    }
+}
+
+/// A move of exactly the window, 2 pixels in x, in y or in both, is kept; one of 2.25 is not
+/// ("u8_moves_of_the_window" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_keeps_a_move_of_the_window_like_opencv() {
+    let data = (0..17 * 17).map(|i| {
+        if (i / 17 < 8) ^ (i % 17 < 8) {
+            200u8
+        } else {
+            0
+        }
+    });
+    let img = Matrix::from_vec(17, 17, 1, data.collect());
+    let points = [(5.5, 7.5), (7.5, 5.5), (5.5, 5.5), (5.25, 7.5)];
+    let criteria = TermCriteria::new(TermType::Count, 100, 0.0);
+    let got = refine(&img, &points, (2, 2), NO_ZONE, criteria).unwrap();
+    assert_eq!(got, ocv_corner_sub_pix::U8_MOVES_OF_THE_WINDOW);
+}
+
+/// A patch with a NaN ends the loop: the last valid point is the result ("f32_nan" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_with_nan_pixel_matches_opencv() {
+    let mut img = sub_pix_f32();
+    img.set(0, 9, 0, f32::NAN);
+    let points = &SUB_PIX_POINTS[..7];
+    let got = refine(&img, points, (3, 2), NO_ZONE, sub_pix_criteria()).unwrap();
+    assert_eq!(got, ocv_corner_sub_pix::F32_NAN);
+}
+
+/// "inputs" and "windows" in imgproc_feature.py. The depths are the ones getRectSubPix rejects,
+/// with -210; the other errors are -215.
+#[test]
+fn corner_sub_pix_rejects_what_opencv_rejects() {
+    fn rejected<T>(img: &Matrix<T>, win: (i32, i32)) -> bool
+    where
+        T: Default + Clone + Copy + Send + Sync + 'static,
+        T: num_traits::ToPrimitive + num_traits::FromPrimitive + num_traits::NumCast,
+    {
+        let got = refine(img, &[(4.0, 4.0)], win, NO_ZONE, sub_pix_criteria());
+        matches!(got, Err(PureCvError::InvalidInput(_)))
+    }
+    let (img, win) = (sub_pix_u8(), (3, 2));
+    assert!(!rejected(&img, win), "u8");
+    assert!(!rejected(&sub_pix_f32(), win), "f32");
+    assert!(rejected(&img.convert_to::<i8>().unwrap(), win), "i8");
+    assert!(rejected(&img.convert_to::<u16>().unwrap(), win), "u16");
+    assert!(rejected(&img.convert_to::<i16>().unwrap(), win), "i16");
+    assert!(rejected(&img.convert_to::<i32>().unwrap(), win), "i32");
+    assert!(rejected(&img.convert_to::<f64>().unwrap(), win), "f64");
+    assert!(rejected(&Matrix::<u8>::new(18, 20, 3), win), "u8, 3 ch");
+    assert!(rejected(&Matrix::<f32>::new(18, 20, 3), win), "f32, 3 ch");
+    assert!(rejected(&Matrix::<u8>::new(0, 0, 1), win), "empty");
+    assert!(!rejected(&img, (7, 6)), "window 7x6");
+    for win in [(8, 6), (7, 7), (0, 2), (2, 0), (-1, 2), (2, -1)] {
+        assert!(rejected(&img, win), "window {win:?}");
+    }
+}
+
+/// An error leaves every corner as it was. OpenCV raises the error when it gets to the bad
+/// corner, with the ones before it refined already ("bad_second_corner" in imgproc_feature.py).
+#[test]
+fn corner_sub_pix_error_leaves_every_corner_unchanged() {
+    let start = [(4.0, 4.0), (30.0, 4.0), (12.0, 5.0)].map(|(x, y)| Point2f::new(x, y));
+    let mut corners = start;
+    let (win, zone) = (Size2i::new(3, 2), Size2i::new(-1, -1));
+    let got = corner_sub_pix(&sub_pix_u8(), &mut corners, win, zone, sub_pix_criteria());
+    assert!(matches!(got, Err(PureCvError::InvalidInput(_))));
+    assert_eq!(corners, start);
+}
+
+/// Without corners OpenCV returns before it looks at the other arguments ("no_corners" in
+/// imgproc_feature.py).
+#[test]
+fn corner_sub_pix_without_corners_accepts_any_image_like_opencv() {
+    let empty = Matrix::<f64>::new(0, 0, 1);
+    let got = refine(&empty, &[], (0, 0), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), [], "f64 0x0, window 0x0");
+    let colour = Matrix::<u8>::new(18, 20, 3);
+    let got = refine(&colour, &[], (3, 2), NO_ZONE, sub_pix_criteria());
+    assert_eq!(got.unwrap(), [], "3 channels");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5891,6 +6208,81 @@ mod ocv_good_features {
     pub const TILES_U8_MAX0_D2_5: &[(f32, f32, f32)] = &[(40.0, 32.0, 0.13123158), (36.0, 32.0, 0.13123158), (32.0, 32.0, 0.13123158), (28.0, 32.0, 0.13123158), (24.0, 32.0, 0.13123158), (20.0, 32.0, 0.13123158), (16.0, 32.0, 0.13123158), (12.0, 32.0, 0.13123158), (8.0, 32.0, 0.13123158), (4.0, 32.0, 0.13123158), (40.0, 28.0, 0.13123158), (36.0, 28.0, 0.13123158), (32.0, 28.0, 0.13123158), (28.0, 28.0, 0.13123158), (24.0, 28.0, 0.13123158), (20.0, 28.0, 0.13123158), (16.0, 28.0, 0.13123158), (12.0, 28.0, 0.13123158), (8.0, 28.0, 0.13123158), (4.0, 28.0, 0.13123158), (40.0, 24.0, 0.13123158), (36.0, 24.0, 0.13123158), (32.0, 24.0, 0.13123158), (28.0, 24.0, 0.13123158), (24.0, 24.0, 0.13123158), (20.0, 24.0, 0.13123158), (16.0, 24.0, 0.13123158), (12.0, 24.0, 0.13123158), (8.0, 24.0, 0.13123158), (4.0, 24.0, 0.13123158), (40.0, 20.0, 0.13123158), (36.0, 20.0, 0.13123158), (32.0, 20.0, 0.13123158), (28.0, 20.0, 0.13123158), (24.0, 20.0, 0.13123158), (20.0, 20.0, 0.13123158), (16.0, 20.0, 0.13123158), (12.0, 20.0, 0.13123158), (8.0, 20.0, 0.13123158), (4.0, 20.0, 0.13123158), (40.0, 16.0, 0.13123158), (36.0, 16.0, 0.13123158), (32.0, 16.0, 0.13123158), (28.0, 16.0, 0.13123158), (24.0, 16.0, 0.13123158), (20.0, 16.0, 0.13123158), (16.0, 16.0, 0.13123158), (12.0, 16.0, 0.13123158), (8.0, 16.0, 0.13123158), (4.0, 16.0, 0.13123158), (40.0, 12.0, 0.13123158), (36.0, 12.0, 0.13123158), (32.0, 12.0, 0.13123158), (28.0, 12.0, 0.13123158), (24.0, 12.0, 0.13123158), (20.0, 12.0, 0.13123158), (16.0, 12.0, 0.13123158), (12.0, 12.0, 0.13123158), (8.0, 12.0, 0.13123158), (4.0, 12.0, 0.13123158), (40.0, 8.0, 0.13123158), (36.0, 8.0, 0.13123158), (32.0, 8.0, 0.13123158), (28.0, 8.0, 0.13123158), (24.0, 8.0, 0.13123158), (20.0, 8.0, 0.13123158), (16.0, 8.0, 0.13123158), (12.0, 8.0, 0.13123158), (8.0, 8.0, 0.13123158), (4.0, 8.0, 0.13123158), (40.0, 4.0, 0.13123158), (36.0, 4.0, 0.13123158), (32.0, 4.0, 0.13123158), (28.0, 4.0, 0.13123158), (24.0, 4.0, 0.13123158), (20.0, 4.0, 0.13123158), (16.0, 4.0, 0.13123158), (12.0, 4.0, 0.13123158), (8.0, 4.0, 0.13123158), (4.0, 4.0, 0.13123158), (38.0, 34.0, 0.08748773), (34.0, 34.0, 0.08748773), (30.0, 34.0, 0.08748773), (26.0, 34.0, 0.08748773), (22.0, 34.0, 0.08748773), (18.0, 34.0, 0.08748773), (14.0, 34.0, 0.08748773), (10.0, 34.0, 0.08748773), (6.0, 34.0, 0.08748773), (2.0, 34.0, 0.08748773)];
     #[rustfmt::skip]
     pub const TILES_U8_MAX15_D6_5: &[(f32, f32, f32)] = &[(40.0, 32.0, 0.13123158), (32.0, 32.0, 0.13123158), (24.0, 32.0, 0.13123158), (16.0, 32.0, 0.13123158), (8.0, 32.0, 0.13123158), (3.0, 27.0, 0.13123158), (40.0, 24.0, 0.13123158), (32.0, 24.0, 0.13123158), (24.0, 24.0, 0.13123158), (16.0, 24.0, 0.13123158), (8.0, 20.0, 0.13123158), (40.0, 16.0, 0.13123158), (32.0, 16.0, 0.13123158), (24.0, 16.0, 0.13123158), (16.0, 16.0, 0.13123158)];
+}
+
+/// Corners, `(x, y)`, refined by cornerSubPix (`imgproc_feature.py`, "corner_sub_pix").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_corner_sub_pix {
+    #[rustfmt::skip]
+    pub const F32_WIN3_ZERO1: &[(f32, f32)] = &[(3.4999137, 3.4999137), (11.499913, 3.5000863), (3.5000863, 11.500087), (11.500087, 11.500087)];
+    #[rustfmt::skip]
+    pub const F32_WIN2_ONE_ITER: &[(f32, f32)] = &[(3.5666766, 3.5666766), (11.346961, 3.6530392), (3.7579787, 11.512815), (11.433323, 11.433323)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.570961, 10.351115), (12.373293, 10.454198), (4.6028666, 3.6289575), (4.57095, 10.351094), (12.337775, 3.5317183), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN2X4: &[(f32, f32)] = &[(4.585602, 3.633441), (12.386772, 3.572829), (4.527472, 10.332178), (12.451129, 10.396738), (2.0, 2.0), (2.0, 9.0), (12.386726, 3.5725923), (3.0, 16.0), (1.6709046, 2.5437412), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN1X1: &[(f32, f32)] = &[(4.6014433, 3.7426093), (12.0, 5.0), (4.512354, 10.095736), (12.239719, 10.419208), (2.0, 2.0), (2.0, 9.0), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const U8_LARGEST_WIN7X6: &[(f32, f32)] = &[(7.28753, 6.3723645), (4.0522346, 6.6762624), (7.2874856, 6.372607)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE0X0: &[(f32, f32)] = &[(4.6030526, 3.6290221), (12.337517, 3.5318112), (4.5713563, 10.35107), (12.373066, 10.454111), (4.6025796, 3.6289058), (4.570889, 10.351188), (12.337845, 3.531655)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE1X1: &[(f32, f32)] = &[(4.5213823, 3.565787), (12.4761305, 3.4340503), (4.470918, 10.4309225), (12.532365, 10.569462), (4.5215755, 3.5657084), (4.470891, 10.430907), (12.476412, 3.4339802)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_ZONE2X1: &[(f32, f32)] = &[(4.523407, 3.5832646), (12.474111, 3.4160612), (4.473044, 10.4125595), (12.530008, 10.588329), (4.523578, 3.5831873), (4.4729266, 10.412533), (12.474159, 3.4160469)];
+    #[rustfmt::skip]
+    pub const U8_EDGES_ONE_ITER: &[(f32, f32)] = &[(1.5775176, 2.6036134), (17.418081, 8.398196), (3.906496, 1.1104625), (12.094173, 15.884508)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT1: &[(f32, f32)] = &[(4.5415573, 3.7075667), (12.41256, 3.7348309), (4.5863886, 10.315801), (12.36778, 10.512508), (4.4985805, 3.4626374), (4.327088, 9.813669), (12.324272, 3.3966026), (3.7278323, 14.168541), (1.0, 2.0), (12.100264, 15.679178), (1.5324109, 0.8867857), (9.100264, 15.679178), (17.27678, 8.358422)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT2: &[(f32, f32)] = &[(4.616201, 3.6228688), (12.334547, 3.5272765), (4.5678406, 10.352717), (12.3712435, 10.448831), (4.6233087, 3.6389096), (4.5689054, 10.196732), (12.332685, 3.541056), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_WIN3X2_COUNT3: &[(f32, f32)] = &[(4.6000867, 3.6299706), (12.338109, 3.5321076), (4.571776, 10.35112), (12.3739605, 10.454662), (4.59891, 3.6290882), (4.567587, 10.349115), (12.339137, 3.531019), (3.7278323, 14.168541), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.5709605, 10.351115), (12.373293, 10.454198), (4.602867, 3.6289575), (4.57095, 10.351094), (12.337775, 3.5317183), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN2X4: &[(f32, f32)] = &[(4.585602, 3.633441), (12.386772, 3.572829), (4.527472, 10.332179), (12.451129, 10.396739), (2.0, 2.0), (2.0, 9.0), (12.386726, 3.5725923), (3.0, 16.0), (1.6709046, 2.5437415), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN1X1: &[(f32, f32)] = &[(4.601444, 3.7426088), (12.0, 5.0), (4.512354, 10.095736), (12.239721, 10.419207), (2.0, 2.0), (2.0, 9.0), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const F32_LARGEST_WIN7X6: &[(f32, f32)] = &[(7.28753, 6.3723645), (4.0522346, 6.676263), (7.2874856, 6.3726077)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE0X0: &[(f32, f32)] = &[(4.6030526, 3.6290221), (12.337517, 3.5318115), (4.5713563, 10.35107), (12.373066, 10.454111), (4.6025796, 3.6289058), (4.570889, 10.351188), (12.337845, 3.531655)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE1X1: &[(f32, f32)] = &[(4.5213823, 3.565787), (12.4761305, 3.4340503), (4.470918, 10.4309225), (12.532366, 10.569462), (4.5215755, 3.5657084), (4.4708905, 10.430907), (12.476412, 3.4339805)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_ZONE2X1: &[(f32, f32)] = &[(4.523407, 3.5832644), (12.474111, 3.4160612), (4.473044, 10.4125595), (12.530008, 10.58833), (4.5235786, 3.5831878), (4.4729266, 10.412534), (12.474159, 3.4160466)];
+    #[rustfmt::skip]
+    pub const F32_EDGES_ONE_ITER: &[(f32, f32)] = &[(1.5775173, 2.6036136), (17.418081, 8.398195), (3.9064953, 1.110465), (12.094174, 15.884506)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT1: &[(f32, f32)] = &[(4.5415983, 3.7075841), (12.412611, 3.7348168), (4.586432, 10.315791), (12.367839, 10.512515), (4.4985805, 3.4626374), (4.327088, 9.813669), (12.324272, 3.3966026), (3.7278373, 14.1685295), (1.0, 2.0), (12.1002655, 15.679175), (1.5324116, 0.88678545), (9.100263, 15.679179), (17.276781, 8.35842)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT2: &[(f32, f32)] = &[(4.6161914, 3.622871), (12.334534, 3.5272741), (4.567832, 10.352716), (12.371231, 10.448831), (4.6233087, 3.6389096), (4.5689054, 10.196732), (12.3326845, 3.541056), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const F32_WIN3X2_COUNT3: &[(f32, f32)] = &[(4.600089, 3.6299698), (12.338111, 3.532108), (4.571778, 10.35112), (12.373963, 10.454662), (4.5989103, 3.6290882), (4.567587, 10.349115), (12.339137, 3.531019), (3.7278373, 14.1685295), (1.0, 2.0), (12.0, 17.0), (0.0, 0.0), (9.0, 17.0), (19.0, 8.0)];
+    #[rustfmt::skip]
+    pub const U8_NEXT_POINT_ROUNDED_INSIDE: &[(f32, f32)] = &[(3.2473493, -0.44316426)];
+    #[rustfmt::skip]
+    pub const U8_NEXT_POINT_ROUNDED_OUTSIDE: &[(f32, f32)] = &[(15.0, 14.25)];
+    #[rustfmt::skip]
+    pub const F32_LOW_CONTRAST_2_20: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.337652, 3.5316834), (4.5709605, 10.351115), (12.373293, 10.454198)];
+    #[rustfmt::skip]
+    pub const F32_LOW_CONTRAST_2_34: &[(f32, f32)] = &[(4.0, 4.0), (12.0, 5.0), (5.0, 10.0), (13.0, 11.0)];
+    #[rustfmt::skip]
+    pub const U8_MOVES_OF_THE_WINDOW: &[(f32, f32)] = &[(7.5, 7.5), (7.5, 7.5), (7.5, 7.5), (5.25, 7.5)];
+    #[rustfmt::skip]
+    pub const F32_NAN: &[(f32, f32)] = &[(4.6027126, 3.6290064), (12.412611, 3.7348168), (4.5709605, 10.351115), (12.373293, 10.454198), (4.602867, 3.6289575), (4.57095, 10.351094), (13.25, 2.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT1: &[(f32, f32)] = &[(8.845246, 10.524361), (8.98595, 10.571699)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT99: &[(f32, f32)] = &[(8.75666, 10.5), (8.732839, 10.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT100: &[(f32, f32)] = &[(8.756656, 10.5), (8.7328415, 10.5)];
+    #[rustfmt::skip]
+    pub const SLOW_COUNT5_EPS100: &[(f32, f32)] = &[(8.760705, 10.50111), (8.74428, 10.503143)];
+    #[rustfmt::skip]
+    pub const SLOW_EPS0_01_COUNT1: &[(f32, f32)] = &[(8.754778, 10.499486), (8.735277, 10.500673)];
 }
 
 mod ocv_reference_image {
