@@ -273,6 +273,7 @@ fn cv_floor(value: f64) -> i32 {
 /// aperture 7 are divided by 16: the part both of OpenCV's `Canny` overloads share. Swaps,
 /// squares (L2) and floors the thresholds, then runs `parallelCanny` (magnitude, non-maximum
 /// suppression), the hysteresis and `finalPass`, and returns 255 on edges, 0 elsewhere.
+/// Derivatives without rows or columns give an empty output, as in OpenCV.
 ///
 /// OpenCV runs bands of rows in parallel and then a serial hysteresis from the edges of the
 /// bands. The map of each pixel (0 may be an edge, 1 is not, 2 is) does not depend on the
@@ -297,6 +298,11 @@ pub(crate) fn canny_16s(
         return Err(PureCvError::InvalidInput(
             "Canny needs dx and dy of rows * cols values each".into(),
         ));
+    }
+    // OpenCV returns an empty map for derivatives without rows or columns
+    // (imgproc_feature.py, "canny", "dx_dy_5x0" and "dx_dy_0x5").
+    if dx.is_empty() {
+        return Ok(Vec::new());
     }
     let (mut low_thresh, mut high_thresh) = if low_thresh > high_thresh {
         (high_thresh, low_thresh)

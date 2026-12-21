@@ -311,6 +311,20 @@ mod imgproc_tests {
         ));
     }
 
+    /// `Canny(dx, dy, ...)` of derivatives without columns or rows is an empty output in
+    /// OpenCV, not an error (`imgproc_feature.py`, "canny", "dx_dy_5x0" and "dx_dy_0x5").
+    #[test]
+    fn test_canny_16s_of_an_empty_size_is_empty() {
+        use crate::imgproc::edge::canny_16s;
+        for (rows, cols) in [(5, 0), (0, 5), (0, 0)] {
+            assert_eq!(
+                canny_16s(&[], &[], rows, cols, 50.0, 150.0, false).unwrap(),
+                Vec::<u8>::new(),
+                "{rows}x{cols}"
+            );
+        }
+    }
+
     #[test]
     fn test_cvt_color() {
         let mut data = vec![0u8; 12];

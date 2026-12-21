@@ -161,6 +161,10 @@ def canny_cases(sq, sq_f32, mixed, img8):
         "empty_0x0": lambda: cv2.Canny(np.zeros((0, 0), np.uint8), 50, 150),
         "empty_0x5": lambda: cv2.Canny(np.zeros((0, 5), np.uint8), 50, 150),
         "empty_5x0": lambda: cv2.Canny(np.zeros((5, 0), np.uint8), 50, 150),
+        # Canny(dx, dy, ...), the overload HoughCircles calls, with derivatives without columns
+        # or rows: an empty output (None), no error.
+        "dx_dy_5x0": lambda: cv2.Canny(np.zeros((5, 0), np.int16), np.zeros((5, 0), np.int16), 50, 150),
+        "dx_dy_0x5": lambda: cv2.Canny(np.zeros((0, 5), np.int16), np.zeros((0, 5), np.int16), 50, 150),
         "one_pixel": lambda: cv2.Canny(np.full((1, 1), 200, np.uint8), 50, 150),
         "one_row_step": lambda: cv2.Canny(np.array([[0] * 6 + [200] * 6], np.uint8), 50, 150),
         "one_column_step": lambda: cv2.Canny(np.array([[0] * 5 + [200] * 4], np.uint8).T.copy(), 50, 150),
@@ -612,6 +616,156 @@ def rect_sub_pix_cases():
     return out
 
 
+def circles_rings_u8():
+    """90x120: rings 2 px wide, |dist - r| < 1, around (30, 30) r 12, (85, 35) r 20, (40, 68)
+    r 15, and a pair closer than minDist: (95, 72) r 9 and (99, 70) r 13."""
+    y, x = np.mgrid[0:90, 0:120].astype(np.float64)
+    img = np.zeros((90, 120), np.uint8)
+    for cx, cy, r in [(30, 30, 12), (85, 35, 20), (40, 68, 15), (95, 72, 9), (99, 70, 13)]:
+        img[np.abs(np.sqrt((x - cx) ** 2 + (y - cy) ** 2) - r) < 1.0] = 255
+    return img
+
+
+def circles_disc_u8():
+    """64x64: a filled disc, 200 where dist((x, y), (32, 30)) <= 14, 30 elsewhere."""
+    y, x = np.mgrid[0:64, 0:64].astype(np.float64)
+    return np.where(np.sqrt((x - 32) ** 2 + (y - 30) ** 2) <= 14, 200, 30).astype(np.uint8)
+
+
+def circles_noisy_u8():
+    """70x96: noise 90 + (37x + 91y + 13xy) % 31, plus 80 where dist((x, y), (50, 33)) <= 18."""
+    y, x = np.mgrid[0:70, 0:96]
+    base = 90 + (x * 37 + y * 91 + x * y * 13) % 31
+    disc = np.sqrt((x - 50.0) ** 2 + (y - 33.0) ** 2) <= 18
+    return (base + np.where(disc, 80, 0)).astype(np.uint8)
+
+
+def circles_tall_u8():
+    """448x64: seven rings 2 px wide, |dist - 14| < 1, around (32, 32 + 64k), k = 0..6. Tall
+    enough for purecv to vote in seven bands of rows."""
+    y, x = np.mgrid[0:448, 0:64].astype(np.float64)
+    img = np.zeros((448, 64), np.uint8)
+    for k in range(7):
+        img[np.abs(np.sqrt((x - 32) ** 2 + (y - (32 + 64 * k)) ** 2) - 14) < 1.0] = 255
+    return img
+
+
+def circles_corner_disc_u8():
+    """2100x2100: a filled disc of 255, dist((x, y), (2074, 2074)) <= 20, on 0. With dp 2048
+    every step of the voting, cvRound(v / |v| * 1024 / 2048), rounds to 0 (sx = sy = 0, half to
+    even for an axis-aligned gradient), and the edges lie in the accumulator cell (1, 1)."""
+    img = np.zeros((2100, 2100), np.uint8)
+    y, x = np.mgrid[2048:2100, 2048:2100].astype(np.float64)
+    img[2048:2100, 2048:2100] = np.where(np.sqrt((x - 2074) ** 2 + (y - 2074) ** 2) <= 20, 255, 0)
+    return img
+
+
+def hough_edge_points(img, param1):
+    """The number of edge points HoughCircles votes from (nzSz): Canny(dx, dy) of the CV_16S
+    Sobel derivatives, every edge having a non-zero gradient."""
+    dx = cv2.Sobel(img, cv2.CV_16S, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    dy = cv2.Sobel(img, cv2.CV_16S, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    t = int(param1)
+    return int(cv2.countNonZero(cv2.Canny(dx, dy, max(1, t // 2), t)))
+
+
+def hough_circles_cases(ring):
+    """HOUGH_GRADIENT on the generic path, with the cases where the dispatched path or one
+    thread (setNumThreads(1)) gives another output. OpenCV runs the accumulation, the search
+    for centres and the radius estimation in parallel and sorts the results; these lists show
+    whether the order depends on the threads. No circle (None) is recorded as []."""
+    rings, disc, noisy = circles_rings_u8(), circles_disc_u8(), circles_noisy_u8()
+    tall, corner = circles_tall_u8(), circles_corner_disc_u8()
+    flat = np.full((30, 40), 128, np.uint8)
+    g = cv2.HOUGH_GRADIENT
+    nan = float("nan")
+
+    def hc(img, dp, md, p1, p2, r0=0, r1=0):
+        return lambda: cv2.HoughCircles(img, g, dp, md, param1=p1, param2=p2, minRadius=r0, maxRadius=r1)
+
+    calls = {
+        # dp < 1 is clamped to 1
+        "ring_dp0_5_md10_p100_p10_r5_15": hc(ring, 0.5, 10, 100, 10, 5, 15),
+        # maxRadius < 0: centres only, radius 0
+        "ring_dp1_md10_p100_p10_r5_m1": hc(ring, 1, 10, 100, 10, 5, -1),
+        # maxRadius <= minRadius: minRadius + 2
+        "ring_dp1_md10_p100_p10_r8_5": hc(ring, 1, 10, 100, 10, 8, 5),
+        # cvRound(100.5) = 100, half to even
+        "ring_dp1_md10_p100_5_p10_r5_15": hc(ring, 1, 10, 100.5, 10, 5, 15),
+        # NaN and out-of-range thresholds: cvRound gives INT_MIN on x86-64 (cvtsd2si), so
+        # param1 NaN is a Canny threshold of INT_MIN and param2 NaN or 3e9 an accumulator
+        # threshold of INT_MIN (every local maximum); a NaN minDist removes no circle; an
+        # infinite dp makes an empty accumulator.
+        "ring_param1_nan": hc(ring, 1, 10, nan, 10),
+        "ring_param1_1e10": hc(ring, 1, 10, 1e10, 10),
+        "ring_param2_nan": hc(ring, 1, 10, 100, nan),
+        "ring_param2_3e9": hc(ring, 1, 10, 100, 3e9),
+        "ring_min_dist_nan": hc(ring, 1, nan, 100, 10),
+        "ring_min_dist_inf": hc(ring, 1, float("inf"), 100, 10),
+        "ring_dp_inf": hc(ring, float("inf"), 10, 100, 10),
+        # maxRadius 10^6: 10^7 bins of the radius histogram
+        "ring_dp1_md10_p100_p10_r5_1000000": hc(ring, 1, 10, 100, 10, 5, 1000000),
+        "rings_dp1_md20_p100_p20_r5_30": hc(rings, 1, 20, 100, 20, 5, 30),
+        # cvRound(22.5) = 22: three circles; 23 gives two
+        "rings_dp1_md20_p100_p22_5_r5_30": hc(rings, 1, 20, 100, 22.5, 5, 30),
+        "rings_dp1_md3_p100_p12_r5_30": hc(rings, 1, 3, 100, 12, 5, 30),
+        "rings_dp1_5_md20_p100_p15_r0_0": hc(rings, 1.5, 20, 100, 15),
+        "rings_dp2_md20_p100_p10_r5_m1": hc(rings, 2, 20, 100, 10, 5, -1),
+        "rings_dp1_3_md15_p80_p8_r4_40": hc(rings, 1.3, 15, 80, 8, 4, 40),
+        "disc_dp1_md10_p100_p10_r0_0": hc(disc, 1, 10, 100, 10),
+        "disc_dp1_md10_p100_p10_r5_30": hc(disc, 1, 10, 100, 10, 5, 30),
+        # cvRound(10.5) = 10 (11 circles), cvRound(11.5) = 12 (8 circles)
+        "noisy_dp1_md20_p100_p10_5_r5_30": hc(noisy, 1, 20, 100, 10.5, 5, 30),
+        "noisy_dp1_md20_p100_p11_5_r5_30": hc(noisy, 1, 20, 100, 11.5, 5, 30),
+        "noisy_dp2_md20_p100_p8_r5_30": hc(noisy, 2, 20, 100, 8, 5, 30),
+        "noisy_dp1_md5_p60_p5_r0_0": hc(noisy, 1, 5, 60, 5),
+        "noisy_dp1_md5_p60_p5_r0_m1": hc(noisy, 1, 5, 60, 5, 0, -1),
+        "flat_dp1_md10_p100_p10": hc(flat, 1, 10, 100, 10),
+        # nzSz >= maxRadius^2 (see "noisy_p60_edge_points"): the radius estimation scans the
+        # map of the edge points (NZPointSet), not their list
+        "noisy_dp1_md5_p60_p5_r3_12": hc(noisy, 1, 5, 60, 5, 3, 12),
+        "tall_dp1_md20_p100_p15_r8_20": hc(tall, 1, 20, 100, 15, 8, 20),
+        "tall_dp1_md20_p100_p5_r0_0": hc(tall, 1, 20, 100, 5),
+        # dp 2048: sx = sy = 0 for every edge point
+        "corner_dp2048_md10_p100_p10_r0_0": hc(corner, 2048, 10, 100, 10),
+        "corner_dp2048_md10_p100_p10_r0_m1": hc(corner, 2048, 10, 100, 10, 0, -1),
+    }
+
+    def value(fn):
+        r = fn()
+        return [] if r is None else r.reshape(-1, 3)
+
+    def same(a, b):
+        return len(a) == len(b) and all((np.asarray(x) == np.asarray(y)).all() for x, y in zip(a, b))
+
+    out = {
+        "src_rings_fnv1a32": fnv1a32(rings.tobytes()),
+        "src_disc_fnv1a32": fnv1a32(disc.tobytes()),
+        "src_noisy_fnv1a32": fnv1a32(noisy.tobytes()),
+        "src_tall_fnv1a32": fnv1a32(tall.tobytes()),
+        "src_corner_fnv1a32": fnv1a32(corner.tobytes()),
+        "noisy_p60_edge_points": hough_edge_points(noisy, 60),
+    }
+    dispatched, single = [], []
+    threads = cv2.getNumThreads()
+    for key, fn in calls.items():
+        ref = generic(lambda f=fn: value(f))
+        if not same(ref, value(fn)):
+            dispatched.append(key)
+        cv2.setNumThreads(1)
+        try:
+            one = generic(lambda f=fn: value(f))
+        finally:
+            cv2.setNumThreads(threads)
+        if not same(ref, one):
+            single.append(key)
+        out[key] = tolist(ref)
+    out["threads"] = threads
+    out["dispatched_path_differs"] = dispatched
+    out["single_thread_differs"] = single
+    return out
+
+
 def main() -> None:
     results = {}
 
@@ -675,6 +829,7 @@ def main() -> None:
     hc["gradient_dp2_md10_p100_p10_r5_15"] = tolist(cv2.HoughCircles(circ, cv2.HOUGH_GRADIENT, 2, 10, param1=100, param2=10, minRadius=5, maxRadius=15))
     hc["gradient_alt"] = tolist(cv2.HoughCircles(circ, cv2.HOUGH_GRADIENT_ALT, 1.5, 10, param1=100, param2=0.5, minRadius=5, maxRadius=15))
     hc["dp0_rejected"] = attempt(lambda: cv2.HoughCircles(circ, cv2.HOUGH_GRADIENT, 0, 10, param1=100, param2=10))
+    hc.update(hough_circles_cases(circ))
     results["hough_circles"] = hc
 
     dump("imgproc_feature.py", results)
