@@ -42,7 +42,7 @@ use num_traits::Float;
 use crate::core::constants::CV_PI;
 use crate::core::error::{PureCvError, Result};
 use crate::core::saturate::round_half_even;
-use crate::core::Matrix;
+use crate::core::{Matrix, Rng};
 use crate::imgproc::edge::{canny_16s, canny_sobel_16s, cv_floor};
 use crate::imgproc::geometric::cv_round_f32;
 
@@ -96,10 +96,11 @@ use rayon::prelude::*;
 ///
 /// # Errors
 /// [`PureCvError::InvalidInput`] for a multi-channel image, one whose data is shorter than
-/// `rows * cols`, or one whose `2 * (cols + rows) + 1` overflows `usize`; for a `rho` or `theta` that is not finite and positive (see above); for
-/// `min_theta > max_theta` or a NaN one (`CV_CheckGE`, L143); and where OpenCV's accumulator
-/// gets a negative size (`Mat::zeros`, L175) or cannot be allocated: too many angles or radius
-/// bins for `i32`, or for memory. An empty image is accepted and has no lines, as in OpenCV.
+/// `rows * cols`, or one whose `2 * (cols + rows) + 1` overflows `usize`; for a `rho` or
+/// `theta` that is not finite and positive (see above); for `min_theta > max_theta` or a NaN
+/// one (`CV_CheckGE`, L143); and where OpenCV's accumulator gets a negative size
+/// (`Mat::zeros`, L175) or cannot be allocated: too many angles or radius bins for `i32`, or
+/// for memory. An empty image is accepted and has no lines, as in OpenCV.
 pub fn hough_lines(
     image: &Matrix<u8>,
     rho: f64,
@@ -268,21 +269,67 @@ fn zeroed_vec<T: Clone + Default>(len: Option<usize>, name: &str) -> Result<Vec<
 /// Finds line segments in a binary image using the probabilistic Hough transform.
 ///
 /// # Arguments
-/// * `image` - 8-bit, single-channel binary source image.
+/// * `image` - 8-bit, single-channel binary source image; every non-zero pixel votes.
 /// * `rho` - Distance resolution of the accumulator in pixels.
 /// * `theta` - Angle resolution of the accumulator in radians.
-/// * `threshold` - Accumulator threshold parameter.
-/// * `min_line_length` - Minimum line length. Line segments shorter than that are rejected.
-/// * `max_line_gap` - Maximum allowed gap between points on the same line to link them.
+/// * `threshold` - Accumulator threshold: a point starts a segment when one of its lines has at
+///   least that many votes. Zero and negative values are accepted, as in OpenCV.
+/// * `min_line_length` - Minimum line length, `cvRound(min_line_length)` (half to even):
+///   shorter segments are rejected.
+/// * `max_line_gap` - Maximum allowed gap between points on the same line to link them,
+///   `cvRound(max_line_gap)`.
 ///
 /// # Returns
-/// A vector of `[i32; 4]` representing `(x1, y1, x2, y2)` for each segment.
+/// `[x1, y1, x2, y2]` for each segment, in the order OpenCV 4.10.0 finds them.
 ///
-/// Requires the `std` feature: the probabilistic transform shuffles edge points
-/// with the std-only thread-local RNG ([`crate::core::rand_shuffle`]). Seeding a
-/// local `Rng` like OpenCV (`RNG((uint64)-1)`) is #247. The deterministic
-/// [`hough_lines`] is available under `no_std`.
-#[cfg(feature = "std")]
+/// It is a port of OpenCV 4.10.0's `HoughLinesProbabilistic` (scalar path) with the arguments
+/// of the public `HoughLinesP`, which converts `rho` and `theta` to `f32`, rounds the two
+/// lengths with `cvRound` (NaN and values outside `i32` give `i32::MIN`, as on x86-64) and
+/// passes `INT_MAX` as the maximum number of segments: `computeNumangle(0, pi, theta)` angles,
+/// `cvRound((2 * (w + h) + 1) / rho)` radius bins, the `f32` sine and cosine table, votes at
+/// `cvRound` (half to even) of `x * cos + y * sin`, the walk along the line in 16-bit fixed
+/// point with the gap and length tests, and the second walk that removes the votes of the
+/// points of a segment. The points are processed in OpenCV's random order: a `cv::RNG` seeded
+/// as OpenCV seeds it on each call (`(uint64)-1`, [`Rng::new`]`(u64::MAX)`) picks one of the
+/// remaining points, and the last one takes its place. So the result is deterministic and the
+/// same as OpenCV's, segment for segment and in the same order; it does not follow the
+/// thread RNG (`set_rng_seed` or `set_rng_generator`, with `std`).
+///
+/// Unlike OpenCV:
+/// - a `rho` or `theta` that is not finite and positive (as `f32`) is `InvalidInput`. OpenCV
+///   raises an error for most of them (a negative accumulator size: `rho` 0, NaN or tiny, a
+///   negative `rho` that gives a negative number of radius bins, `theta` 0, NaN or tiny, a
+///   negative `theta` smaller than `pi` in magnitude). For a negative `theta` of `pi` or more
+///   in magnitude it has no angle and returns no segments; for an infinite `rho` or `theta`,
+///   or a negative `rho` that gives no radius bin, its votes write outside its accumulator;
+/// - a `rho` so large that there is no radius bin (`numrho = 0`) is `InvalidInput` too for an
+///   image with a non-zero pixel: OpenCV's accumulator then has no cells and its votes write
+///   through a null pointer. Without a non-zero pixel there is no vote, and both return no
+///   segments;
+/// - a vote one cell past the end of the accumulator is dropped, where OpenCV increments the
+///   `int` after its buffer (a heap overflow, undefined behaviour). That vote exists when the
+///   radius bin of the last angle rounds to `numrho`: for example with one angle (`theta`
+///   larger than `2 * pi / 3`), one radius bin and an image wider than `2 * rows + 4`, where
+///   the pixels with `cvRound(x / rho) = 1` get no vote, so they start no segment. A vote at
+///   radius bin -1 or `numrho` of any other angle goes to the neighbouring angle's row, as in
+///   OpenCV's accumulator (bin -1 of the first angle cannot happen);
+/// - the walk is computed in `i64`: OpenCV's `int` overflows for an image of 32768 or more
+///   rows or columns.
+///
+/// References:
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L931-L944>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L475-L720>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L71-L81>
+///
+/// # Errors
+/// [`PureCvError::InvalidInput`] for a multi-channel image (OpenCV: `StsAssert`), one whose
+/// data is shorter than `rows * cols`, one whose `2 * (cols + rows) + 1` does not fit in `i32`
+/// or that has more than `i32::MAX` non-zero pixels (OpenCV's `int`s); for a `rho` or `theta`
+/// that is not finite and positive, or a `rho` that gives no radius bin on an image with a
+/// non-zero pixel (see above); where OpenCV's accumulator gets a negative size (`Mat::zeros`,
+/// L522: too many angles for `i32`) or cannot be allocated. An empty image, or one without
+/// non-zero pixels, is accepted and has no segments, as in OpenCV, for any finite positive
+/// `rho` and `theta`.
 pub fn hough_lines_p(
     image: &Matrix<u8>,
     rho: f64,
@@ -291,183 +338,205 @@ pub fn hough_lines_p(
     min_line_length: f64,
     max_line_gap: f64,
 ) -> Result<Vec<[i32; 4]>> {
+    const NAME: &str = "hough_lines_p";
+    // L566: 16-bit fixed point
+    const SHIFT: i64 = 16;
     if image.channels != 1 {
         return Err(PureCvError::InvalidInput(
-            "hough_lines_p requires single-channel 8-bit image".into(),
+            "hough_lines_p requires a single-channel 8-bit image".into(),
+        ));
+    }
+    let (width, height) = (image.cols, image.rows);
+    let len = width
+        .checked_mul(height)
+        .filter(|&len| len <= image.data.len())
+        .ok_or_else(|| {
+            PureCvError::InvalidInput("hough_lines_p needs an image with rows * cols pixels".into())
+        })?;
+    let (rho, theta) = hough_steps(NAME, rho, theta)?;
+    // HoughLinesP, L942
+    let line_length = cv_round_f64(min_line_length);
+    let line_gap = cv_round_f64(max_line_gap);
+
+    // L482-L491. (width + height) * 2 + 1 is an int in OpenCV: the fields of a Matrix are
+    // public, so it is checked here.
+    let irho = 1.0 / rho;
+    let numangle = compute_numangle(0.0, CV_PI, f64::from(theta));
+    let span = width
+        .checked_add(height)
+        .and_then(|s| s.checked_mul(2))
+        .and_then(|s| s.checked_add(1))
+        .filter(|&s| s <= i32::MAX as usize)
+        .ok_or_else(|| PureCvError::InvalidInput("hough_lines_p: the image is too large".into()))?;
+    let numrho = cv_round_f32(span as f32 / rho);
+    // Mat::zeros(numangle, numrho), L522: CV_Assert(s >= 0) in matrix.cpp L246. numangle >= 1
+    // for a finite positive theta unless cvFloor saturates; numrho 0 (checked below) leaves
+    // OpenCV's accumulator without data.
+    if numangle < 1 || numrho < 0 {
+        return Err(PureCvError::InvalidInput(
+            "hough_lines_p: rho and theta give an empty or negative accumulator".into(),
+        ));
+    }
+    let (numangle, stride) = (numangle as usize, numrho as usize);
+    let mut accum = zeroed_vec::<i32>(numangle.checked_mul(stride), NAME)?;
+    let mut trigtab = zeroed_vec::<[f32; 2]>(Some(numangle), NAME)?;
+
+    // L526-L530
+    for (n, t) in trigtab.iter_mut().enumerate() {
+        let ang = n as f64 * f64::from(theta);
+        t[0] = (Float::cos(ang) * f64::from(irho)) as f32;
+        t[1] = (Float::sin(ang) * f64::from(irho)) as f32;
+    }
+
+    // Stage 1, L535-L550: span <= i32::MAX, so the coordinates fit in i32 like OpenCV's Point.
+    let data = &image.data[..len];
+    let mut mask: Vec<u8> = data.iter().map(|&p| u8::from(p != 0)).collect();
+    let mut nzloc: Vec<(i32, i32)> = Vec::new();
+    for (i, row) in data.chunks_exact(width.max(1)).enumerate() {
+        for (j, &px) in row.iter().enumerate() {
+            if px != 0 {
+                nzloc.push((j as i32, i as i32));
+            }
+        }
+    }
+    let total = i32::try_from(nzloc.len()).map_err(|_| {
+        PureCvError::InvalidInput("hough_lines_p: more than i32::MAX non-zero pixels".into())
+    })?;
+    // With numrho 0, OpenCV's first vote writes through the null data pointer of its
+    // accumulator; without a non-zero pixel there is no vote and no segment.
+    if numrho == 0 && total > 0 {
+        return Err(PureCvError::InvalidInput(
+            "hough_lines_p: rho is too large: there is no radius bin".into(),
         ));
     }
 
-    let width = image.cols;
-    let height = image.rows;
-    let mut mask = image.clone();
+    // The flat index of the vote of (x, y) at angle n, as OpenCV's `adata[r]` with `adata` at
+    // the row of n: r = -1 and r = numrho reach the neighbouring rows. None outside the buffer.
+    let offset = (numrho - 1) / 2;
+    let cells = accum.len();
+    let cell = |n: usize, t: &[f32; 2], x: i32, y: i32| -> Option<usize> {
+        let r = cv_round_f32(x as f32 * t[0] + y as f32 * t[1]).wrapping_add(offset);
+        usize::try_from((n * stride) as isize + r as isize)
+            .ok()
+            .filter(|&k| k < cells)
+    };
 
-    let numangle = (CV_PI / theta).round() as usize;
-    let numrho = (((width + height) * 2 + 1) as f64 / rho).round() as usize;
-
-    let irho = 1.0 / rho;
-    let mut trigtab = vec![0f32; numangle * 2];
-    for n in 0..numangle {
-        let ang = (n as f64) * theta;
-        trigtab[n * 2] = (ang.cos() * irho) as f32;
-        trigtab[n * 2 + 1] = (ang.sin() * irho) as f32;
-    }
-
-    let mut nzloc = Vec::new();
-    for i in 0..height {
-        let row_offset = i * width;
-        for j in 0..width {
-            if image.data[row_offset + j] != 0 {
-                nzloc.push((j as i32, i as i32));
-                mask.data[row_offset + j] = 1;
-            } else {
-                mask.data[row_offset + j] = 0;
-            }
-        }
-    }
-
-    let mut count = nzloc.len();
-    crate::core::rand_shuffle(&mut nzloc);
-    let mut accum = vec![0i32; numangle * numrho];
+    // Stage 2, L554-L719
+    let mut rng = Rng::new(u64::MAX);
     let mut lines = Vec::new();
+    for count in (1..=total).rev() {
+        // choose a random point out of the remaining ones and move the last one into its slot
+        let idx = rng.uniform_i32(0, count) as usize;
+        let (j, i) = nzloc[idx];
+        nzloc[idx] = nzloc[count as usize - 1];
 
-    let shift = 16;
-
-    while count > 0 {
-        let mut max_val = threshold - 1;
-        let mut max_n = 0;
-        count -= 1;
-        let (jx, iy) = nzloc[count];
-
-        if mask.data[iy as usize * width + jx as usize] == 0 {
+        // excluded already: it belongs to another segment
+        if mask[i as usize * width + j as usize] == 0 {
             continue;
         }
 
-        for n in 0..numangle {
-            let r = (jx as f32 * trigtab[n * 2] + iy as f32 * trigtab[n * 2 + 1]).round() as isize;
-            let r_idx = r + (numrho as isize - 1) / 2;
-            let a_idx = n * numrho + r_idx as usize;
-            accum[a_idx] += 1;
-            let val = accum[a_idx];
-
-            if val > max_val {
-                max_val = val;
-                max_n = n;
+        // update the accumulator, find the most probable line; threshold - 1 wraps for
+        // i32::MIN as in OpenCV on x86-64
+        let mut max_val = threshold.wrapping_sub(1);
+        let mut max_n = 0;
+        for (n, t) in trigtab.iter().enumerate() {
+            if let Some(c) = cell(n, t, j, i) {
+                accum[c] += 1;
+                if max_val < accum[c] {
+                    max_val = accum[c];
+                    max_n = n;
+                }
             }
         }
-
         if max_val < threshold {
             continue;
         }
 
-        let a = -trigtab[max_n * 2 + 1];
-        let b = trigtab[max_n * 2];
-        let mut x0 = jx as i64;
-        let mut y0 = iy as i64;
-
-        let dx0: i64;
-        let dy0: i64;
-        let xflag: bool;
-
+        // walk from the point in each direction along the line
+        let a = -trigtab[max_n][1];
+        let b = trigtab[max_n][0];
+        let (mut x0, mut y0) = (i64::from(j), i64::from(i));
+        let (xflag, dx0, dy0);
         if a.abs() > b.abs() {
             xflag = true;
             dx0 = if a > 0.0 { 1 } else { -1 };
-            dy0 = ((b * (1 << shift) as f32) / a.abs()).round() as i64;
-            y0 = (y0 << shift) + (1 << (shift - 1));
+            dy0 = i64::from(cv_round_f32(b * (1 << SHIFT) as f32 / a.abs()));
+            y0 = (y0 << SHIFT) + (1 << (SHIFT - 1));
         } else {
             xflag = false;
             dy0 = if b > 0.0 { 1 } else { -1 };
-            dx0 = ((a * (1 << shift) as f32) / b.abs()).round() as i64;
-            x0 = (x0 << shift) + (1 << (shift - 1));
+            dx0 = i64::from(cv_round_f32(a * (1 << SHIFT) as f32 / b.abs()));
+            x0 = (x0 << SHIFT) + (1 << (SHIFT - 1));
         }
+        let point = |x: i64, y: i64| {
+            if xflag {
+                (x, y >> SHIFT)
+            } else {
+                (x >> SHIFT, y)
+            }
+        };
+        let pixel = |j1: i64, i1: i64| {
+            (j1 >= 0 && i1 >= 0 && (j1 as usize) < width && (i1 as usize) < height)
+                .then(|| i1 as usize * width + j1 as usize)
+        };
 
-        let mut line_end = [(0, 0), (0, 0)];
-
-        for (k, end_pt) in line_end.iter_mut().enumerate() {
-            let mut gap = 0;
-            let mut x = x0;
-            let mut y = y0;
-            let dx = if k > 0 { -dx0 } else { dx0 };
-            let dy = if k > 0 { -dy0 } else { dy0 };
-
+        // OpenCV's Point line_end[2] starts at (0, 0); the first step, the point itself, sets it.
+        let mut line_end = [(0i32, 0i32); 2];
+        for (k, end) in line_end.iter_mut().enumerate() {
+            let (dx, dy) = if k > 0 { (-dx0, -dy0) } else { (dx0, dy0) };
+            let (mut x, mut y, mut gap) = (x0, y0, 0i32);
             loop {
-                let j1: i64;
-                let i1: i64;
-                if xflag {
-                    j1 = x;
-                    i1 = y >> shift;
-                } else {
-                    j1 = x >> shift;
-                    i1 = y;
-                }
-
-                if j1 < 0 || j1 >= width as i64 || i1 < 0 || i1 >= height as i64 {
-                    break;
-                }
-
-                let mdata = mask.data[i1 as usize * width + j1 as usize];
-
-                if mdata != 0 {
+                let (j1, i1) = point(x, y);
+                let Some(m) = pixel(j1, i1) else { break };
+                if mask[m] != 0 {
                     gap = 0;
-                    *end_pt = (j1 as i32, i1 as i32);
+                    *end = (j1 as i32, i1 as i32);
                 } else {
                     gap += 1;
-                    if gap > max_line_gap as i32 {
+                    if gap > line_gap {
                         break;
                     }
                 }
-
                 x += dx;
                 y += dy;
             }
         }
 
-        let dx = line_end[1].0 - line_end[0].0;
-        let dy = line_end[1].1 - line_end[0].1;
-        let good_line =
-            (dx.abs() >= min_line_length as i32) || (dy.abs() >= min_line_length as i32);
+        let good_line = (line_end[1].0 - line_end[0].0).abs() >= line_length
+            || (line_end[1].1 - line_end[0].1).abs() >= line_length;
 
-        for (k, end_pt) in line_end.iter().enumerate() {
-            let mut x = x0;
-            let mut y = y0;
-            let dx_step = if k > 0 { -dx0 } else { dx0 };
-            let dy_step = if k > 0 { -dy0 } else { dy0 };
-
+        // walk again to the ends, clear the mask and, for a segment, remove its votes; the walk
+        // stays on the pixels the first one visited
+        for (k, &end) in line_end.iter().enumerate() {
+            let (dx, dy) = if k > 0 { (-dx0, -dy0) } else { (dx0, dy0) };
+            let (mut x, mut y) = (x0, y0);
             loop {
-                let j1: i64;
-                let i1: i64;
-                if xflag {
-                    j1 = x;
-                    i1 = y >> shift;
-                } else {
-                    j1 = x >> shift;
-                    i1 = y;
-                }
-
-                let m_idx = i1 as usize * width + j1 as usize;
-
-                if mask.data[m_idx] != 0 {
+                let (j1, i1) = point(x, y);
+                let Some(m) = pixel(j1, i1) else { break };
+                if mask[m] != 0 {
                     if good_line {
-                        for n in 0..numangle {
-                            let r = (j1 as f32 * trigtab[n * 2] + i1 as f32 * trigtab[n * 2 + 1])
-                                .round() as isize;
-                            let r_idx = r + (numrho as isize - 1) / 2;
-                            accum[n * numrho + r_idx as usize] -= 1;
+                        for (n, t) in trigtab.iter().enumerate() {
+                            if let Some(c) = cell(n, t, j1 as i32, i1 as i32) {
+                                accum[c] -= 1;
+                            }
                         }
                     }
-                    mask.data[m_idx] = 0;
+                    mask[m] = 0;
                 }
-
-                if i1 == end_pt.1 as i64 && j1 == end_pt.0 as i64 {
+                if (j1, i1) == (i64::from(end.0), i64::from(end.1)) {
                     break;
                 }
-
-                x += dx_step;
-                y += dy_step;
+                x += dx;
+                y += dy;
             }
         }
 
         if good_line {
             lines.push([line_end[0].0, line_end[0].1, line_end[1].0, line_end[1].1]);
+            // linesMax is INT_MAX in HoughLinesP
+            if lines.len() >= i32::MAX as usize {
+                break;
+            }
         }
     }
 

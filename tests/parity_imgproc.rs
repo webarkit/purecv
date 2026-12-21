@@ -5842,9 +5842,9 @@ fn hough_lines_rejects_non_positive_steps_and_reversed_ranges() {
     );
 }
 
-/// OpenCV seeds its shuffle with `RNG((uint64)-1)`, so `HoughLinesP` is deterministic.
+/// OpenCV seeds its RNG with `(uint64)-1` on each call, so `HoughLinesP` is deterministic
+/// (imgproc_feature.py "hough_lines_p"; the dispatched path gives the same).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #247"]
 fn hough_lines_p_is_deterministic_like_opencv() {
     let img = lines_image();
     let got = hough_lines_p(&img, 1.0, std::f64::consts::PI / 180.0, 10, 5.0, 2.0).unwrap();
@@ -5852,6 +5852,207 @@ fn hough_lines_p_is_deterministic_like_opencv() {
     assert_eq!(
         flat,
         OCV_HOUGH_LINES_P_RHO1_THETA_PI180_T10_LEN5_GAP2.to_vec()
+    );
+}
+
+/// `segments_u8` of imgproc_feature.py: 64x48, segments with gaps of 1, 2 and 3 pixels, short
+/// segments and noise.
+fn hough_segments_image() -> Matrix<u8> {
+    mask_u8(48, 64, |y, x| {
+        let (x, y) = (x as i64, y as i64);
+        (y == 8 && (4..=40).contains(&x) && ![12, 30, 31].contains(&x) && !(20..=22).contains(&x))
+            || (x == 50 && (3..=44).contains(&y) && !(20..=22).contains(&y))
+            || (y == 40 - x && (10..=35).contains(&x) && !(25..=27).contains(&x))
+            || (y == 30 && (55..=58).contains(&x))
+            || (y == 44 && (5..=7).contains(&x))
+            || (x * 7 + y * 13) % 29 == 0
+    })
+}
+
+/// `dense_u8` of imgproc_feature.py: 128x96 with 1320 points.
+fn hough_dense_image() -> Matrix<u8> {
+    mask_u8(96, 128, |y, x| {
+        (x * x + 3 * y * y + x * y) % 11 == 0 || y == 2 * x / 3 + 5 || x == 100
+    })
+}
+
+/// `strip_u8` of imgproc_feature.py: 40x10.
+fn hough_strip_image() -> Matrix<u8> {
+    mask_u8(10, 40, |y, x| {
+        (y == 2 && (3..=36).contains(&x)) || x == 30 || x == 2 * y + 5
+    })
+}
+
+/// `hough_lines_p` compared exactly, order included, with a case of imgproc_feature.py
+/// "hough_lines_p".
+fn assert_hough_lines_p(img: &Matrix<u8>, args: (f64, f64, i32, f64, f64), want: &[[i32; 4]]) {
+    let (rho, theta, threshold, min_line_length, max_line_gap) = args;
+    let got = hough_lines_p(img, rho, theta, threshold, min_line_length, max_line_gap);
+    assert_eq!(got.unwrap(), want, "{args:?}");
+}
+
+/// The segments of OpenCV on four images, among them one with 1320 points, where the order
+/// the RNG picks the points in decides the segments (imgproc_feature.py "hough_lines_p").
+#[test]
+fn hough_lines_p_segments_match_opencv() {
+    use ocv_hough_lines_p::*;
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    let lines = lines_image();
+    assert_hough_lines_p(&lines, (1.0, d, 5, 0.0, 0.0), &T5_LEN0_GAP0);
+    let seg = hough_segments_image();
+    assert_eq!(fnv1a32(&seg.data), SRC_SEG_FNV1A32, "segments image");
+    assert_hough_lines_p(&seg, (1.0, d, 8, 3.0, 2.0), &SEG_T8_LEN3_GAP2);
+    let dense = hough_dense_image();
+    assert_eq!(fnv1a32(&dense.data), SRC_DENSE_FNV1A32, "dense image");
+    assert_hough_lines_p(&dense, (1.0, d, 15, 10.0, 4.0), &DENSE_T15_LEN10_GAP4);
+    let args = (2.0, pi / 90.0, 12, 8.0, 2.0);
+    assert_hough_lines_p(&dense, args, &DENSE_RHO2_THETA_PI90_T12_LEN8_GAP2);
+    // numrho = cvRound(101 / 50) = 2 with offset 0: the votes at r = -1 land in the last cell
+    // of the previous angle's row, as in OpenCV's flat accumulator.
+    let strip = hough_strip_image();
+    assert_eq!(fnv1a32(&strip.data), SRC_STRIP_FNV1A32, "strip image");
+    assert_hough_lines_p(
+        &strip,
+        (50.0, pi / 20.0, 1, 0.0, 0.0),
+        &STRIP_RHO50_THETA_PI20_T1,
+    );
+    // numrho = cvRound(81 / 100) = 1
+    assert_hough_lines_p(&lines, (100.0, d, 1, 0.0, 0.0), &RHO100_T1_LEN0_GAP0);
+}
+
+/// Two calls give the same segments, OpenCV's (imgproc_feature.py "hough_lines_p",
+/// "dense_t15_len10_gap4"): the RNG is local and seeded on each call, so neither
+/// `set_rng_seed` nor `set_rng_generator` changes the result. The thread's generator is
+/// restored afterwards, also on a failure.
+#[test]
+#[cfg(feature = "std")]
+fn hough_lines_p_is_repeatable() {
+    use purecv::core::{rng_generator, set_rng_generator, set_rng_seed, RngGenerator};
+    struct Restore(RngGenerator);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_rng_generator(self.0);
+        }
+    }
+    let _restore = Restore(rng_generator());
+    let dense = hough_dense_image();
+    let d = std::f64::consts::PI / 180.0;
+    let run = || hough_lines_p(&dense, 1.0, d, 15, 10.0, 4.0).unwrap();
+    let first = run();
+    set_rng_seed(12345);
+    let second = run();
+    set_rng_generator(RngGenerator::Xoshiro256StarStar);
+    set_rng_seed(7);
+    let third = run();
+    assert_eq!(first, second, "set_rng_seed");
+    assert_eq!(first, third, "set_rng_generator");
+    assert_eq!(first, ocv_hough_lines_p::DENSE_T15_LEN10_GAP4);
+}
+
+/// The lengths go through cvRound, half to even (2.5 -> 2, 3.5 -> 4; NaN and values outside
+/// `i32` -> `i32::MIN`), and the angle count is computeNumangle(0, pi, (float)theta), not
+/// round(pi / theta): 2 angles for pi / 2.5 (round: 3), 1 for theta 7 (round: 0)
+/// (imgproc_feature.py "hough_lines_p", "numangle_*" and "round_*").
+#[test]
+fn hough_lines_p_lengths_and_numangle_match_opencv() {
+    use ocv_hough_lines_p::*;
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    let nan = f64::NAN;
+    let seg = hough_segments_image();
+    assert_hough_lines_p(&seg, (1.0, d, 5, 2.5, 3.5), &SEG_T5_LEN2_5_GAP3_5);
+    assert_hough_lines_p(&seg, (1.0, d, 5, 3.5, 2.5), &SEG_T5_LEN3_5_GAP2_5);
+    let img = lines_image();
+    assert_hough_lines_p(&img, (1.0, d, 10, -3.0, 2.0), &LEN_M3);
+    assert_hough_lines_p(&img, (1.0, d, 10, nan, 2.0), &LEN_NAN);
+    assert_hough_lines_p(&img, (1.0, d, 10, 1e10, 2.0), &LEN_1E10);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, -3.0), &GAP_M3);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, nan), &GAP_NAN);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, 1e10), &GAP_1E10);
+    assert_hough_lines_p(
+        &img,
+        (1.0, pi / 2.5, 3, 3.0, 1.0),
+        &THETA_PI_2_5_T3_LEN3_GAP1,
+    );
+    assert_hough_lines_p(&img, (1.0, 7.0, 5, 0.0, 0.0), &THETA_7_T5_LEN0_GAP0);
+}
+
+/// Thresholds <= 0 and images without non-zero pixels, which OpenCV accepts; `i32::MIN` makes
+/// `threshold - 1` wrap to `i32::MAX`, as in OpenCV. Without a non-zero pixel even a rho with
+/// no radius bin (numrho 0: rho >= 2 on a 0x0 image, rho 1000 on a blank 20x20 one) gives no
+/// segments, as in OpenCV, which then has no vote to write (imgproc_feature.py
+/// "hough_lines_p": "empty_0x0*", "rho1000_no_points").
+#[test]
+fn hough_lines_p_accepts_what_opencv_accepts() {
+    use ocv_hough_lines_p::*;
+    let d = std::f64::consts::PI / 180.0;
+    let img = lines_image();
+    assert_hough_lines_p(&img, (1.0, d, 0, 5.0, 2.0), &T0);
+    assert_hough_lines_p(&img, (1.0, d, -5, 5.0, 2.0), &TM5);
+    assert_hough_lines_p(&img, (1.0, d, i32::MIN, 5.0, 2.0), &T_INT_MIN);
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    for rho in [1.0, 2.0, 1000.0] {
+        assert_hough_lines_p(&empty, (rho, d, 10, 5.0, 2.0), &[]);
+    }
+    let blank = Matrix::<u8>::new(20, 20, 1);
+    assert_hough_lines_p(&blank, (1000.0, d, 10, 5.0, 2.0), &[]);
+}
+
+/// A pin of purecv, not an OpenCV value: with one angle (theta 3 > 2pi / 3), one radius bin
+/// (rho 70: numrho = cvRound(101 / 70) = 1) and the 40x10 strip, wider than 2 * rows + 4, the
+/// pixel (36, 2) votes at cvRound(36 / 70) = 1, one cell past the end of the accumulator.
+/// OpenCV increments the int after its buffer there, a heap overflow (undefined behaviour), so
+/// its output is no reference. imgproc_feature.py "hough_lines_p", "ub_strip_rho70_theta3_t1",
+/// records what cv2 gave in fresh processes on the measured build; purecv drops that vote, so
+/// (36, 2) never starts a segment and the only difference is the missing [36, 2, 36, 2].
+#[test]
+fn hough_lines_p_drops_a_vote_past_the_accumulator() {
+    let strip = hough_strip_image();
+    let mut want = ocv_hough_lines_p::UB_STRIP_RHO70_THETA3_T1.to_vec();
+    want.retain(|s| s != &[36, 2, 36, 2]);
+    assert_hough_lines_p(&strip, (70.0, 3.0, 1, 0.0, 0.0), &want);
+}
+
+/// imgproc_feature.py "hough_lines_p": cv2 raises -215 for the rho and theta of `rho_*` and
+/// `theta_*` and for 3 channels, and returns no segments for theta -3.2 and -10 (numangle 0,
+/// the `deviation_*` cases). For rho 162, 163, 1000, -162, -200, -1e6, +-inf (numrho 0, an
+/// accumulator without data) and theta inf (a NaN vote index) its votes write outside its
+/// accumulator (not run; see the script). purecv rejects every rho and theta that is not finite
+/// and positive, a documented deviation, and numrho 0 on an image with a non-zero pixel.
+#[test]
+fn hough_lines_p_rejects_non_positive_steps() {
+    let img = lines_image();
+    let d = std::f64::consts::PI / 180.0;
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    let invalid =
+        |r: Result<Vec<[i32; 4]>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    let rhos = [
+        0.0, -0.5, -1.0, -50.0, -55.0, -100.0, nan, 1e-9, 162.0, 163.0, 1000.0, -162.0, -200.0,
+        -1e6,
+    ];
+    for rho in rhos.into_iter().chain([-inf, inf]) {
+        assert!(
+            invalid(hough_lines_p(&img, rho, d, 10, 5.0, 2.0)),
+            "rho {rho}"
+        );
+    }
+    for theta in [0.0, -0.1, -1.2, -3.0, nan, 1e-12, -3.2, -10.0, inf] {
+        assert!(
+            invalid(hough_lines_p(&img, 1.0, theta, 10, 5.0, 2.0)),
+            "theta {theta}"
+        );
+    }
+    let mut short = lines_image();
+    short.data.truncate(399);
+    assert!(
+        invalid(hough_lines_p(&short, 1.0, d, 10, 5.0, 2.0)),
+        "short data"
+    );
+    let three = Matrix::<u8>::new(8, 8, 3);
+    assert!(
+        invalid(hough_lines_p(&three, 1.0, d, 10, 5.0, 2.0)),
+        "3 channels"
     );
 }
 
@@ -6341,6 +6542,54 @@ mod ocv_hough_lines {
     pub const WIDE_RHO1_THETA_PI180_T30: [[f32; 2]; 13] = [[10.0, 1.5707964], [31.0, 1.5707964], [3.0, 0.0], [9.0, 0.0], [21.0, 0.0], [0.0, 2.3561945], [11.0, 1.553343], [32.0, 1.553343], [9.0, 1.5882496], [30.0, 1.5882496], [-1.0, 2.3736477], [4.0, 0.034906585], [1.0, 2.338741]];
     #[rustfmt::skip]
     pub const WIDE_RHO2_THETA_PI90_T20: [[f32; 2]; 35] = [[9.0, 1.5707964], [29.0, 1.5707964], [31.0, 1.5358897], [3.0, 0.0], [7.0, 0.0], [19.0, 0.0], [-21.0, 3.106686], [-9.0, 3.106686], [-3.0, 3.106686], [21.0, 0.034906585], [-1.0, 2.338741], [9.0, 0.034906585], [11.0, 1.5358897], [7.0, 1.6057029], [-3.0, 2.4085543], [1.0, 2.3038347], [33.0, 1.5009831], [27.0, 1.6406095], [3.0, 2.268928], [9.0, 0.17453292], [35.0, 1.4660766], [-3.0, 2.9670596], [25.0, 1.6755161], [-5.0, 2.443461], [-1.0, 3.0368729], [-7.0, 3.0368729], [11.0, 0.20943952], [23.0, 1.7104226], [-3.0, 2.7227137], [5.0, 2.024582], [5.0, 2.0943952], [3.0, 2.1642082], [13.0, 0.27925268], [7.0, 1.9547688], [-3.0, 2.86234]];
+}
+
+/// OpenCV's HoughLinesP outputs (`imgproc_feature.py`, "hough_lines_p", from
+/// `hough_lines_p_cases`), on the generic path; the dispatched path gives the same.
+mod ocv_hough_lines_p {
+    #[rustfmt::skip]
+    pub const UB_STRIP_RHO70_THETA3_T1: [[i32; 4]; 30] = [[8, 2, 8, 2], [30, 9, 30, 0], [15, 2, 15, 2], [7, 2, 7, 1], [35, 2, 35, 2], [23, 2, 23, 2], [19, 7, 19, 7], [33, 2, 33, 2], [11, 3, 11, 2], [10, 2, 10, 2], [15, 5, 15, 5], [32, 2, 32, 2], [36, 2, 36, 2], [28, 2, 28, 2], [22, 2, 22, 2], [16, 2, 16, 2], [3, 2, 3, 2], [13, 2, 13, 2], [20, 2, 20, 2], [26, 2, 26, 2], [21, 8, 21, 8], [5, 0, 5, 0], [21, 2, 21, 2], [17, 6, 17, 6], [5, 2, 5, 2], [23, 9, 23, 9], [9, 2, 9, 2], [17, 2, 17, 2], [29, 2, 29, 2], [18, 2, 18, 2]];
+    pub const SRC_SEG_FNV1A32: u32 = 3_908_428_453;
+    pub const SRC_DENSE_FNV1A32: u32 = 1_663_266_309;
+    pub const SRC_STRIP_FNV1A32: u32 = 1_344_031_041;
+    #[rustfmt::skip]
+    pub const T5_LEN0_GAP0: [[i32; 4]; 7] = [[14, 19, 14, 0], [15, 15, 19, 19], [0, 0, 7, 7], [7, 5, 13, 5], [4, 5, 4, 5], [2, 5, 2, 5], [10, 10, 13, 13]];
+    #[rustfmt::skip]
+    pub const RHO100_T1_LEN0_GAP0: [[i32; 4]; 17] = [[9, 9, 9, 9], [10, 5, 10, 5], [14, 19, 14, 0], [9, 5, 9, 5], [16, 5, 16, 5], [19, 5, 19, 5], [13, 5, 13, 5], [18, 18, 18, 18], [15, 15, 15, 15], [16, 16, 16, 16], [18, 5, 18, 5], [4, 5, 4, 4], [17, 5, 17, 5], [12, 12, 12, 12], [8, 5, 8, 5], [0, 5, 0, 5], [17, 17, 17, 17]];
+    #[rustfmt::skip]
+    pub const STRIP_RHO50_THETA_PI20_T1: [[i32; 4]; 35] = [[8, 2, 8, 2], [30, 9, 30, 0], [13, 4, 13, 4], [4, 2, 4, 2], [6, 2, 6, 2], [34, 2, 34, 2], [12, 2, 12, 2], [24, 2, 24, 2], [25, 2, 25, 2], [19, 2, 19, 2], [15, 2, 15, 2], [7, 2, 7, 1], [35, 2, 35, 2], [23, 2, 23, 2], [19, 7, 19, 7], [33, 2, 33, 2], [11, 3, 11, 2], [10, 2, 10, 2], [15, 5, 15, 5], [36, 2, 36, 2], [22, 2, 22, 2], [16, 2, 16, 2], [3, 2, 3, 2], [13, 2, 13, 2], [20, 2, 20, 2], [26, 2, 26, 2], [21, 8, 21, 8], [5, 0, 5, 0], [21, 2, 21, 2], [17, 6, 17, 6], [5, 2, 5, 2], [23, 9, 23, 9], [9, 2, 9, 2], [17, 2, 17, 2], [18, 2, 18, 2]];
+    #[rustfmt::skip]
+    pub const THETA_PI_2_5_T3_LEN3_GAP1: [[i32; 4]; 2] = [[14, 19, 14, 0], [6, 6, 10, 5]];
+    #[rustfmt::skip]
+    pub const THETA_7_T5_LEN0_GAP0: [[i32; 4]; 1] = [[14, 19, 14, 0]];
+    #[rustfmt::skip]
+    pub const T0: [[i32; 4]; 4] = [[14, 6, 14, 0], [6, 6, 13, 5], [14, 18, 14, 10], [7, 7, 17, 17]];
+    #[rustfmt::skip]
+    pub const TM5: [[i32; 4]; 4] = [[14, 6, 14, 0], [6, 6, 13, 5], [14, 18, 14, 10], [7, 7, 17, 17]];
+    #[rustfmt::skip]
+    pub const T_INT_MIN: [[i32; 4]; 1] = [[14, 19, 14, 0]];
+    #[rustfmt::skip]
+    pub const LEN_M3: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const LEN_NAN: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const LEN_1E10: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const GAP_M3: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const GAP_NAN: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const GAP_1E10: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const SEG_T5_LEN2_5_GAP3_5: [[i32; 4]; 21] = [[8, 47, 17, 2], [34, 6, 40, 8], [50, 44, 50, 3], [23, 17, 33, 7], [4, 9, 9, 13], [13, 8, 17, 8], [33, 8, 36, 8], [28, 5, 29, 8], [35, 28, 38, 13], [4, 8, 9, 8], [6, 28, 8, 18], [19, 21, 22, 18], [39, 37, 46, 2], [20, 45, 27, 10], [57, 34, 61, 14], [26, 44, 34, 4], [14, 46, 18, 26], [21, 11, 27, 8], [13, 27, 15, 25], [23, 8, 25, 8], [46, 31, 49, 16]];
+    #[rustfmt::skip]
+    pub const SEG_T5_LEN3_5_GAP2_5: [[i32; 4]; 8] = [[50, 19, 50, 3], [12, 27, 24, 16], [23, 8, 38, 8], [50, 35, 50, 44], [50, 31, 50, 23], [4, 8, 9, 8], [28, 12, 35, 5], [52, 30, 57, 30]];
+    #[rustfmt::skip]
+    pub const SEG_T8_LEN3_GAP2: [[i32; 4]; 7] = [[4, 8, 19, 8], [50, 19, 50, 3], [10, 30, 24, 16], [31, 9, 36, 8], [49, 45, 50, 25], [52, 30, 58, 30], [27, 10, 33, 9]];
+    #[rustfmt::skip]
+    pub const DENSE_T15_LEN10_GAP4: [[i32; 4]; 31] = [[100, 95, 100, 0], [37, 91, 82, 1], [1, 5, 126, 89], [24, 95, 71, 1], [91, 60, 121, 0], [18, 63, 49, 1], [79, 95, 115, 23], [33, 44, 55, 0], [39, 76, 77, 0], [46, 95, 88, 11], [16, 56, 44, 0], [19, 94, 63, 6], [41, 94, 79, 18], [0, 77, 28, 21], [90, 95, 116, 43], [101, 62, 127, 10], [52, 94, 95, 8], [63, 94, 110, 0], [13, 95, 52, 17], [86, 59, 115, 1], [0, 66, 33, 0], [98, 90, 127, 32], [101, 95, 127, 43], [57, 95, 93, 23], [1, 53, 27, 1], [0, 44, 22, 0], [8, 94, 32, 46], [107, 94, 127, 54], [2, 95, 15, 69], [0, 33, 16, 1], [3, 82, 15, 58]];
+    #[rustfmt::skip]
+    pub const DENSE_RHO2_THETA_PI90_T12_LEN8_GAP2: [[i32; 4]; 45] = [[100, 95, 100, 0], [19, 17, 127, 89], [61, 76, 99, 0], [42, 81, 82, 1], [2, 95, 42, 15], [53, 37, 71, 1], [51, 85, 91, 5], [101, 40, 121, 0], [9, 59, 38, 1], [8, 50, 22, 22], [101, 18, 110, 0], [28, 65, 60, 1], [31, 48, 45, 20], [20, 81, 26, 69], [45, 64, 77, 0], [29, 30, 41, 6], [73, 63, 87, 35], [43, 90, 83, 10], [0, 44, 14, 16], [62, 8, 66, 0], [79, 95, 93, 67], [0, 55, 18, 19], [101, 51, 126, 1], [101, 62, 127, 10], [20, 92, 47, 38], [0, 33, 4, 25], [101, 29, 115, 1], [103, 91, 127, 43], [112, 62, 123, 40], [73, 85, 84, 63], [0, 88, 8, 72], [14, 82, 22, 66], [65, 90, 80, 60], [27, 89, 35, 73], [107, 94, 127, 54], [0, 5, 16, 15], [101, 73, 108, 59], [90, 84, 94, 76], [112, 95, 117, 85], [10, 68, 15, 58], [109, 57, 123, 29], [24, 62, 30, 50], [0, 22, 11, 0], [55, 88, 60, 78], [83, 54, 87, 46]];
 }
 
 /// OpenCV's HoughCircles outputs (`imgproc_feature.py`, "hough_circles"), on the generic path;

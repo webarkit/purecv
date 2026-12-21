@@ -898,6 +898,200 @@ def hough_lines_cases(lines_img):
     return out
 
 
+def segments_u8():
+    """64x48 (48 rows): segments with gaps of 1, 2 and 3 pixels, short segments and noise, 255
+    where any of these holds, 0 elsewhere:
+    - y == 8 and 4 <= x <= 40, except x == 12, 20 <= x <= 22, x == 30 and x == 31;
+    - x == 50 and 3 <= y <= 44, except 20 <= y <= 22;
+    - y == 40 - x and 10 <= x <= 35, except 25 <= x <= 27;
+    - y == 30 and 55 <= x <= 58; y == 44 and 5 <= x <= 7;
+    - (7x + 13y) % 29 == 0 (noise)."""
+    y, x = np.mgrid[0:48, 0:64]
+    on = (y == 8) & (x >= 4) & (x <= 40) & (x != 12) & ~((x >= 20) & (x <= 22)) & (x != 30) & (x != 31)
+    on |= (x == 50) & (y >= 3) & (y <= 44) & ~((y >= 20) & (y <= 22))
+    on |= (y == 40 - x) & (x >= 10) & (x <= 35) & ~((x >= 25) & (x <= 27))
+    on |= (y == 30) & (x >= 55) & (x <= 58)
+    on |= (y == 44) & (x >= 5) & (x <= 7)
+    on |= (x * 7 + y * 13) % 29 == 0
+    return on.astype(np.uint8) * 255
+
+
+def dense_u8():
+    """128x96 (96 rows), 1320 points, so that the order the RNG picks them in matters: 255 where
+    (x^2 + 3y^2 + xy) % 11 == 0, y == (2x) // 3 + 5 or x == 100; 0 elsewhere."""
+    y, x = np.mgrid[0:96, 0:128]
+    on = (x * x + 3 * y * y + x * y) % 11 == 0
+    on |= y == 2 * x // 3 + 5
+    on |= x == 100
+    return on.astype(np.uint8) * 255
+
+
+def strip_u8():
+    """40x10 (10 rows): 255 on y == 2 and 3 <= x <= 36, on x == 30, and at (2i + 5, i) for
+    i < 10; 0 elsewhere. Wide enough (w >= h + 2) that with rho 50 (numrho 2, offset 0) the
+    votes of angles near pi round to r = -1."""
+    img = np.zeros((10, 40), np.uint8)
+    img[2, 3:37] = 255
+    img[:, 30] = 255
+    for i in range(10):
+        img[i, 2 * i + 5] = 255
+    return img
+
+
+def hough_lines_p_cases(lines_img):
+    """HoughLinesP (HoughLinesProbabilistic, L475-L720, with the arguments of L931-L944) on the
+    generic path; "dispatched_path_differs" lists the cases the dispatched path changes. Each
+    case is the (x1, y1, x2, y2) list, [] for no segment, or the cv2.error code read from its
+    text (see hough_lines_cases). The RNG is seeded with (uint64)-1 on each call, so every case
+    is deterministic.
+
+    purecv rejects every rho and theta that is not finite and positive (InvalidInput, a
+    documented deviation). cv2 raises -215 (`s >= 0`, a negative accumulator size) for most of
+    them ("rho_*", "theta_*") and returns no segments for a negative theta larger than pi in
+    magnitude, which gives numangle 0 ("deviation_*"). With numrho = 0 on an image without
+    non-zero pixels (rho >= 2 on a 0x0 image, rho 1000 on a blank one) cv2 returns no segments:
+    there is no vote, so nothing is written; purecv returns the same.
+
+    Not run: cv2 raises "Unknown C++ exception from OpenCV code" (an access violation caught by
+    the binding's catch (...), measured one call per process on Windows; elsewhere it may
+    crash) when numrho = cvRound((2(w + h) + 1) / rho) is 0, so that Mat::zeros(numangle, 0)
+    has no data and the votes write through its null pointer: on lines_img (2(w + h) + 1 = 81)
+    rho 162 (81 / 162 = 0.5 rounds to 0), 163, 1000, -162, -200, -1e6, inf and -inf; and for
+    theta inf, whose NaN trigonometric table gives cvRound(NaN) = INT_MIN as the vote index.
+    purecv rejects all of them: numrho 0 with a non-zero pixel is InvalidInput.
+
+    Run in fresh processes ("ub_*", see `strip_past_the_end`): a vote one cell past the end of
+    the accumulator, which OpenCV writes (a heap overflow, undefined behaviour) and purecv
+    drops."""
+    seg, dense, strip = segments_u8(), dense_u8(), strip_u8()
+    nan = float("nan")
+    pi = np.pi
+    d = pi / 180
+
+    def hp(img, rho, theta, thr, length, gap):
+        return lambda: cv2.HoughLinesP(img, rho, theta, thr, minLineLength=length, maxLineGap=gap)
+
+    calls = {
+        # rho or theta not finite and positive: cv2 raises -215 for these...
+        "rho_0": hp(lines_img, 0, d, 10, 5, 2),
+        "rho_m0_5": hp(lines_img, -0.5, d, 10, 5, 2),
+        "rho_m1": hp(lines_img, -1, d, 10, 5, 2),
+        "rho_m50": hp(lines_img, -50, d, 10, 5, 2),
+        "rho_m55": hp(lines_img, -55, d, 10, 5, 2),
+        "rho_m100": hp(lines_img, -100, d, 10, 5, 2),
+        "rho_nan": hp(lines_img, nan, d, 10, 5, 2),
+        "rho_1em9": hp(lines_img, 1e-9, d, 10, 5, 2),
+        "theta_0": hp(lines_img, 1, 0, 10, 5, 2),
+        "theta_m0_1": hp(lines_img, 1, -0.1, 10, 5, 2),
+        "theta_m1_2": hp(lines_img, 1, -1.2, 10, 5, 2),
+        "theta_m3": hp(lines_img, 1, -3.0, 10, 5, 2),
+        "theta_nan": hp(lines_img, 1, nan, 10, 5, 2),
+        "theta_1em12": hp(lines_img, 1, 1e-12, 10, 5, 2),
+        # ...and accepts these (purecv: InvalidInput): numangle = cvFloor(pi / theta) + 1 = 0
+        "deviation_theta_m3_2": hp(lines_img, 1, -3.2, 10, 5, 2),
+        "deviation_theta_m10": hp(lines_img, 1, -10.0, 10, 5, 2),
+        # numrho = cvRound(81 / 1000) = 0, or cvRound(1 / rho) = 0 for rho >= 2 on a 0x0 image,
+        # without a non-zero pixel: no vote, so no write through the null pointer
+        "rho1000_no_points": hp(np.zeros((20, 20), np.uint8), 1000, d, 10, 5, 2),
+        "three_channels": hp(np.zeros((8, 8, 3), np.uint8), 1, d, 10, 5, 2),
+        "empty_0x0": hp(np.zeros((0, 0), np.uint8), 1, d, 10, 5, 2),
+        "empty_0x0_rho2": hp(np.zeros((0, 0), np.uint8), 2, d, 10, 5, 2),
+        "empty_0x0_rho1000": hp(np.zeros((0, 0), np.uint8), 1000, d, 10, 5, 2),
+        # a large rho: numrho = cvRound(81 / 100) = 1, one radius bin
+        "rho100_t1_len0_gap0": hp(lines_img, 100, d, 1, 0, 0),
+        # numrho = cvRound(101 / 50) = 2 and (numrho - 1) / 2 = 0: votes at r = -1 go to the last
+        # cell of the previous angle's row, inside the accumulator
+        "strip_rho50_theta_pi20_t1": hp(strip, 50, pi / 20, 1, 0, 0),
+        # computeNumangle(0, pi, (float)theta) against round(pi / theta): pi / 2.5 as a float is
+        # a little larger than the double, so pi / theta < 2.5 and the last angle is dropped
+        # (2 angles, "numangle_pi_2_5", where round gives 3); theta 7 keeps 1 angle (round: 0)
+        "theta_pi_2_5_t3_len3_gap1": hp(lines_img, 1, pi / 2.5, 3, 3, 1),
+        "theta_7_t5_len0_gap0": hp(lines_img, 1, 7.0, 5, 0, 0),
+        # threshold <= 0; INT_MIN makes threshold - 1 wrap to INT_MAX (max_n stays 0)
+        "t0": hp(lines_img, 1, d, 0, 5, 2),
+        "tm5": hp(lines_img, 1, d, -5, 5, 2),
+        "t_int_min": hp(lines_img, 1, d, -2147483648, 5, 2),
+        # cvRound of the lengths: negative, NaN and out of int range (cvRound gives INT_MIN)
+        "len_m3": hp(lines_img, 1, d, 10, -3, 2),
+        "len_nan": hp(lines_img, 1, d, 10, nan, 2),
+        "len_1e10": hp(lines_img, 1, d, 10, 1e10, 2),
+        "gap_m3": hp(lines_img, 1, d, 10, 5, -3),
+        "gap_nan": hp(lines_img, 1, d, 10, 5, nan),
+        "gap_1e10": hp(lines_img, 1, d, 10, 5, 1e10),
+        # cvRound ties, half to even: 2.5 -> 2 and 3.5 -> 4 (gaps of 1, 2 and 3 pixels)
+        "seg_t5_len2_5_gap3_5": hp(seg, 1, d, 5, 2.5, 3.5),
+        "seg_t5_len3_5_gap2_5": hp(seg, 1, d, 5, 3.5, 2.5),
+        "seg_t8_len3_gap2": hp(seg, 1, d, 8, 3, 2),
+        # many points: the order the RNG picks them in decides the segments
+        "dense_t15_len10_gap4": hp(dense, 1, d, 15, 10, 4),
+        "dense_rho2_theta_pi90_t12_len8_gap2": hp(dense, 2, pi / 90, 12, 8, 2),
+    }
+
+    def value(fn):
+        try:
+            r = fn()
+        except cv2.error as e:
+            m = re.search(r"error: \((-?\d+):", str(e))
+            return f"cv2.error: {m.group(1)}" if m else f"cv2.error: {e}"
+        return [] if r is None else r.reshape(-1, 4).tolist()
+
+    out = {
+        "src_seg_fnv1a32": fnv1a32(seg.tobytes()),
+        "src_dense_fnv1a32": fnv1a32(dense.tobytes()),
+        "src_strip_fnv1a32": fnv1a32(strip.tobytes()),
+        "numangle_pi_2_5": compute_numangle(0.0, pi, pi / 2.5),
+        "round_pi_over_pi_2_5": int(np.floor(pi / (pi / 2.5) + 0.5)),
+        "numangle_7": compute_numangle(0.0, pi, 7.0),
+        "round_pi_over_7": int(np.floor(pi / 7.0 + 0.5)),
+    }
+    dispatched = []
+    for key, fn in calls.items():
+        ref = generic(lambda f=fn: value(f))
+        if ref != value(fn):
+            dispatched.append(key)
+        out[key] = ref
+    for opt in (False, True):
+        ref = strip_past_the_end(70, 3.0, 1, opt)
+        if opt and ref != out["ub_strip_rho70_theta3_t1"]:
+            dispatched.append("ub_strip_rho70_theta3_t1")
+        out.setdefault("ub_strip_rho70_theta3_t1", ref)
+    out["dispatched_path_differs"] = dispatched
+    return out
+
+
+STRIP_CHILD = r"""
+import sys, numpy as np, cv2
+cv2.ipp.setUseIPP(False)
+cv2.setUseOptimized(sys.argv[4] == "1")
+img = np.zeros((10, 40), np.uint8)
+img[2, 3:37] = 255
+img[:, 30] = 255
+for i in range(10):
+    img[i, 2 * i + 5] = 255
+r = cv2.HoughLinesP(img, float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), minLineLength=0, maxLineGap=0)
+print([] if r is None else r.reshape(-1, 4).tolist())
+"""
+
+
+def strip_past_the_end(rho, theta, thr, optimized):
+    """HoughLinesP on strip_u8 in a fresh process (the generic path unless `optimized`), for
+    arguments where a vote falls one cell past the end of OpenCV's accumulator: one angle
+    (theta > 2pi / 3, computeNumangle drops the second), one radius bin (numrho = cvRound(101 /
+    70) = 1, offset 0) and pixels with cvRound(x / rho) = 1, here (36, 2) (36 / 70 = 0.514).
+    OpenCV increments the int after its one-cell buffer: a heap overflow, undefined behaviour.
+    On the measured Windows build it ran cleanly and gave the same output in every process;
+    another build may differ or crash. purecv drops that vote, so (36, 2) gets no vote, is never
+    a segment start, and [36, 2, 36, 2] is missing from its output."""
+    import json
+    import subprocess
+
+    p = subprocess.run(
+        [sys.executable, "-I", "-c", STRIP_CHILD, str(rho), str(theta), str(thr), "1" if optimized else "0"],
+        capture_output=True, text=True, timeout=120, check=True,
+    )
+    return json.loads(p.stdout)
+
+
 def main() -> None:
     results = {}
 
@@ -949,6 +1143,7 @@ def main() -> None:
     hp["rho1_theta_pi180_t10_len5_gap2"] = tolist(cv2.HoughLinesP(lines_img, 1, np.pi / 180, 10, minLineLength=5, maxLineGap=2))
     hp["rho1_theta_pi180_t10_len5_gap2_rerun"] = tolist(cv2.HoughLinesP(lines_img, 1, np.pi / 180, 10, minLineLength=5, maxLineGap=2))
     hp["rho1_theta_pi180_t5_len0_gap0"] = tolist(cv2.HoughLinesP(lines_img, 1, np.pi / 180, 5))
+    hp.update(hough_lines_p_cases(lines_img))
     results["hough_lines_p"] = hp
 
     # --- HoughCircles (a drawn circle)

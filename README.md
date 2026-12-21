@@ -127,7 +127,7 @@ and `alloc` are required (an allocator must be provided by the target).
 | Module | `no_std` | Notes |
 |--------|----------|-------|
 | `core` | ✅ | Full support. `get_tick_count`/`get_tick_frequency` and the thread-local RNG (`randu`/`randn`/`rand_shuffle`) require `std`. |
-| `imgproc` | ✅ | Scalar fallbacks. `hough_lines_p` requires `std` (uses the thread-local RNG); `hough_lines` works without. |
+| `imgproc` | ✅ | Scalar fallbacks. `hough_lines_p` seeds its own RNG like OpenCV, so it works without `std` too. |
 | `calib3d` | ✅ | Full support (RANSAC uses a self-contained PRNG). |
 | `video` | ✅ | Full support. Optical-flow pyramids are heap-heavy — size images for your device's RAM. |
 | `features2d` | ❌ | Requires `std` for now. |
