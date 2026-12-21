@@ -256,6 +256,23 @@ fn bench_imgproc(c: &mut Criterion) {
         })
     });
 
+    // hough_circles with an explicit radius range: the same work before and after
+    // max_radius 0 started meaning the image size (#248), so the two are comparable.
+    c.bench_function("hough_circles_512x512_r10_60", |b| {
+        b.iter(|| {
+            hough_circles(
+                black_box(&img_hough),
+                1.0,   // dp
+                20.0,  // min_dist
+                100.0, // param1
+                30.0,  // param2
+                10,    // min_radius
+                60,    // max_radius
+            )
+            .unwrap()
+        })
+    });
+
     // calc_hist benchmark setup
     let mut img_hist = Matrix::<u8>::new(size, size, 1);
     for (i, p) in img_hist.data.iter_mut().enumerate() {
