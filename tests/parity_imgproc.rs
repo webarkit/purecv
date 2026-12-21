@@ -842,22 +842,53 @@ fn sobel_and_laplacian_large_and_unit_kernels_match_opencv() {
 
 /// OpenCV's `Canny` takes only apertures 3, 5, 7 and -1 (Scharr), whatever `Sobel` accepts:
 /// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L846-L847>.
-/// (Dividing the thresholds by 16 for aperture 7 is #242's.)
+/// Without L2gradient, the bit 1 << 31 of the aperture first turns L2gradient on and is
+/// cleared, so that -1 becomes `i32::MAX` and is rejected:
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L838-L844>.
 #[test]
 fn canny_validates_aperture_like_opencv() {
     let src = pattern_u8(8, 8, 1);
-    for aperture in [0, 1, 2, 4, 9, 11, 31, -3, i32::MIN] {
-        assert!(
-            canny(&src, 50.0, 150.0, aperture, false).is_err(),
-            "aperture {aperture}"
-        );
-    }
-    for aperture in [-1, 3, 5, 7] {
-        assert!(
-            canny(&src, 50.0, 150.0, aperture, false).is_ok(),
-            "aperture {aperture}"
-        );
-    }
+    // imgproc_feature.py, "canny": "aperture_checks" (aperture, l2_gradient, accepted)
+    #[rustfmt::skip]
+    let cases = [
+        (0, false, false),
+        (1, false, false),
+        (2, false, false),
+        (3, false, true),
+        (4, false, false),
+        (5, false, true),
+        (7, false, true),
+        (9, false, false),
+        (11, false, false),
+        (31, false, false),
+        (-1, false, false),
+        (-3, false, false),
+        (i32::MIN, false, false),
+        (i32::MIN | 3, false, true),
+        (i32::MIN | 7, false, true),
+        (i32::MIN | 9, false, false),
+        (0, true, false),
+        (1, true, false),
+        (2, true, false),
+        (3, true, true),
+        (4, true, false),
+        (5, true, true),
+        (7, true, true),
+        (9, true, false),
+        (11, true, false),
+        (31, true, false),
+        (-1, true, true),
+        (-3, true, false),
+        (i32::MIN, true, false),
+        (i32::MIN | 3, true, false),
+        (i32::MIN | 7, true, false),
+        (i32::MIN | 9, true, false),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .filter(|&&(aperture, l2, ok)| canny(&src, 50.0, 150.0, aperture, l2).is_ok() != ok)
+        .collect();
+    assert!(wrong.is_empty(), "differ from OpenCV: {wrong:?}");
 }
 
 /// Extreme derivative orders return `InvalidInput` on both kernel paths; `dx + dy` must not
@@ -1038,44 +1069,43 @@ fn sobel_scharr_laplacian_f64_keep_a_unit_step_on_a_large_baseline() {
     assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
 }
 
-/// `canny` filters an f64 image in f64 too: a unit step gives the same edges on a 2^24
-/// baseline as on 0. OpenCV's `Canny` takes 8-bit images only, so this compares purecv with
-/// itself.
+/// OpenCV's `Canny` takes 8-bit images only (D2 of #268), so an `f64` image, which #289 filtered
+/// in `f64`, is `InvalidInput` (imgproc_feature.py, "canny": "f64_rejected").
 #[test]
-fn canny_f64_finds_a_unit_step_on_a_large_baseline() {
-    let step = |base: f64| {
-        let data: Vec<f64> = (0..12 * 12)
-            .map(|i| if i % 12 < 6 { base } else { base + 1.0 })
-            .collect();
-        Matrix::from_vec(12, 12, 1, data)
-    };
-    let mut failed = Vec::new();
-    for (aperture, low, high) in [
-        (-1, 5.0, 10.0),
-        (3, 1.0, 3.0),
-        (5, 20.0, 40.0),
-        (7, 200.0, 500.0),
-    ] {
-        let expected = canny(&step(0.0), low, high, aperture, false).unwrap();
-        assert!(expected.data.contains(&255), "aperture {aperture}: no edge");
-        let got = canny(&step(16_777_216.0), low, high, aperture, false).unwrap();
-        if got.data != expected.data {
-            failed.push(aperture);
-        }
+fn canny_rejects_f64_input() {
+    let data: Vec<f64> = (0..12 * 12)
+        .map(|i| {
+            if i % 12 < 6 {
+                16_777_216.0
+            } else {
+                16_777_217.0
+            }
+        })
+        .collect();
+    let step = Matrix::from_vec(12, 12, 1, data);
+    for (aperture, l2) in [(-1, true), (3, false), (5, false), (7, false)] {
+        assert!(
+            matches!(
+                canny(&step, 1.0, 3.0, aperture, l2),
+                Err(PureCvError::InvalidInput(_))
+            ),
+            "aperture {aperture}"
+        );
     }
-    assert!(failed.is_empty(), "edges lost at apertures {failed:?}");
 }
 
 /// Images that are not f64 keep the f32 intermediate, so `laplacian` on i16 and u16 (which
-/// widens to f64 internally) and `canny` on i32 and f32 (likewise) give the bits they gave
-/// before #289. This pins purecv, not OpenCV: each value is the 64-bit FNV-1a hash of the
-/// output's little-endian bytes, recorded by running this same test on commit 14bdcf6.
+/// widens to f64 internally) gives the bits it gave before #289. This pins purecv, not OpenCV:
+/// each value is the 64-bit FNV-1a hash of the output's little-endian bytes, recorded by
+/// running this same test on commit 14bdcf6.
 ///
 /// `noise` images mostly saturate; the integer ramps keep the result small enough to show the
-/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31 and
-/// both canny hashes at aperture 7.
+/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31.
+///
+/// `canny` on i32 and f32, pinned here before, is `InvalidInput` now: OpenCV's `Canny` takes
+/// 8-bit images only (imgproc_feature.py, "canny": "i32_rejected", "f32_rejected").
 #[test]
-fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
+fn laplacian_keeps_the_f32_intermediate_and_canny_rejects_other_types() {
     /// splitmix64
     struct Rng(u64);
     impl Rng {
@@ -1143,11 +1173,8 @@ fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
         }
     }
 
-    // canny: 0 or 2 on a 2^24 baseline, exact in i32 and f32; the sums are not exact in f32.
-    for (aperture, i32_hash, f32_hash) in [
-        (5, 0x78e7_f76b_5c14_a3a5, 0x78e7_f76b_5c14_a3a5),
-        (7, 0x7d01_59b1_abca_4c99, 0x7d01_59b1_abca_4c99),
-    ] {
+    // canny: 0 or 2 on a 2^24 baseline in i32 and f32, rejected.
+    for aperture in [5, 7] {
         let mut rng = Rng(200 + aperture as u64);
         let v: Vec<i32> = (0..ROWS * COLS)
             .map(|_| 16_777_216 + 2 * rng.below(2) as i32)
@@ -1155,23 +1182,17 @@ fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
         let (low, high) = (30.0 * aperture as f64, 60.0 * aperture as f64);
         let f = Matrix::from_vec(ROWS, COLS, 1, v.iter().map(|&v| v as f32).collect());
         let s = Matrix::from_vec(ROWS, COLS, 1, v);
-        let got = fnv1a64(
-            canny(&s, low, high, aperture, false)
-                .unwrap()
-                .data
-                .into_iter(),
-        );
-        if got != i32_hash {
-            failed.push(format!("canny i32 k{aperture}: {got:#018x}"));
+        if !matches!(
+            canny(&s, low, high, aperture, false),
+            Err(PureCvError::InvalidInput(_))
+        ) {
+            failed.push(format!("canny i32 k{aperture}: not rejected"));
         }
-        let got = fnv1a64(
-            canny(&f, low, high, aperture, false)
-                .unwrap()
-                .data
-                .into_iter(),
-        );
-        if got != f32_hash {
-            failed.push(format!("canny f32 k{aperture}: {got:#018x}"));
+        if !matches!(
+            canny(&f, low, high, aperture, false),
+            Err(PureCvError::InvalidInput(_))
+        ) {
+            failed.push(format!("canny f32 k{aperture}: not rejected"));
         }
     }
     assert!(failed.is_empty(), "changed since 14bdcf6: {failed:#?}");
@@ -4057,7 +4078,6 @@ fn clahe_u16_rounding_matches_opencv() {
 /// OpenCV: single-pixel edges (`m > left && m >= right` non-maximum suppression on CV_16S
 /// Sobel with BORDER_REPLICATE), and border pixels can be edges.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #242"]
 fn canny_matches_opencv() {
     let sq = square_u8(16, 20, 220, 4, 12);
     assert_eq!(
@@ -4071,6 +4091,582 @@ fn canny_matches_opencv() {
         OCV_CANNY_PATTERN_T100_T200.to_vec(),
         "pattern"
     );
+}
+
+/// `mixed` of imgproc_feature.py: `square_u8(16, 20, 160)` plus the ramp `3 * x`.
+fn mixed_u8() -> Matrix<u8> {
+    let mut m = square_u8(16, 20, 160, 4, 12);
+    for (i, v) in m.data.iter_mut().enumerate() {
+        *v += 3 * (i % 16) as u8;
+    }
+    m
+}
+
+/// `diamond_u8` of imgproc_feature.py: 200 inside `|x - 12| + |y - 11| <= 7`, 30 outside.
+fn diamond_u8() -> Matrix<u8> {
+    let (rows, cols) = (24, 26);
+    let data = (0..rows * cols)
+        .map(|i| {
+            let (y, x) = ((i / cols) as i32, (i % cols) as i32);
+            if (x - 12).abs() + (y - 11).abs() <= 7 {
+                200
+            } else {
+                30
+            }
+        })
+        .collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// `border_u8` of imgproc_feature.py: 12x14, 30, row 0 and column 0 at 200, the corner from
+/// row 9 and column 10 at 160.
+fn border_u8() -> Matrix<u8> {
+    let (rows, cols) = (12, 14);
+    let data = (0..rows * cols)
+        .map(|i| {
+            let (y, x) = (i / cols, i % cols);
+            if y == 0 || x == 0 {
+                200
+            } else if y >= 9 && x >= 10 {
+                160
+            } else {
+                30
+            }
+        })
+        .collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// `blobs_u8` of imgproc_feature.py: 14 discs of hashed centres, radii and levels over hashed
+/// noise, 75x101.
+fn blobs_u8() -> Matrix<u8> {
+    let (rows, cols) = (75u32, 101u32);
+    let mut level = vec![40u32; (rows * cols) as usize];
+    for i in 0..14u32 {
+        let h = ref_hash32(i ^ 0x9e37_79b9);
+        let (cx, cy) = ((h % cols) as i64, ((h >> 8) % rows) as i64);
+        let (r, v) = (3 + ((h >> 16) % 13) as i64, (h >> 24) & 0xdf);
+        for y in 0..rows as i64 {
+            for x in 0..cols as i64 {
+                if (x - cx).pow(2) + (y - cy).pow(2) <= r * r {
+                    level[(y * cols as i64 + x) as usize] = v;
+                }
+            }
+        }
+    }
+    let data = (0..rows * cols)
+        .map(|i| (level[i as usize] + (ref_hash32(i ^ 0x85eb_ca6b) & 0x1f)) as u8)
+        .collect();
+    Matrix::from_vec(rows as usize, cols as usize, 1, data)
+}
+
+/// (name, image, threshold1, threshold2, aperture_size, l2_gradient, OpenCV's output)
+type CannyCase<'a> = (&'a str, &'a Matrix<u8>, f64, f64, i32, bool, &'a [u8]);
+
+/// Runs `canny` on each case and compares the output with OpenCV's exactly.
+fn assert_canny_cases(cases: &[CannyCase]) {
+    let mut failed = Vec::new();
+    for &(name, src, t1, t2, aperture, l2, expected) in cases {
+        match canny(src, t1, t2, aperture, l2) {
+            Ok(got) if (got.rows, got.cols, got.channels) != (src.rows, src.cols, 1) => {
+                failed.push(format!("{name}: shape {}x{}", got.rows, got.cols))
+            }
+            Ok(got) if got.data != expected => {
+                let differ = got.data.iter().zip(expected).filter(|(a, b)| a != b);
+                failed.push(format!("{name}: {} pixels differ", differ.count()));
+            }
+            Ok(_) => {}
+            Err(e) => failed.push(format!("{name}: {e:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// Thresholds as OpenCV: `m > low` and `m > high` (ties), swapped when `low > high`, squared
+/// for L2 after `min(32767, t)`, then `cvFloor` as on x86-64: NaN or a value above `i32::MAX`
+/// gives `i32::MIN`, so every local maximum is an edge; a value below `i32::MIN` wraps to
+/// `i32::MAX`, so nothing is.
+#[test]
+fn canny_thresholds_match_opencv() {
+    use ocv_canny::*;
+    let (sq, mixed, p) = (
+        square_u8(16, 20, 220, 4, 12),
+        mixed_u8(),
+        pattern_u8(8, 8, 1),
+    );
+    let nan = f64::NAN;
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "square_t50_t150_l2",
+            &sq,
+            50.0,
+            150.0,
+            3,
+            true,
+            &SQUARE_T50_T150_L2,
+        ),
+        (
+            "square_t100_t800_l1",
+            &sq,
+            100.0,
+            800.0,
+            3,
+            false,
+            &SQUARE_T100_T800_L1,
+        ),
+        (
+            "square_t799_t801_l1_tie",
+            &sq,
+            799.0,
+            801.0,
+            3,
+            false,
+            &SQUARE_T799_T801_L1_TIE,
+        ),
+        (
+            "square_t800_t800_l1_tie",
+            &sq,
+            800.0,
+            800.0,
+            3,
+            false,
+            &SQUARE_T800_T800_L1_TIE,
+        ),
+        (
+            "square_swapped_thresholds",
+            &sq,
+            150.0,
+            50.0,
+            3,
+            false,
+            &SQUARE_SWAPPED_THRESHOLDS,
+        ),
+        (
+            "mixed_t50_t150",
+            &mixed,
+            50.0,
+            150.0,
+            3,
+            false,
+            &MIXED_T50_T150,
+        ),
+        (
+            "mixed_t50_t150_l2",
+            &mixed,
+            50.0,
+            150.0,
+            3,
+            true,
+            &MIXED_T50_T150_L2,
+        ),
+        (
+            "pattern_t100_t200_l2",
+            &p,
+            100.0,
+            200.0,
+            3,
+            true,
+            &PATTERN_T100_T200_L2,
+        ),
+        (
+            "mixed_huge_thresholds",
+            &mixed,
+            1e10,
+            1e10,
+            3,
+            false,
+            &MIXED_HUGE_THRESHOLDS,
+        ),
+        (
+            "mixed_nan_thresholds",
+            &mixed,
+            nan,
+            nan,
+            3,
+            false,
+            &MIXED_NAN_THRESHOLDS,
+        ),
+        (
+            "mixed_nan_thresholds_l2",
+            &mixed,
+            nan,
+            nan,
+            3,
+            true,
+            &MIXED_NAN_THRESHOLDS_L2,
+        ),
+        (
+            "mixed_negative_thresholds",
+            &mixed,
+            -20.0,
+            -5.0,
+            3,
+            false,
+            &MIXED_NEGATIVE_THRESHOLDS,
+        ),
+        (
+            "mixed_huge_negative_thresholds",
+            &mixed,
+            -1e10,
+            -1e10,
+            3,
+            false,
+            &MIXED_HUGE_NEGATIVE_THRESHOLDS,
+        ),
+        (
+            "mixed_huge_negative_thresholds_l2",
+            &mixed,
+            -1e10,
+            -1e10,
+            3,
+            true,
+            &MIXED_HUGE_NEGATIVE_THRESHOLDS_L2,
+        ),
+    ]);
+}
+
+/// Apertures 5, 7 (CV_16S Sobel scaled by 1/16, thresholds divided by 16) and Scharr, which
+/// OpenCV takes only with L2gradient; `3 | (1 << 31)` is aperture 3 with L2gradient.
+#[test]
+fn canny_apertures_match_opencv() {
+    use ocv_canny::*;
+    let (sq, mixed) = (square_u8(16, 20, 220, 4, 12), mixed_u8());
+    let flag = 3 | i32::MIN;
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "mixed_t20_t60_k5",
+            &mixed,
+            20.0,
+            60.0,
+            5,
+            false,
+            &MIXED_T20_T60_K5,
+        ),
+        (
+            "square_t50_t150_k7",
+            &sq,
+            50.0,
+            150.0,
+            7,
+            false,
+            &SQUARE_T50_T150_K7,
+        ),
+        (
+            "square_t50_t150_k7_l2",
+            &sq,
+            50.0,
+            150.0,
+            7,
+            true,
+            &SQUARE_T50_T150_K7_L2,
+        ),
+        (
+            "mixed_t300_t900_k7",
+            &mixed,
+            300.0,
+            900.0,
+            7,
+            false,
+            &MIXED_T300_T900_K7,
+        ),
+        (
+            "mixed_t300_t900_k7_l2",
+            &mixed,
+            300.0,
+            900.0,
+            7,
+            true,
+            &MIXED_T300_T900_K7_L2,
+        ),
+        (
+            "square_t50_t150_scharr_l2",
+            &sq,
+            50.0,
+            150.0,
+            -1,
+            true,
+            &SQUARE_T50_T150_SCHARR_L2,
+        ),
+        (
+            "mixed_t200_t600_scharr_l2",
+            &mixed,
+            200.0,
+            600.0,
+            -1,
+            true,
+            &MIXED_T200_T600_SCHARR_L2,
+        ),
+        (
+            "square_t50_t150_k3_l2_flag",
+            &sq,
+            50.0,
+            150.0,
+            flag,
+            false,
+            &SQUARE_T50_T150_K3_L2_FLAG,
+        ),
+    ]);
+}
+
+/// Diagonal gradients: the `tan 22.5Â°` integer test and the strict comparisons along both
+/// diagonals.
+#[test]
+fn canny_diagonal_edges_match_opencv() {
+    use ocv_canny::*;
+    let d = diamond_u8();
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "diamond_t50_t150",
+            &d,
+            50.0,
+            150.0,
+            3,
+            false,
+            &DIAMOND_T50_T150,
+        ),
+        (
+            "diamond_t50_t150_l2",
+            &d,
+            50.0,
+            150.0,
+            3,
+            true,
+            &DIAMOND_T50_T150_L2,
+        ),
+    ]);
+}
+
+/// Pixels on the border of the image can be edges (BORDER_REPLICATE Sobel, magnitude 0
+/// outside the image), and images of one row, one column or one pixel.
+#[test]
+fn canny_border_pixels_match_opencv() {
+    use ocv_canny::*;
+    let b = border_u8();
+    let row = Matrix::from_vec(1, 12, 1, [[0u8; 6], [200; 6]].concat());
+    let column = Matrix::from_vec(9, 1, 1, [vec![0u8; 5], vec![200; 4]].concat());
+    let pixel = Matrix::from_vec(1, 1, 1, vec![200u8]);
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "border_t50_t150",
+            &b,
+            50.0,
+            150.0,
+            3,
+            false,
+            &BORDER_T50_T150,
+        ),
+        (
+            "border_t100_t400_k5_l2",
+            &b,
+            100.0,
+            400.0,
+            5,
+            true,
+            &BORDER_T100_T400_K5_L2,
+        ),
+        ("one_row_step", &row, 50.0, 150.0, 3, false, &ONE_ROW_STEP),
+        (
+            "one_column_step",
+            &column,
+            50.0,
+            150.0,
+            3,
+            false,
+            &ONE_COLUMN_STEP,
+        ),
+        ("one_pixel", &pixel, 50.0, 150.0, 3, false, &ONE_PIXEL),
+    ]);
+}
+
+/// A 75x101 image with many edges in every direction, against OpenCV's output (FNV-1a and
+/// number of edge pixels).
+#[test]
+fn canny_large_image_matches_opencv() {
+    let blobs = blobs_u8();
+    // imgproc_feature.py, "canny": "src_blobs_fnv1a32"
+    assert_eq!(fnv1a32(&blobs.data), 1_368_851_452, "the blobs image");
+    let mut failed = Vec::new();
+    // imgproc_feature.py, "canny": (name, t1, t2, aperture, l2, fnv1a32, edges)
+    for (name, t1, t2, aperture, l2, hash, edges) in [
+        (
+            "blobs_t40_t120",
+            40.0,
+            120.0,
+            3,
+            false,
+            3_216_198_945u32,
+            1652,
+        ),
+        ("blobs_t40_t120_l2", 40.0, 120.0, 3, true, 164_830_745, 800),
+        (
+            "blobs_t150_t450_k5",
+            150.0,
+            450.0,
+            5,
+            false,
+            2_628_798_346,
+            2507,
+        ),
+        (
+            "blobs_t600_t1800_k7_l2",
+            600.0,
+            1800.0,
+            7,
+            true,
+            2_425_413_509,
+            2354,
+        ),
+        (
+            "blobs_t150_t450_scharr_l2",
+            150.0,
+            450.0,
+            -1,
+            true,
+            3_876_037_192,
+            985,
+        ),
+    ] {
+        let got = canny(&blobs, t1, t2, aperture, l2).unwrap();
+        let got_edges = got.data.iter().filter(|&&v| v != 0).count();
+        if (fnv1a32(&got.data), got_edges) != (hash, edges) {
+            failed.push(format!(
+                "{name}: FNV-1a {}, {got_edges} edges; OpenCV {hash}, {edges}",
+                fnv1a32(&got.data)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// OpenCV processes bands of rows in parallel and joins the edges in a last serial pass; the
+/// output does not depend on the number of threads.
+#[cfg(feature = "parallel")]
+#[test]
+fn canny_does_not_depend_on_the_number_of_threads() {
+    let blobs = blobs_u8();
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| canny(&blobs, 40.0, 120.0, 3, false).unwrap().data)
+    };
+    let one = run(1);
+    for threads in [2, 3, 7] {
+        assert!(run(threads) == one, "{threads} threads");
+    }
+}
+
+/// OpenCV takes only 8-bit images (canny.cpp L829) and Scharr only with L2gradient. purecv
+/// also rejects more than one channel, where OpenCV takes, at each pixel, the channel of the
+/// largest magnitude ("three_channels_t50_t150"). An image without rows gives an empty output,
+/// as in OpenCV, and one with rows but no columns is an error, as OpenCV's Sobel raises one; an
+/// image whose data is shorter than its size is an error.
+#[test]
+fn canny_rejects_what_opencv_rejects() {
+    let sq = square_u8(16, 20, 220, 4, 12);
+    let invalid =
+        |r: Result<Matrix<u8>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    // imgproc_feature.py, "canny": f32_rejected, i32_rejected, f64_rejected, u16_rejected
+    assert!(invalid(canny(&to_f32(&sq), 50.0, 150.0, 3, false)), "f32");
+    let i32_img: Matrix<i32> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&i32_img, 50.0, 150.0, 3, false)), "i32");
+    let f64_img: Matrix<f64> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&f64_img, 50.0, 150.0, 3, false)), "f64");
+    let u16_img: Matrix<u16> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&u16_img, 50.0, 150.0, 3, false)), "u16");
+    // "scharr_l1_rejected", "k4_rejected"
+    assert!(invalid(canny(&sq, 50.0, 150.0, -1, false)), "scharr L1");
+    assert!(invalid(canny(&sq, 50.0, 150.0, 4, false)), "k4");
+    // "three_channels_t50_t150": OpenCV finds edges; purecv rejects it.
+    assert!(
+        invalid(canny(&pattern_u8(16, 16, 3), 50.0, 150.0, 3, false)),
+        "3 channels"
+    );
+    // "empty_0x0", "empty_0x5": OpenCV returns an empty image.
+    for (rows, cols) in [(0, 0), (0, 5)] {
+        let e = canny(&Matrix::<u8>::new(rows, cols, 1), 50.0, 150.0, 3, false).unwrap();
+        assert_eq!(
+            (e.rows, e.cols, e.data.len()),
+            (rows, cols, 0),
+            "{rows}x{cols}"
+        );
+    }
+    // "empty_5x0": rows without columns reach OpenCV's Sobel, which rejects an empty image.
+    assert!(
+        invalid(canny(&Matrix::<u8>::new(5, 0, 1), 50.0, 150.0, 3, false)),
+        "5x0"
+    );
+    let mut short = square_u8(16, 20, 220, 4, 12);
+    short.data.truncate(100);
+    assert!(invalid(canny(&short, 50.0, 150.0, 3, false)), "short data");
+}
+
+/// OpenCV's canny outputs (`imgproc_feature.py`, "canny"), on the generic path; the dispatched
+/// path gives the same (its "dispatched_path_differs" is empty).
+mod ocv_canny {
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T100_T800_L1: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T799_T801_L1_TIE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T800_T800_L1_TIE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T50_T150: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T50_T150_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T20_T60_K5: [u8; 256] = [0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const PATTERN_T100_T200_L2: [u8; 64] = [255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_SWAPPED_THRESHOLDS: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K7: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_SCHARR_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T200_T600_SCHARR_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K3_L2_FLAG: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K7_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T300_T900_K7: [u8; 256] = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T300_T900_K7_L2: [u8; 256] = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const ONE_PIXEL: [u8; 1] = [0];
+    #[rustfmt::skip]
+    pub const ONE_ROW_STEP: [u8; 12] = [0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const ONE_COLUMN_STEP: [u8; 9] = [0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const DIAMOND_T50_T150: [u8; 624] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const DIAMOND_T50_T150_L2: [u8; 624] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const BORDER_T50_T150: [u8; 168] = [0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const BORDER_T100_T400_K5_L2: [u8; 168] = [0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NAN_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NAN_THRESHOLDS_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NEGATIVE_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_NEGATIVE_THRESHOLDS: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_NEGATIVE_THRESHOLDS_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }
 
 // ---------------------------------------------------------------------------------------

@@ -30,6 +30,7 @@ cv2.ipp.setUseIPP(False)  # measure the generic CPU path
 import numpy as np
 
 from _core_common import dump, tolist  # noqa: E402
+from _features2d_common import fnv1a32, hash32  # noqa: E402
 
 
 def attempt(fn):
@@ -78,6 +79,155 @@ def asymmetric_u8():
     img[1:5, 0:5] = 200
     img[5:9, 7:11] = pattern_u8(9, 11)[5:9, 7:11]
     return img
+
+
+def diamond_u8(rows=24, cols=26):
+    """200 inside |x - 12| + |y - 11| <= 7, 30 outside: edges along both diagonals."""
+    y, x = np.mgrid[0:rows, 0:cols]
+    return np.where(np.abs(x - 12) + np.abs(y - 11) <= 7, 200, 30).astype(np.uint8)
+
+
+def border_u8():
+    """12x14, 30 with row 0 and column 0 at 200 and rows 9.., columns 10.. at 160: edges on
+    the border of the image."""
+    img = np.full((12, 14), 30, np.uint8)
+    img[0, :] = 200
+    img[:, 0] = 200
+    img[9:, 10:] = 160
+    return img
+
+
+def blobs_u8(rows=75, cols=101):
+    """Discs over noise, many edges in every direction; integers only, so that the Rust test
+    rebuilds it. Noise n(y, x) = hash32((y * cols + x) ^ 0x85EBCA6B) & 0x1F; background
+    40 + n; disc i = 0..13 in order, h = hash32(i ^ 0x9E3779B9): centre (h % cols,
+    (h >> 8) % rows), radius 3 + (h >> 16) % 13, level ((h >> 24) & 0xDF) + n, inside
+    (x - cx)^2 + (y - cy)^2 <= r^2."""
+    img = np.empty((rows, cols), np.uint8)
+    noise = [[hash32((y * cols + x) ^ 0x85EBCA6B) & 0x1F for x in range(cols)] for y in range(rows)]
+    level = [[40] * cols for _ in range(rows)]
+    for i in range(14):
+        h = hash32(i ^ 0x9E3779B9)
+        cx, cy, r, v = h % cols, (h >> 8) % rows, 3 + (h >> 16) % 13, (h >> 24) & 0xDF
+        for y in range(rows):
+            for x in range(cols):
+                if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
+                    level[y][x] = v
+    for y in range(rows):
+        for x in range(cols):
+            img[y, x] = level[y][x] + noise[y][x]
+    return img
+
+
+def canny_cases(sq, sq_f32, mixed, img8):
+    """Canny on the generic path (setUseOptimized(False)), and the cases the dispatched path
+    changes. The large blobs image is recorded as the FNV-1a of its output, the number of edge
+    pixels and the shape."""
+    diamond, border, blobs = diamond_u8(), border_u8(), blobs_u8()
+    three = np.dstack([sq, mixed, pattern_u8(16, 16)])
+    stripe = np.zeros((10, 10), np.uint8)  # test_canny of src/imgproc/tests.rs
+    stripe[:, 4:7] = 255
+    calls = {
+        "square_t50_t150": lambda: cv2.Canny(sq, 50, 150),
+        "square_t50_t150_l2": lambda: cv2.Canny(sq, 50, 150, L2gradient=True),
+        "square_t100_t800_l1": lambda: cv2.Canny(sq, 100, 800),
+        "square_t799_t801_l1_tie": lambda: cv2.Canny(sq, 799, 801),
+        "square_t800_t800_l1_tie": lambda: cv2.Canny(sq, 800, 800),
+        "mixed_t50_t150": lambda: cv2.Canny(mixed, 50, 150),
+        "mixed_t50_t150_l2": lambda: cv2.Canny(mixed, 50, 150, L2gradient=True),
+        "mixed_t20_t60_k5": lambda: cv2.Canny(mixed, 20, 60, apertureSize=5),
+        "pattern_t100_t200": lambda: cv2.Canny(img8, 100, 200),
+        "pattern_t100_t200_l2": lambda: cv2.Canny(img8, 100, 200, L2gradient=True),
+        "square_swapped_thresholds": lambda: cv2.Canny(sq, 150, 50),
+        "square_t50_t150_k7": lambda: cv2.Canny(sq, 50, 150, apertureSize=7),
+        "f32_rejected": lambda: cv2.Canny(sq_f32, 50, 150),
+        "k4_rejected": lambda: cv2.Canny(sq, 50, 150, apertureSize=4),
+        # Scharr: -1 has the CV_CANNY_L2_GRADIENT bit (1 << 31), so without L2gradient it
+        # becomes 0x7fffffff and is rejected; 3 | (1 << 31) is 3 with L2gradient.
+        # https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L838-L847
+        "square_t50_t150_scharr_l2": lambda: cv2.Canny(sq, 50, 150, apertureSize=-1, L2gradient=True),
+        "mixed_t200_t600_scharr_l2": lambda: cv2.Canny(mixed, 200, 600, apertureSize=-1, L2gradient=True),
+        "scharr_l1_rejected": lambda: cv2.Canny(sq, 50, 150, apertureSize=-1),
+        "square_t50_t150_k3_l2_flag": lambda: cv2.Canny(sq, 50, 150, apertureSize=3 - 2**31),
+        "square_t50_t150_k7_l2": lambda: cv2.Canny(sq, 50, 150, apertureSize=7, L2gradient=True),
+        "mixed_t300_t900_k7": lambda: cv2.Canny(mixed, 300, 900, apertureSize=7),
+        "mixed_t300_t900_k7_l2": lambda: cv2.Canny(mixed, 300, 900, apertureSize=7, L2gradient=True),
+        "i32_rejected": lambda: cv2.Canny(sq.astype(np.int32), 50, 150),
+        "f64_rejected": lambda: cv2.Canny(sq.astype(np.float64), 50, 150),
+        "u16_rejected": lambda: cv2.Canny(sq.astype(np.uint16), 50, 150),
+        # purecv rejects more than one channel; OpenCV takes, at each pixel, the channel with
+        # the largest magnitude.
+        "three_channels_t50_t150": lambda: cv2.Canny(three, 50, 150),
+        "empty_0x0": lambda: cv2.Canny(np.zeros((0, 0), np.uint8), 50, 150),
+        "empty_0x5": lambda: cv2.Canny(np.zeros((0, 5), np.uint8), 50, 150),
+        "empty_5x0": lambda: cv2.Canny(np.zeros((5, 0), np.uint8), 50, 150),
+        "one_pixel": lambda: cv2.Canny(np.full((1, 1), 200, np.uint8), 50, 150),
+        "one_row_step": lambda: cv2.Canny(np.array([[0] * 6 + [200] * 6], np.uint8), 50, 150),
+        "one_column_step": lambda: cv2.Canny(np.array([[0] * 5 + [200] * 4], np.uint8).T.copy(), 50, 150),
+        "stripe_t50_t150": lambda: cv2.Canny(stripe, 50, 150),
+        "diamond_t50_t150": lambda: cv2.Canny(diamond, 50, 150),
+        "diamond_t50_t150_l2": lambda: cv2.Canny(diamond, 50, 150, L2gradient=True),
+        "border_t50_t150": lambda: cv2.Canny(border, 50, 150),
+        "border_t100_t400_k5_l2": lambda: cv2.Canny(border, 100, 400, apertureSize=5, L2gradient=True),
+        # cvFloor of NaN or of a value outside int: INT_MIN on x86-64 (undefined in OpenCV's
+        # documentation); with L2gradient, std::min(32767.0, NaN) is 32767.
+        "mixed_huge_thresholds": lambda: cv2.Canny(mixed, 1e10, 1e10),
+        "mixed_nan_thresholds": lambda: cv2.Canny(mixed, float("nan"), float("nan")),
+        "mixed_nan_thresholds_l2": lambda: cv2.Canny(mixed, float("nan"), float("nan"), L2gradient=True),
+        "mixed_negative_thresholds": lambda: cv2.Canny(mixed, -20, -5),
+        # below INT_MIN: (int)value is INT_MIN, then INT_MIN > value subtracts 1 and wraps.
+        "mixed_huge_negative_thresholds": lambda: cv2.Canny(mixed, -1e10, -1e10),
+        "mixed_huge_negative_thresholds_l2": lambda: cv2.Canny(mixed, -1e10, -1e10, L2gradient=True),
+    }
+    big = {
+        "blobs_t40_t120": lambda: cv2.Canny(blobs, 40, 120),
+        "blobs_t40_t120_l2": lambda: cv2.Canny(blobs, 40, 120, L2gradient=True),
+        "blobs_t150_t450_k5": lambda: cv2.Canny(blobs, 150, 450, apertureSize=5),
+        "blobs_t600_t1800_k7_l2": lambda: cv2.Canny(blobs, 600, 1800, apertureSize=7, L2gradient=True),
+        "blobs_t150_t450_scharr_l2": lambda: cv2.Canny(blobs, 150, 450, apertureSize=-1, L2gradient=True),
+    }
+
+    def same(a, b):
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+            return a.shape == b.shape and bool((a == b).all())
+        return type(a) is type(b) and (not isinstance(a, str) or a == b)
+
+    def run(fn):
+        try:
+            return fn()
+        except cv2.error as e:
+            return f"cv2.error: {e.code} {e.err}".strip()
+
+    cn = {
+        "src_square": tolist(sq),
+        "src_mixed": tolist(mixed),
+        "src_pattern": tolist(img8),
+        "src_diamond": tolist(diamond),
+        "src_border": tolist(border),
+        "src_blobs_fnv1a32": fnv1a32(blobs.tobytes()),
+    }
+    differs = []
+    for key, fn in {**calls, **big}.items():
+        value = generic(lambda f=fn: run(f))
+        if not same(value, run(fn)):
+            differs.append(key)
+        if key in big:
+            cn[key] = {"fnv1a32": fnv1a32(value.tobytes()), "edges": int((value != 0).sum()), "shape": list(value.shape)}
+        else:
+            cn[key] = tolist(value)
+    cn["dispatched_path_differs"] = differs
+    # Which apertures Canny accepts, with and without L2gradient, on pattern_u8(8, 8):
+    # "ok" or the error. i32::MIN is 1 << 31, CV_CANNY_L2_GRADIENT.
+    imin = -(2**31)
+    apertures = [0, 1, 2, 3, 4, 5, 7, 9, 11, 31, -1, -3, imin, imin | 3, imin | 7, imin | 9]
+    checks = {}
+    for l2 in (False, True):
+        for a in apertures:
+            r = run(lambda a=a, l2=l2: generic(lambda: cv2.Canny(img8, 50, 150, apertureSize=a, L2gradient=l2)))
+            checks[f"{a}_{'l2' if l2 else 'l1'}"] = r if isinstance(r, str) else "ok"
+    cn["aperture_checks"] = checks
+    cn["sobel_dx_16s_square"] = tolist(cv2.Sobel(sq, cv2.CV_16S, 1, 0, ksize=3))
+    return cn
 
 
 def corner_cases(sq, sq_f32, mixed):
@@ -473,23 +623,7 @@ def main() -> None:
     mixed = cv2.add(square_u8(16, 20, 160), ramp)
 
     # --- Canny
-    cn = {"src_square": tolist(sq), "src_mixed": tolist(mixed), "src_pattern": tolist(img8)}
-    cn["square_t50_t150"] = tolist(cv2.Canny(sq, 50, 150))
-    cn["square_t50_t150_l2"] = tolist(cv2.Canny(sq, 50, 150, L2gradient=True))
-    cn["square_t100_t800_l1"] = tolist(cv2.Canny(sq, 100, 800))
-    cn["square_t799_t801_l1_tie"] = tolist(cv2.Canny(sq, 799, 801))
-    cn["square_t800_t800_l1_tie"] = tolist(cv2.Canny(sq, 800, 800))
-    cn["mixed_t50_t150"] = tolist(cv2.Canny(mixed, 50, 150))
-    cn["mixed_t50_t150_l2"] = tolist(cv2.Canny(mixed, 50, 150, L2gradient=True))
-    cn["mixed_t20_t60_k5"] = tolist(cv2.Canny(mixed, 20, 60, apertureSize=5))
-    cn["pattern_t100_t200"] = tolist(cv2.Canny(img8, 100, 200))
-    cn["pattern_t100_t200_l2"] = tolist(cv2.Canny(img8, 100, 200, L2gradient=True))
-    cn["square_swapped_thresholds"] = tolist(cv2.Canny(sq, 150, 50))
-    cn["square_t50_t150_k7"] = tolist(cv2.Canny(sq, 50, 150, apertureSize=7))
-    cn["f32_rejected"] = attempt(lambda: cv2.Canny(sq_f32, 50, 150))
-    cn["k4_rejected"] = attempt(lambda: cv2.Canny(sq, 50, 150, apertureSize=4))
-    cn["sobel_dx_16s_square"] = tolist(cv2.Sobel(sq, cv2.CV_16S, 1, 0, ksize=3))
-    results["canny"] = cn
+    results["canny"] = canny_cases(sq, sq_f32, mixed, img8)
 
     # --- corner responses
     results["corners"] = {

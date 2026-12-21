@@ -255,12 +255,60 @@ mod imgproc_tests {
         }
         let src = Matrix::from_vec(10, 10, 1, data);
 
-        // Edge should be at x=4 and x=7
+        // One-pixel edges at x = 3 and x = 6, on every row: OpenCV keeps the first of two
+        // equal magnitudes (imgproc_feature.py, "canny": "stripe_t50_t150").
         let edges = canny(&src, 50.0, 150.0, 3, false).unwrap();
 
-        assert_eq!(*edges.at(5, 4, 0).unwrap(), 255);
-        assert_eq!(*edges.at(5, 7, 0).unwrap(), 255);
-        assert_eq!(*edges.at(5, 0, 0).unwrap(), 0);
+        let row = [0, 0, 0, 255, 0, 0, 255, 0, 0, 0];
+        assert_eq!(edges.data, row.repeat(10));
+    }
+
+    /// Canny's CV_16S Sobel on the square of the parity tests (20, with 220 in rows and columns
+    /// 4..12), against `cv2.Sobel(sq, cv2.CV_16S, 1, 0, ksize=3)` (imgproc_feature.py, "canny":
+    /// "sobel_dx_16s_square"); its border, reflect-101, gives the same values as replicate on
+    /// this image. The image is symmetric, so dy is the transpose of dx.
+    #[test]
+    fn test_canny_sobel_16s() {
+        #[rustfmt::skip]
+        const DX: [i16; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 200, 0, 0, 0, 0, 0, 0, -200, -200, 0, 0, 0, 0, 0, 0, 600, 600, 0, 0, 0, 0, 0, 0, -600, -600, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 600, 600, 0, 0, 0, 0, 0, 0, -600, -600, 0, 0, 0, 0, 0, 0, 200, 200, 0, 0, 0, 0, 0, 0, -200, -200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut sq = vec![20u8; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                sq[y * 16 + x] = 220;
+            }
+        }
+        let (dx, dy) = crate::imgproc::edge::canny_sobel_16s(&sq, 16, 16, 3).unwrap();
+        assert_eq!(dx, DX);
+        let dy_t: Vec<i16> = (0..256).map(|i| dy[(i % 16) * 16 + i / 16]).collect();
+        assert_eq!(dy_t, DX);
+    }
+
+    /// Canny from derivatives: dx and dy must both hold rows * cols values.
+    #[test]
+    fn test_canny_16s_rejects_wrong_sizes() {
+        use crate::imgproc::edge::canny_16s;
+        let (a, b) = (vec![0i16; 12], vec![0i16; 11]);
+        assert!(canny_16s(&a, &a, 3, 4, 1.0, 2.0, false).is_ok());
+        for (dx, dy, rows, cols) in [
+            (&a, &b, 3, 4),
+            (&b, &a, 3, 4),
+            (&b, &b, 3, 4),
+            (&a, &a, 4, 4),
+        ] {
+            assert!(
+                matches!(
+                    canny_16s(dx, dy, rows, cols, 1.0, 2.0, false),
+                    Err(PureCvError::InvalidInput(_))
+                ),
+                "{} {} {rows}x{cols}",
+                dx.len(),
+                dy.len()
+            );
+        }
+        assert!(matches!(
+            canny_16s(&a, &a, usize::MAX, 2, 1.0, 2.0, false),
+            Err(PureCvError::InvalidInput(_))
+        ));
     }
 
     #[test]
