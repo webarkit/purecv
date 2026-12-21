@@ -17,6 +17,7 @@ Run from the repository root:
 """
 
 import os
+import re
 import sys
 
 import cv2
@@ -766,6 +767,137 @@ def hough_circles_cases(ring):
     return out
 
 
+def lines_wide_u8():
+    """64x48 (48 rows): 255 on the columns x = 3, 9 and 21 (odd, so that rho 2 at theta 0 gives
+    the cvRound ties j / 2 = k + 0.5), on the rows y = 10 and 31, and on the diagonal y = x;
+    0 elsewhere. Lines of 48 votes at several angles and radii, so that equal votes are ordered
+    by accumulator index."""
+    img = np.zeros((48, 64), np.uint8)
+    img[:, [3, 9, 21]] = 255
+    img[[10, 31], :] = 255
+    for i in range(48):
+        img[i, i] = 255
+    return img
+
+
+def compute_numangle(min_theta, max_theta, theta_step):
+    """computeNumangle (hough.cpp L72-L81), recorded next to the cases that pin its last-angle
+    rule: theta_step is the float theta HoughLines passes, as a double."""
+    theta_step = float(np.float32(theta_step))
+    n = int(np.floor((max_theta - min_theta) / theta_step)) + 1
+    if n > 1 and abs(np.pi - (n - 1) * theta_step) < theta_step / 2:
+        n -= 1
+    return n
+
+
+def hough_lines_cases(lines_img):
+    """HoughLines (HoughLinesStandard) on the generic path; "dispatched_path_differs" lists the
+    cases the dispatched path changes. Each case is the (rho, theta) list, [] for no line, or the
+    cv2.error (its code, or its text for a C++ std exception, which has none). purecv rejects every rho and theta that
+    is not finite and positive: cv2 raises -215 (`s >= 0`, a negative accumulator size) for some
+    of them and, depending on the image size, returns no lines, NaN angles or lines, or raises
+    std::bad_array_new_length for others (the "deviation_*" cases).
+
+    Not run: a negative rho with numrho = cvRound((2(w + h) + 1) / rho) = -2, for example -40,
+    -50 and -54 here (81 / -54 = -1.5 rounds to -2). The accumulator is then Mat::zeros(n, 0),
+    which has no data, and the votes write through its null pointer: on the measured Windows
+    build cv2 raised "Unknown C++ exception from OpenCV code" for -40, -50 and -54 (the access
+    violation, caught by the binding's catch (...)); elsewhere it may crash."""
+    wide = lines_wide_u8()
+    nan, inf = float("nan"), float("inf")
+    pi = np.pi
+
+    def hl(img, rho, theta, thr, mn=0.0, mx=pi):
+        return lambda: cv2.HoughLines(img, rho, theta, thr, min_theta=mn, max_theta=mx)
+
+    calls = {
+        # rho or theta not finite and positive: cv2 raises -215 for these...
+        "rho_0": hl(lines_img, 0, pi / 180, 15),
+        "rho_m0_5": hl(lines_img, -0.5, pi / 180, 15),
+        "rho_m1": hl(lines_img, -1, pi / 180, 15),
+        "rho_nan": hl(lines_img, nan, pi / 180, 15),
+        "rho_1em9": hl(lines_img, 1e-9, pi / 180, 15),
+        "theta_0": hl(lines_img, 1, 0, 15),
+        "theta_m0_1": hl(lines_img, 1, -0.1, 15),
+        "theta_nan": hl(lines_img, 1, nan, 15),
+        "theta_1em12": hl(lines_img, 1, 1e-12, 15),
+        # theta -1.2 and -3: numangle = cvFloor(pi / theta) + 1 = -2 and -1, so AutoBuffer of a
+        # negative size raises std::bad_array_new_length (a cv2.error without a code)
+        "theta_m1_2": hl(lines_img, 1, -1.2, 15),
+        "theta_m3": hl(lines_img, 1, -3.0, 15),
+        # ...and accepts these (purecv: InvalidInput, a documented deviation): numrho =
+        # cvRound(81 / rho) = -1 (rho -55, -100) or 0 (-162: -0.5 rounds to 0; -200), whose
+        # votes stay inside the accumulator of (numangle + 2) x (numrho + 2) cells, and no
+        # radius is searched; numangle 0 for a negative theta larger than max_theta - min_theta
+        # in magnitude (-3.2, -10), no angle; numangle 1 for min == max; NaN angles
+        "deviation_rho_m55": hl(lines_img, -55, pi / 180, 15),
+        "deviation_rho_m100": hl(lines_img, -100, pi / 180, 15),
+        "deviation_rho_m162": hl(lines_img, -162, pi / 180, 15),
+        "deviation_rho_m200": hl(lines_img, -200, pi / 180, 15),
+        "deviation_rho_m1e6": hl(lines_img, -1e6, pi / 180, 15),
+        "deviation_rho_minf": hl(lines_img, -inf, pi / 180, 15),
+        "deviation_rho_inf": hl(lines_img, inf, pi / 180, 15),
+        "deviation_theta_inf": hl(lines_img, 1, inf, 1),
+        "deviation_theta_m3_2": hl(lines_img, 1, -3.2, 1),
+        "deviation_theta_m10": hl(lines_img, 1, -10, 1),
+        "deviation_theta_m0_1_min_eq_max": hl(lines_img, 1, -0.1, 1, 0.5, 0.5),
+        # CV_CheckGE(max_theta, min_theta), L143: also false for a NaN
+        "min_theta_nan": hl(lines_img, 1, pi / 180, 15, nan, 1.0),
+        "max_theta_nan": hl(lines_img, 1, pi / 180, 15, 0.0, nan),
+        # accepted: one angle, angles outside [0, pi], threshold <= 0
+        "min_eq_max_0_5_t1": hl(lines_img, 1, pi / 180, 1, 0.5, 0.5),
+        "min_m0_5_max_1_t10": hl(lines_img, 1, pi / 180, 10, -0.5, 1.0),
+        "min_0_max_4_t10": hl(lines_img, 1, pi / 180, 10, 0.0, 4.0),
+        "min_m2_max_m0_5_t10": hl(lines_img, 1, pi / 180, 10, -2.0, -0.5),
+        "theta_pi4_t0": hl(lines_img, 1, pi / 4, 0),
+        "theta_pi4_tm5": hl(lines_img, 1, pi / 4, -5),
+        # computeNumangle's last-angle rule: pi / 8 gives floor(8) + 1 = 9 angles and drops the
+        # 9th (theta = pi, the vertical line again); pi / 4.6 keeps floor(4.6) + 1 = 5; the same
+        # rule on the range [0.3, 0.3 + pi]
+        "theta_pi8_t10": hl(lines_img, 1, pi / 8, 10),
+        "theta_pi4_6_t5": hl(lines_img, 1, pi / 4.6, 5),
+        "theta_pi8_t10_min_0_3_max_0_3_pi": hl(lines_img, 1, pi / 8, 10, 0.3, 0.3 + pi),
+        # rho 0.5 and 2; with rho 2 and theta 0 only, j * 0.5 rounds half to even
+        "rho0_5_theta_pi180_t15": hl(lines_img, 0.5, pi / 180, 15),
+        "wide_rho2_theta0_only_t5": hl(wide, 2, pi / 180, 5, 0.0, 0.0),
+        # equal votes in several orders: lines of 48 votes at theta 0 (three radii) and 3pi/4
+        "wide_rho1_theta_pi180_t30": hl(wide, 1, pi / 180, 30),
+        "wide_rho2_theta_pi90_t20": hl(wide, 2, pi / 90, 20),
+        "empty_0x0": hl(np.zeros((0, 0), np.uint8), 1, pi / 180, 15),
+    }
+
+    def value(fn):
+        try:
+            r = fn()
+        except cv2.error as e:
+            # The binding sets code and err on the cv2.error class, and only for a cv::Exception:
+            # after a C++ std exception they still hold the last cv::Exception's. Read the text.
+            m = re.search(r"error: \((-?\d+):", str(e))
+            return f"cv2.error: {m.group(1)}" if m else f"cv2.error: {e}"
+        return [] if r is None else r.reshape(-1, 2)
+
+    def same(a, b):
+        if isinstance(a, str) or isinstance(b, str):
+            return a == b
+        a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+        return a.shape == b.shape and np.array_equal(a, b, equal_nan=True)
+
+    out = {
+        "src_wide_fnv1a32": fnv1a32(wide.tobytes()),
+        "numangle_pi8": compute_numangle(0.0, pi, pi / 8),
+        "numangle_pi4_6": compute_numangle(0.0, pi, pi / 4.6),
+        "numangle_pi8_min_0_3_max_0_3_pi": compute_numangle(0.3, 0.3 + pi, pi / 8),
+    }
+    dispatched = []
+    for key, fn in calls.items():
+        ref = generic(lambda f=fn: value(f))
+        if not same(ref, value(fn)):
+            dispatched.append(key)
+        out[key] = ref if isinstance(ref, str) else tolist(ref)
+    out["dispatched_path_differs"] = dispatched
+    return out
+
+
 def main() -> None:
     results = {}
 
@@ -809,6 +941,7 @@ def main() -> None:
     hl["rho1_theta_pi180_t100_none"] = attempt(lambda: cv2.HoughLines(lines_img, 1, np.pi / 180, 100))
     hl["min_theta_gt_max_rejected"] = attempt(lambda: cv2.HoughLines(lines_img, 1, np.pi / 180, 15, min_theta=2.0, max_theta=1.0))
     hl["numangle_pi_over_pi180"] = int(np.floor(np.pi / (np.pi / 180)) + 1)
+    hl.update(hough_lines_cases(lines_img))
     results["hough_lines"] = hl
 
     # --- HoughLinesP (deterministic in OpenCV: RNG seeded with (uint64)-1)

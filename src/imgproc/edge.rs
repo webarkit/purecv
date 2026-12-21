@@ -258,7 +258,7 @@ fn div16_round_half_even(n: i32) -> i32 {
 /// `INT_MIN` for NaN and for values out of range; one is subtracted when that is above `value`,
 /// so that a value below `INT_MIN` wraps to `INT_MAX`.
 /// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/include/opencv2/core/fast_math.hpp#L231-L249>
-fn cv_floor(value: f64) -> i32 {
+pub(crate) fn cv_floor(value: f64) -> i32 {
     let t = Float::trunc(value);
     let i = if (-2_147_483_648.0..=2_147_483_647.0).contains(&t) {
         t as i32

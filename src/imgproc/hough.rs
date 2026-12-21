@@ -43,7 +43,7 @@ use crate::core::constants::CV_PI;
 use crate::core::error::{PureCvError, Result};
 use crate::core::saturate::round_half_even;
 use crate::core::Matrix;
-use crate::imgproc::edge::{canny_16s, canny_sobel_16s};
+use crate::imgproc::edge::{canny_16s, canny_sobel_16s, cv_floor};
 use crate::imgproc::geometric::cv_round_f32;
 
 #[cfg(feature = "parallel")]
@@ -52,15 +52,54 @@ use rayon::prelude::*;
 /// Finds lines in a binary image using the standard Hough transform.
 ///
 /// # Arguments
-/// * `image` - 8-bit, single-channel binary source image.
+/// * `image` - 8-bit, single-channel binary source image; every non-zero pixel votes.
 /// * `rho` - Distance resolution of the accumulator in pixels.
 /// * `theta` - Angle resolution of the accumulator in radians.
-/// * `threshold` - Accumulator threshold parameter. Only those lines are returned that get enough votes.
-/// * `min_theta` - For standard and multi-scale Hough transform, minimum angle to check for lines.
-/// * `max_theta` - For standard and multi-scale Hough transform, maximum angle to check for lines.
+/// * `threshold` - Accumulator threshold: only lines with more votes are returned. Zero and
+///   negative values are accepted, as in OpenCV (every local maximum is returned).
+/// * `min_theta` - Minimum angle to check for lines.
+/// * `max_theta` - Maximum angle to check for lines; it may equal `min_theta` (one angle),
+///   and both may lie outside `[0, pi]`.
 ///
 /// # Returns
-/// A vector of `[f32; 2]` representing `(rho, theta)` for each detected line.
+/// `(rho, theta)` for each detected line, sorted by decreasing votes, then by accumulator
+/// index (angle first, then radius), as OpenCV 4.10.0 returns them.
+///
+/// It is a port of OpenCV 4.10.0's `HoughLinesStandard` (scalar path) with the arguments of
+/// the public `HoughLines`, which converts `rho` and `theta` to `f32`: `computeNumangle` angles
+/// (the last one is dropped when it is about `pi` away from the first),
+/// `cvRound((2 * (w + h) + 1) / rho)` radius bins, the `f32` sine and cosine table of
+/// `createTrigTable` (the angle accumulated in `f32`), votes at `cvRound` (half to even) of
+/// `x * cos + y * sin`, OpenCV's local-maximum test above `threshold`, the order of
+/// `hough_cmp_gt`, and the `f32` output formulas. The output is the same as OpenCV's, bit for
+/// bit.
+///
+/// Unlike OpenCV:
+/// - a `rho` or `theta` that is not finite and positive (as `f32`) is `InvalidInput`. With
+///   `s = 2 * (w + h) + 1`, OpenCV raises an error for most of them (a negative accumulator
+///   size: `rho` 0, NaN or tiny, a negative `rho` with `s / |rho| > 2.5`, `theta` 0, NaN or
+///   tiny, most negative `theta`s; `std::bad_array_new_length` when a negative `theta` gives
+///   -1 or -2 angles). For the others it returns no lines (a negative `rho` with
+///   `s / |rho| < 1.5`, an infinite `rho`, a negative `theta` larger than
+///   `max_theta - min_theta` in magnitude, which gives no angle), lines with NaN angles (an
+///   infinite `theta`) or lines (a negative `theta` when `min_theta == max_theta`). For
+///   `1.5 <= s / |rho| <= 2.5` its accumulator has no cells and its votes write through a null
+///   pointer;
+/// - the multi-scale variant (`srn`, `stn`) and the vote count of each line
+///   (`HoughLinesWithAccumulator`) are not supported. There is no `lines_max`, as in the
+///   public `HoughLines`, which passes `INT_MAX`.
+///
+/// References:
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L908-L928>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L120-L229>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L61-L108>
+///
+/// # Errors
+/// [`PureCvError::InvalidInput`] for a multi-channel image, one whose data is shorter than
+/// `rows * cols`, or one whose `2 * (cols + rows) + 1` overflows `usize`; for a `rho` or `theta` that is not finite and positive (see above); for
+/// `min_theta > max_theta` or a NaN one (`CV_CheckGE`, L143); and where OpenCV's accumulator
+/// gets a negative size (`Mat::zeros`, L175) or cannot be allocated: too many angles or radius
+/// bins for `i32`, or for memory. An empty image is accepted and has no lines, as in OpenCV.
 pub fn hough_lines(
     image: &Matrix<u8>,
     rho: f64,
@@ -71,90 +110,159 @@ pub fn hough_lines(
 ) -> Result<Vec<[f32; 2]>> {
     if image.channels != 1 {
         return Err(PureCvError::InvalidInput(
-            "hough_lines requires single-channel 8-bit image".into(),
+            "hough_lines requires a single-channel 8-bit image".into(),
         ));
     }
-
-    if min_theta >= max_theta {
+    let (width, height) = (image.cols, image.rows);
+    let len = width
+        .checked_mul(height)
+        .filter(|&len| len <= image.data.len())
+        .ok_or_else(|| {
+            PureCvError::InvalidInput("hough_lines needs an image with rows * cols pixels".into())
+        })?;
+    let (rho, theta) = hough_steps("hough_lines", rho, theta)?;
+    // HoughLinesStandard, L143: false for a NaN too.
+    if !matches!(
+        max_theta.partial_cmp(&min_theta),
+        Some(Ordering::Greater | Ordering::Equal)
+    ) {
         return Err(PureCvError::InvalidInput(
-            "min_theta must be strictly less than max_theta".into(),
+            "hough_lines: max_theta must be greater than or equal to min_theta".into(),
         ));
     }
 
-    let width = image.cols;
-    let height = image.rows;
-
-    let mut numangle = ((max_theta - min_theta) / theta).floor() as usize + 1;
-    if numangle > 1 && (CV_PI - (numangle as f64 - 1.0) * theta).abs() < theta / 2.0 {
-        numangle -= 1;
-    }
-
-    let max_rho = (width + height) as f64;
-    let min_rho = -max_rho;
-    let numrho = ((max_rho - min_rho) / rho).round() as usize + 1;
-
+    // L130 and L140-L146
     let irho = 1.0 / rho;
-    let mut tab_sin = vec![0f32; numangle];
-    let mut tab_cos = vec![0f32; numangle];
+    let numangle = compute_numangle(min_theta, max_theta, f64::from(theta));
+    // (max_rho - min_rho) + 1 = 2 * (w + h) + 1, an int in OpenCV: the fields of a Matrix are
+    // public, so it is checked here.
+    let span = width
+        .checked_add(height)
+        .and_then(|s| s.checked_mul(2))
+        .and_then(|s| s.checked_add(1))
+        .ok_or_else(|| PureCvError::InvalidInput("hough_lines: the image is too large".into()))?;
+    let numrho = cv_round_f32(span as f32 / rho);
+    // Mat::zeros of (numangle + 2) x (numrho + 2), L175: CV_Assert(s >= 0) in matrix.cpp L246.
+    let (rows, stride) = match (numangle.checked_add(2), numrho.checked_add(2)) {
+        (Some(rows), Some(stride)) if numangle >= 1 && numrho >= 0 => {
+            (rows as usize, stride as usize)
+        }
+        _ => {
+            return Err(PureCvError::InvalidInput(
+                "hough_lines: rho and theta give an accumulator of negative size".into(),
+            ))
+        }
+    };
+    let numangle = numangle as usize;
+    let mut accum = zeroed_vec::<i32>(rows.checked_mul(stride), "hough_lines")?;
+    let mut tab_sin = zeroed_vec::<f32>(Some(numangle), "hough_lines")?;
+    let mut tab_cos = zeroed_vec::<f32>(Some(numangle), "hough_lines")?;
 
-    let mut ang = min_theta;
-    for n in 0..numangle {
-        tab_sin[n] = (ang.sin() * irho) as f32;
-        tab_cos[n] = (ang.cos() * irho) as f32;
+    // createTrigTable, L83-L93: the angle is accumulated in f32.
+    let mut ang = min_theta as f32;
+    for (s, c) in tab_sin.iter_mut().zip(tab_cos.iter_mut()) {
+        *s = (Float::sin(f64::from(ang)) * f64::from(irho)) as f32;
+        *c = (Float::cos(f64::from(ang)) * f64::from(irho)) as f32;
         ang += theta;
     }
 
-    let mut accum = vec![0i32; (numangle + 2) * (numrho + 2)];
-
-    // Stage 1. Fill accumulator
-    for i in 0..height {
-        let row_offset = i * width;
-        for j in 0..width {
-            let px = image.data[row_offset + j];
-            if px != 0 {
-                for n in 0..numangle {
-                    let r = (j as f32 * tab_cos[n] + i as f32 * tab_sin[n]).round() as isize;
-                    let r_idx = r + ((numrho as isize - 1) / 2);
-                    let idx = (n + 1) * (numrho + 2) + (r_idx as usize) + 1;
-                    accum[idx] += 1;
+    // Stage 1, L186-L197. OpenCV writes wherever the index points; for a finite positive rho
+    // it stays inside the accumulator, and purecv drops a vote that would not.
+    let offset = (numrho - 1) / 2;
+    let stride_i = stride as isize;
+    for (i, row) in image.data[..len].chunks_exact(width.max(1)).enumerate() {
+        let y = i as f32;
+        for (j, &px) in row.iter().enumerate() {
+            if px == 0 {
+                continue;
+            }
+            let x = j as f32;
+            for (n, (&c, &s)) in tab_cos.iter().zip(tab_sin.iter()).enumerate() {
+                let r = cv_round_f32(x * c + y * s).wrapping_add(offset);
+                let idx = (n as isize + 1) * stride_i + r as isize + 1;
+                if let Some(cell) = usize::try_from(idx).ok().and_then(|k| accum.get_mut(k)) {
+                    *cell += 1;
                 }
             }
         }
     }
 
-    // Stage 2. Find local maximums
+    // Stage 2, findLocalMaximums (L95-L108), L199-L200.
     let mut sort_buf = Vec::new();
-    for r in 0..numrho {
+    for r in 0..numrho as usize {
         for n in 0..numangle {
-            let base = (n + 1) * (numrho + 2) + r + 1;
-            let val = accum[base];
-            if val > threshold
-                && val > accum[base - 1]
-                && val >= accum[base + 1]
-                && val > accum[base - numrho - 2]
-                && val >= accum[base + numrho + 2]
+            let base = (n + 1) * stride + r + 1;
+            let a = accum[base];
+            if a > threshold
+                && a > accum[base - 1]
+                && a >= accum[base + 1]
+                && a > accum[base - stride]
+                && a >= accum[base + stride]
             {
-                sort_buf.push((base, val));
+                sort_buf.push(base);
             }
         }
     }
 
-    // Stage 3. Sort the detected lines by accumulator value descending
-    sort_buf.sort_by_key(|b| core::cmp::Reverse(b.1));
+    // Stage 3, L202-L203.
+    sort_hough_cmp_gt(&mut sort_buf, &accum);
 
-    // Stage 4. Format output
-    let mut lines = Vec::with_capacity(sort_buf.len());
-    let scale = 1.0 / (numrho as f64 + 2.0);
-
-    for (idx, _val) in sort_buf {
-        let n = ((idx as f64) * scale).floor() as usize - 1;
-        let r = idx - (n + 1) * (numrho + 2) - 1;
-        let rho_val = ((r as f64) - (numrho as f64 - 1.0) / 2.0) * rho;
-        let angle_val = min_theta + (n as f64) * theta;
-        lines.push([rho_val as f32, angle_val as f32]);
-    }
-
+    // Stage 4, L205-L228, all in f32 but the index arithmetic.
+    let scale = 1.0 / f64::from(numrho + 2);
+    let half = (numrho - 1) as f32 * 0.5;
+    let min_theta = min_theta as f32;
+    let lines = sort_buf
+        .iter()
+        .map(|&idx| {
+            let n = cv_floor(idx as f64 * scale) - 1;
+            let r = idx as i64 - i64::from(n + 1) * stride as i64 - 1;
+            [(r as f32 - half) * rho, min_theta + n as f32 * theta]
+        })
+        .collect();
     Ok(lines)
+}
+
+/// `rho` and `theta` of the Hough line transforms as the `f32` OpenCV converts them to; both
+/// must be finite and positive (`InvalidInput` otherwise, a deviation documented in
+/// [`hough_lines`]).
+fn hough_steps(name: &str, rho: f64, theta: f64) -> Result<(f32, f32)> {
+    let (rho, theta) = (rho as f32, theta as f32);
+    if rho.is_finite() && rho > 0.0 && theta.is_finite() && theta > 0.0 {
+        Ok((rho, theta))
+    } else {
+        Err(PureCvError::InvalidInput(alloc::format!(
+            "{name}: rho and theta must be finite and positive"
+        )))
+    }
+}
+
+/// `computeNumangle`: the number of angles from `min_theta` to `max_theta`, without the last
+/// one when it is about `pi` away from the first (so that a line is not found twice).
+/// `cvFloor` gives `i32::MIN` for NaN and values out of range, as on x86-64.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L71-L81>
+fn compute_numangle(min_theta: f64, max_theta: f64, theta_step: f64) -> i32 {
+    let mut numangle = cv_floor((max_theta - min_theta) / theta_step).wrapping_add(1);
+    if numangle > 1 && Float::abs(CV_PI - f64::from(numangle - 1) * theta_step) < theta_step / 2.0 {
+        numangle -= 1;
+    }
+    numangle
+}
+
+/// `hough_cmp_gt`: more votes first, then the smaller accumulator index (a total order).
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/hough.cpp#L61-L69>
+fn sort_hough_cmp_gt(indices: &mut [usize], accum: &[i32]) {
+    indices.sort_unstable_by(|&l, &r| accum[r].cmp(&accum[l]).then(l.cmp(&r)));
+}
+
+/// `len` zeroed values, or `InvalidInput` when `len` overflowed or cannot be allocated, where
+/// OpenCV fails to allocate its buffer.
+fn zeroed_vec<T: Clone + Default>(len: Option<usize>, name: &str) -> Result<Vec<T>> {
+    let err = || PureCvError::InvalidInput(alloc::format!("{name}: accumulator too large"));
+    let len = len.ok_or_else(err)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| err())?;
+    v.resize(len, T::default());
+    Ok(v)
 }
 
 /// Finds line segments in a binary image using the probabilistic Hough transform.
@@ -555,8 +663,7 @@ pub fn hough_circles(
     if centers.is_empty() {
         return Ok(Vec::new());
     }
-    // hough_cmp_gt: more votes first, then the smaller index.
-    centers.sort_unstable_by(|&l, &r| accum[r].cmp(&accum[l]).then(l.cmp(&r)));
+    sort_hough_cmp_gt(&mut centers, &accum);
 
     let center_of = |ofs: usize| {
         let (y, x) = (ofs / astep, ofs % astep);

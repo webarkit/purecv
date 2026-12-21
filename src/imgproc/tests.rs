@@ -1555,6 +1555,20 @@ mod imgproc_tests {
     // -------------------------------------------------------------------
 
     #[test]
+    fn test_hough_lines_rejects_a_size_that_overflows() {
+        // The fields are public: 0 rows pass the rows * cols check, but 2 * (w + h) + 1
+        // overflows. No allocation.
+        let src = Matrix::<u8> {
+            rows: 0,
+            cols: usize::MAX,
+            channels: 1,
+            data: Vec::new(),
+        };
+        let got = hough_lines(&src, 1.0, CV_PI / 180.0, 5, 0.0, CV_PI);
+        assert!(matches!(got, Err(PureCvError::InvalidInput(_))), "{got:?}");
+    }
+
+    #[test]
     fn test_hough_lines() {
         let mut data = vec![0u8; 100];
         // Draw a diagonal line
