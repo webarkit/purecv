@@ -6,7 +6,7 @@ use purecv_wasm::{
     hist_cmp_chisqr_alt, hist_cmp_correl, hist_cmp_intersect, hist_cmp_kl_div, median_blur,
     rodrigues_wasm, solve_pnp_wasm, Mat, MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
-use purecv_wasm::{wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
+use purecv_wasm::{canny, wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
 use wasm_bindgen_test::*;
 
 #[wasm_bindgen_test]
@@ -356,4 +356,32 @@ fn test_hist_cmp_constants_match_opencv() {
     }
     assert!(compare_hist(&h1, &h2, 6).is_err());
     assert!(compare_hist(&h1, &h2, -1).is_err());
+}
+
+/// `canny` takes 8-bit images only, as OpenCV's `Canny` and `cv.Canny` (#242). Expected edges:
+/// `scripts/opencv_ref/imgproc_feature.py`, "canny" (`pattern_u8(8, 8)`, thresholds 100 and
+/// 200, aperture 3), the same vector as `OCV_CANNY_PATTERN_T100_T200` in
+/// `tests/parity_imgproc.rs`.
+#[wasm_bindgen_test]
+fn test_canny_u8_matches_opencv() {
+    // pattern_u8(8, 8) of the script: ((7 * y + 13 * x) * 37) % 256.
+    let data: Vec<u8> = (0..64usize)
+        .map(|i| (((7 * (i / 8) + 13 * (i % 8)) * 37) % 256) as u8)
+        .collect();
+    let src = Mat::from_u8_data(8, 8, 1, &data).unwrap();
+    let edges = canny(&src, 100.0, 200.0, 3, false).unwrap();
+    let mut expected = vec![0u8; 64];
+    for y in 0..8 {
+        expected[y * 8] = 255;
+    }
+    assert_eq!(edges.data_u8().unwrap(), expected);
+}
+
+/// A pin, green before the binding took u8: the script's "canny" case "f32_rejected" (`cv2.Canny`
+/// raises on a float image), and the Rust `edge::canny` already rejected f32, which the old
+/// f32-first binding reached. It keeps the f32 rejection from coming back.
+#[wasm_bindgen_test]
+fn test_canny_rejects_f32() {
+    let f = Mat::from_f32_data(8, 8, 1, &[10.0f32; 64]).unwrap();
+    assert!(canny(&f, 100.0, 200.0, 3, false).is_err());
 }

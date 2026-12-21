@@ -1006,10 +1006,14 @@ fn border_type_from_i32(bt: i32) -> Result<BorderTypes, JsError> {
     }
 }
 
-/// Canny edge detection.  Input must be single-channel f32.
-/// Returns a u8 edge map.
+/// Canny edge detection, as OpenCV's `Canny` (and `cv.Canny` in opencv.js).
 ///
-/// * `aperture_size` – Sobel kernel size: 3 (default), 5, 7, or -1 for Scharr.
+/// Input must be an 8-bit (u8) single-channel Mat; other depths are rejected, so convert an
+/// f32 Mat first with `convertTo("u8")`. Returns a u8 edge map (255 on edges, 0 elsewhere).
+///
+/// * `aperture_size` – Sobel kernel size: 3, 5, 7, or -1 for Scharr. For 7 the thresholds are
+///   divided by 16, as OpenCV does. As in OpenCV, -1 is only accepted with `l2_gradient`
+///   set to true.
 /// * `l2_gradient`   – Use L₂ norm (true) or L₁ norm (false).
 #[wasm_bindgen(js_name = "canny")]
 pub fn canny(
@@ -1019,7 +1023,7 @@ pub fn canny(
     aperture_size: i32,
     l2_gradient: bool,
 ) -> Result<Mat, JsError> {
-    let m = require_f32(src, "canny")?;
+    let m = require_u8(src, "canny")?;
     let result = edge::canny(m, threshold1, threshold2, aperture_size, l2_gradient)
         .map_err(|e| JsError::new(&format!("{e}")))?;
     Ok(Mat {
@@ -1657,13 +1661,15 @@ pub fn wasm_build_pyramid(
 ///
 /// Input must be a single-channel u8 binary image (e.g. Canny output).
 ///
-/// * `rho`       – Distance resolution of the accumulator in pixels.
-/// * `theta`     – Angle resolution of the accumulator in radians.
+/// * `rho`       – Distance resolution of the accumulator in pixels (finite and positive).
+/// * `theta`     – Angle resolution of the accumulator in radians (finite and positive).
 /// * `threshold` – Accumulator threshold; only lines with enough votes are returned.
 /// * `min_theta` – Minimum angle to check for lines (radians).
-/// * `max_theta` – Maximum angle to check for lines (radians).
+/// * `max_theta` – Maximum angle to check for lines (radians); not below `min_theta`.
 ///
-/// Returns a `Float32Array` of flattened `[rho, theta, rho, theta, ...]` pairs.
+/// Returns a `Float32Array` of flattened `[rho, theta, rho, theta, ...]` pairs, the same as
+/// OpenCV's `HoughLines`. A `rho` or `theta` that is not finite and positive, or
+/// `min_theta > max_theta`, throws (OpenCV does for some of these values only).
 #[wasm_bindgen(js_name = "houghLines")]
 pub fn wasm_hough_lines(
     src: &Mat,
@@ -1684,13 +1690,18 @@ pub fn wasm_hough_lines(
 ///
 /// Input must be a single-channel u8 binary image (e.g. Canny output).
 ///
-/// * `rho`             – Distance resolution of the accumulator in pixels.
-/// * `theta`           – Angle resolution of the accumulator in radians.
+/// * `rho`             – Distance resolution of the accumulator in pixels (finite and positive).
+/// * `theta`           – Angle resolution of the accumulator in radians (finite and positive).
 /// * `threshold`       – Accumulator threshold.
 /// * `min_line_length` – Minimum line length; shorter segments are rejected.
 /// * `max_line_gap`    – Maximum allowed gap between points on the same line.
 ///
-/// Returns an `Int32Array` of flattened `[x1, y1, x2, y2, ...]` quadruples.
+/// Returns an `Int32Array` of flattened `[x1, y1, x2, y2, ...]` quadruples. The result is
+/// deterministic and the same as OpenCV's `HoughLinesP` (the points are visited in the order
+/// of OpenCV's seeded `cv::RNG`, not of the library's random generator). A `rho` or `theta`
+/// that is not finite and positive throws (OpenCV does for some of these values only).
+/// A `rho` so large that there is no radius bin also throws on an image with a non-zero pixel
+/// (OpenCV's votes then write through a null pointer).
 #[wasm_bindgen(js_name = "houghLinesP")]
 pub fn wasm_hough_lines_p(
     src: &Mat,
@@ -1707,18 +1718,23 @@ pub fn wasm_hough_lines_p(
     Ok(segments.into_iter().flat_map(|s| s.into_iter()).collect())
 }
 
-/// Hough Circle Transform (gradient method).
+/// Hough Circle Transform (gradient method, OpenCV's `HOUGH_GRADIENT`).
 ///
 /// Input must be a single-channel u8 grayscale image.
 ///
-/// * `dp`         – Inverse ratio of the accumulator resolution to the image resolution.
+/// * `dp`         – Inverse ratio of the accumulator resolution to the image resolution
+///   (values below 1 are taken as 1).
 /// * `min_dist`   – Minimum distance between the centres of detected circles.
-/// * `param1`     – Higher Canny threshold (gradient magnitude threshold).
-/// * `param2`     – Accumulator threshold for circle centres.
-/// * `min_radius` – Minimum circle radius.
-/// * `max_radius` – Maximum circle radius.
+/// * `param1`     – Higher Canny threshold, rounded as `cvRound`; the lower one is
+///   `max(1, cvRound(param1) / 2)`.
+/// * `param2`     – Accumulator threshold for the circle centres, rounded as `cvRound`.
+/// * `min_radius` – Minimum circle radius (negative values are taken as 0).
+/// * `max_radius` – Maximum circle radius; 0 or less means the largest image dimension, and a
+///   negative value returns only the centres (radius 0).
 ///
-/// Returns a `Float32Array` of flattened `[cx, cy, r, cx, cy, r, ...]` triples.
+/// Returns a `Float32Array` of flattened `[cx, cy, r, cx, cy, r, ...]` triples, the same as
+/// OpenCV's `HoughCircles` (centres at half pixels, sorted by decreasing support). `dp`,
+/// `min_dist`, `param1` and `param2` must be positive, or it throws.
 #[wasm_bindgen(js_name = "houghCircles")]
 pub fn wasm_hough_circles(
     src: &Mat,
