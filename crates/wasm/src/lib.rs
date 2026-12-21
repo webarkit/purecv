@@ -1729,12 +1729,14 @@ pub fn wasm_hough_lines_p(
 ///   `max(1, cvRound(param1) / 2)`.
 /// * `param2`     – Accumulator threshold for the circle centres, rounded as `cvRound`.
 /// * `min_radius` – Minimum circle radius (negative values are taken as 0).
-/// * `max_radius` – Maximum circle radius; 0 or less means the largest image dimension, and a
-///   negative value returns only the centres (radius 0).
+/// * `max_radius` – Maximum circle radius; 0 or less means the largest image dimension, a
+///   value not larger than `min_radius` means `min_radius + 2`, and a negative value returns
+///   only the centres (radius 0).
 ///
 /// Returns a `Float32Array` of flattened `[cx, cy, r, cx, cy, r, ...]` triples, the same as
-/// OpenCV's `HoughCircles` (centres at half pixels, sorted by decreasing support). `dp`,
-/// `min_dist`, `param1` and `param2` must be positive, or it throws.
+/// OpenCV's `HoughCircles` (centres at half pixels, sorted by decreasing support). It throws
+/// for an empty image, for `dp`, `min_dist`, `param1` or `param2` not positive, for a NaN `dp`,
+/// and for a number of radius bins outside `i32`, as OpenCV raises an error there.
 #[wasm_bindgen(js_name = "houghCircles")]
 pub fn wasm_hough_circles(
     src: &Mat,

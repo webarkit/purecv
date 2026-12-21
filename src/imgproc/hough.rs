@@ -560,8 +560,9 @@ pub fn hough_lines_p(
 ///   centres, with radius 0.
 ///
 /// # Returns
-/// `(x, y, radius)` for each circle, sorted by decreasing votes, as OpenCV 4.10.0 returns them
-/// (`maxCircles` is not limited, as in the public `HoughCircles`).
+/// `(x, y, radius)` for each circle, in the order OpenCV 4.10.0 returns them: by decreasing
+/// radius support (then radius, x and y), or, when only the centres are asked for, by
+/// decreasing centre votes. `maxCircles` is not limited, as in the public `HoughCircles`.
 ///
 /// It is a port of OpenCV 4.10.0's `HoughCirclesGradient` with the arguments of the public
 /// `HoughCircles` (Sobel aperture 3): `param1` and `param2` rounded with `cvRound` (half to
