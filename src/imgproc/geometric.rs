@@ -783,8 +783,9 @@ fn create_dst<T: Default + Clone>(
         .and_then(|n| n.checked_mul(channels))
         .ok_or_else(too_large)?;
     if (dst.rows, dst.cols, dst.channels, dst.data.len()) != (rows, cols, channels, len) {
-        // Only a probe: `Matrix::new` can take pages the system has already zeroed, which the
-        // threads of the kernel then touch first. Filling a reserved `Vec` here is slower.
+        // Only a probe: `Matrix::new` can take pages the system has already zeroed. Filling a
+        // reserved `Vec` here made no measurable difference at 640x480 and was about 10% slower
+        // at 3840x2160 (remap, u8, nearest, one channel, medians of 14 alternating runs).
         let probe = Vec::<T>::new().try_reserve_exact(len);
         probe.map_err(|_| too_large())?;
         *dst = Matrix::new(rows, cols, channels);
