@@ -801,7 +801,8 @@ fn create_dst<T: Default + Clone>(
 /// its offset from the dst position with [`WarpFlags::with_relative_map`].
 ///
 /// The enum is `#[non_exhaustive]`: OpenCV's fixed-point `CV_16SC2` maps (with or without their
-/// `CV_16UC1` fractions) and `cv::convertMaps`, which makes them, are not supported yet.
+/// `CV_16UC1` fractions) and `cv::convertMaps`, which makes them, are not supported yet
+/// ([#306](https://github.com/webarkit/purecv/issues/306)).
 ///
 /// The formats are those of `cv::remap`'s assertion
 /// ([`imgwarp.cpp` L1911-L1912](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1911-L1912)).
@@ -906,7 +907,8 @@ where
 /// sign, as in OpenCV on x86.
 ///
 /// OpenCV's fixed-point `CV_16SC2` maps (with or without their `CV_16UC1` fractions) and
-/// `cv::convertMaps`, which makes them, are not supported yet.
+/// `cv::convertMaps`, which makes them, are not supported yet
+/// ([#306](https://github.com/webarkit/purecv/issues/306)).
 ///
 /// `flags.inverse_map()` is an error, as in OpenCV: `cv::remap` leaves `WARP_INVERSE_MAP` in the
 /// interpolation and stops at "Unknown interpolation method"

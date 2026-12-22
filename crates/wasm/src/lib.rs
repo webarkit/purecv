@@ -1115,8 +1115,10 @@ fn interpolation_flags_from_i32(val: i32) -> Result<purecv::imgproc::Interpolati
 ///
 /// * `src`           – Image of u8, f32 or f64 depth, any number of channels.
 /// * `map1`, `map2`  – The x and the y source coordinate of each output pixel: two f32 Mats of one
-///   channel and of the same size, which is the size of the output. OpenCV's two-channel maps,
-///   fixed-point maps and relative maps (`WARP_RELATIVE_MAP`) are not supported here.
+///   channel and of the same size, which is the size of the output. OpenCV's two-channel maps
+///   and relative maps (`WARP_RELATIVE_MAP`) are not supported here
+///   ([#307](https://github.com/webarkit/purecv/issues/307)), nor are its fixed-point maps
+///   ([#306](https://github.com/webarkit/purecv/issues/306)).
 /// * `interpolation` – Nearest (0) or linear (1); any other value is an error.
 /// * `border_mode`   – Border interpolation (integer). Transparent (5) leaves the pixels whose
 ///   source point is outside the image at 0, whatever `border_value` is: there is no dst argument
