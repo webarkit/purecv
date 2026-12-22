@@ -961,8 +961,9 @@ mod imgproc_tests {
     /// scripts/opencv_ref/imgproc_feature.py, where the last comment of each line names the case.
     #[test]
     #[allow(clippy::approx_constant, clippy::excessive_precision)]
-    fn test_get_rect_sub_pix_matches_opencv() {
-        use crate::imgproc::feature::{get_rect_sub_pix, CornerPixels};
+    fn test_sample_patch_matches_opencv() {
+        use crate::imgproc::feature::CornerPixels;
+        use crate::imgproc::samplers::sample_patch;
         let u8s: Vec<u8> = (0..99)
             .map(|i| match (i / 11, i % 11) {
                 (1..5, 0..5) => 200,
@@ -993,9 +994,9 @@ mod imgproc_tests {
         for &(patch_cols, (x, y), want_u8, want_f32) in cases {
             let center = Point2f::new(x, y);
             let mut patch = vec![0.0f32; want_u8.len()];
-            get_rect_sub_pix(&CornerPixels::U8(&u8s), 11, center, patch_cols, &mut patch);
+            sample_patch(&CornerPixels::U8(&u8s), 11, center, patch_cols, &mut patch);
             assert_eq!(patch, want_u8, "u8 {x}, {y}");
-            get_rect_sub_pix(
+            sample_patch(
                 &CornerPixels::F32(&f32s),
                 11,
                 center,

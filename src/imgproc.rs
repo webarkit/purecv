@@ -50,6 +50,7 @@
 //!   [`remap_into`]).
 //! - [`pyramid`] — image pyramids (`pyr_down`, `pyr_up`).
 //! - [`hough`] and [`feature`] — shape/feature detection.
+//! - [`samplers`] — patches at sub-pixel positions ([`get_rect_sub_pix`]).
 //!
 //! [`Matrix`]: crate::core::Matrix
 
@@ -65,6 +66,7 @@ pub mod hough;
 pub mod morph;
 pub mod pyramid;
 pub mod resize;
+pub mod samplers;
 pub mod threshold;
 
 pub(crate) mod simd;
@@ -94,4 +96,5 @@ pub use hough::*;
 pub use morph::{dilate, erode, get_structuring_element, morphology_ex, MorphShapes, MorphTypes};
 pub use pyramid::{build_pyramid, pyr_down, pyr_up};
 pub use resize::{resize, resize_with};
+pub use samplers::get_rect_sub_pix;
 pub use threshold::*;

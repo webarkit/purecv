@@ -70,6 +70,7 @@ use crate::imgproc::depth::{depth_of, Depth};
 use crate::imgproc::derivatives::{
     column_filter_row_f32, row_filter_f32, scaled_deriv_kernels_f32,
 };
+use crate::imgproc::samplers::sample_patch;
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
@@ -152,132 +153,6 @@ impl CornerPixels<'_> {
             Self::F32(data) => row_filter_f32(data, cols, kernel, border_type),
         }
     }
-}
-
-/// OpenCV's `getRectSubPix` from one channel to `CV_32F`: the `patch` of `patch_cols` columns
-/// centred on `center`, with bilinear weights. Pixels outside the image of `cols` columns
-/// replicate its border.
-///
-/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L365-L421>
-pub(crate) fn get_rect_sub_pix(
-    src: &CornerPixels,
-    cols: usize,
-    center: Point2f,
-    patch_cols: usize,
-    patch: &mut [f32],
-) {
-    match src {
-        CornerPixels::U8(data) => {
-            if !rect_sub_pix_inside_u8(data, cols, center, patch_cols, patch) {
-                rect_sub_pix(data, cols, center, patch_cols, patch);
-            }
-        }
-        CornerPixels::F32(data) => rect_sub_pix(data, cols, center, patch_cols, patch),
-    }
-}
-
-/// The first pixel of a patch along one axis, and the fraction of a pixel after it.
-fn patch_origin(center: f32, size: usize) -> (i64, f32) {
-    let start = center - (size as f32 - 1.0) * 0.5;
-    let first = start.floor() as i32;
-    (first as i64, start - first as f32)
-}
-
-/// OpenCV's `getRectSubPix_Cn_<_Tp, float, float>` with its `adjustRect`.
-///
-/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L48-L216>
-fn rect_sub_pix<T: Copy + Into<f32>>(
-    src: &[T],
-    cols: usize,
-    center: Point2f,
-    patch_cols: usize,
-    patch: &mut [f32],
-) {
-    if cols == 0 || patch_cols == 0 || src.len() < cols {
-        // Leaves the patch as it is. `corner_sub_pix` never gets here: it has checked the image
-        // and the window. A public function would have to return an error.
-        return;
-    }
-    let (last_col, last_row) = (cols as i64 - 1, (src.len() / cols) as i64 - 1);
-    let (left, a) = patch_origin(center.x, patch_cols);
-    let (top, b) = patch_origin(center.y, patch.len() / patch_cols);
-    let (a11, a12) = ((1.0 - a) * (1.0 - b), a * (1.0 - b));
-    let (a21, a22) = ((1.0 - a) * b, a * b);
-    let (b1, b2) = (1.0 - b, b);
-
-    // The columns of the patch with two image columns to interpolate, first..end. Those before
-    // take the first image column, and those after the last one.
-    let width = patch_cols as i64;
-    let first = (-left).clamp(0, width);
-    let end = (last_col - left).clamp(first, width);
-    let image_col = (left + first).clamp(0, last_col) as usize;
-    let (first, end) = (first as usize, end as usize);
-
-    for (y, out) in patch.chunks_exact_mut(patch_cols).enumerate() {
-        let y = top + y as i64;
-        // Outside the image both rows are the one of the border.
-        let inside = (0..last_row).contains(&y);
-        let start = y.clamp(0, last_row) as usize * cols;
-        let row = &src[start..start + cols];
-        let below = if inside {
-            &src[start + cols..start + 2 * cols]
-        } else {
-            row
-        };
-        let border = |x: usize| row[x].into() * b1 + below[x].into() * b2;
-        out[..first].fill(border(0));
-        out[end..].fill(border(cols - 1));
-        let pixels = row[image_col..]
-            .windows(2)
-            .zip(below[image_col..].windows(2));
-        for (d, (r, s)) in out[first..end].iter_mut().zip(pixels) {
-            *d = r[0].into() * a11 + r[1].into() * a12 + s[0].into() * a21 + s[1].into() * a22;
-        }
-    }
-}
-
-/// OpenCV's `getRectSubPix_8u32f` for a patch inside the image: each column reuses the products
-/// of the one before, with a column weight of at least 0.0001. `false` for other patches.
-///
-/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/samplers.cpp#L219-L268>
-fn rect_sub_pix_inside_u8(
-    src: &[u8],
-    cols: usize,
-    center: Point2f,
-    patch_cols: usize,
-    patch: &mut [f32],
-) -> bool {
-    if cols == 0 || patch_cols == 0 {
-        return false;
-    }
-    let (rows, patch_rows) = (src.len() / cols, patch.len() / patch_cols);
-    let (left, a) = patch_origin(center.x, patch_cols);
-    let (top, b) = patch_origin(center.y, patch_rows);
-    if left < 0
-        || left + patch_cols as i64 >= cols as i64
-        || top < 0
-        || top + patch_rows as i64 >= rows as i64
-    {
-        return false;
-    }
-    let a = if a < 0.0001 { 0.0001 } else { a };
-    let (a12, a22) = (a * (1.0 - b), a * b);
-    let (b1, b2) = (1.0 - b, b);
-    let s = (1.0 - a as f64) / a as f64;
-
-    let (left, top) = (left as usize, top as usize);
-    for (y, out) in patch.chunks_exact_mut(patch_cols).enumerate() {
-        let start = (top + y) * cols + left;
-        let row = &src[start..start + patch_cols + 1];
-        let below = &src[start + cols..start + cols + patch_cols + 1];
-        let mut prev = (1.0 - a) * (b1 * row[0] as f32 + b2 * below[0] as f32);
-        for ((d, &r), &s1) in out.iter_mut().zip(&row[1..]).zip(&below[1..]) {
-            let t = a12 * r as f32 + a22 * s1 as f32;
-            *d = prev + t;
-            prev = (t as f64 * s) as f32;
-        }
-    }
-    true
 }
 
 /// OpenCV's `Rect(0, 0, cols, rows).contains(p)` for a `Point2f`: the point is converted to
@@ -1039,7 +914,7 @@ where
         let start = *corner;
         let mut current = start;
         for _ in 0..max_iters {
-            get_rect_sub_pix(&pixels, cols, current, patch_cols, &mut patch);
+            sample_patch(&pixels, cols, current, patch_cols, &mut patch);
             let (mut a, mut b, mut c, mut bb1, mut bb2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let triples = patch.windows(3 * patch_cols).step_by(patch_cols);
             for ((i, mask), triple) in mask.chunks_exact(mask_cols).enumerate().zip(triples) {
