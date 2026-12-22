@@ -489,6 +489,21 @@ impl<T: Copy + Default + ToPrimitive + FromPrimitive> LinearBlend<T> for F64Blen
 //  Row kernels
 // ---------------------------------------------------------------------------
 
+/// The direct blend of [`remap_linear_row`] for `N` channels known at compile time, which needs
+/// no loop over slices of run-time length. `top` and `bottom` hold the two taps of a row.
+#[inline(always)]
+fn blend_pixel<T: Copy, B: LinearBlend<T>, const N: usize>(
+    dst: &mut [T],
+    top: &[T],
+    bottom: &[T],
+    alpha: usize,
+) {
+    let (dst, top, bottom) = (&mut dst[..N], &top[..2 * N], &bottom[..2 * N]);
+    for k in 0..N {
+        dst[k] = B::blend([top[k], top[k + N], bottom[k], bottom[k + N]], alpha);
+    }
+}
+
 /// One dst row of `remapBilinear`
 /// ([`imgwarp.cpp` L674-L904](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L674-L904)).
 ///
@@ -522,10 +537,17 @@ fn remap_linear_row<T: Copy, B: LinearBlend<T>>(
             let i0 = sy as usize * stride + sx as usize * cn;
             let top = &src.data[i0..i0 + 2 * cn];
             let bottom = &src.data[i0 + stride..i0 + stride + 2 * cn];
-            let (t0, t1) = top.split_at(cn);
-            let (b0, b1) = bottom.split_at(cn);
-            for ((((dk, &v0), &v1), &v2), &v3) in d.iter_mut().zip(t0).zip(t1).zip(b0).zip(b1) {
-                *dk = B::blend([v0, v1, v2, v3], a);
+            match cn {
+                1 => blend_pixel::<T, B, 1>(d, top, bottom, a),
+                3 => blend_pixel::<T, B, 3>(d, top, bottom, a),
+                _ => {
+                    let (t0, t1) = top.split_at(cn);
+                    let (b0, b1) = bottom.split_at(cn);
+                    let taps = t0.iter().zip(t1).zip(b0).zip(b1);
+                    for (dk, (((&v0, &v1), &v2), &v3)) in d.iter_mut().zip(taps) {
+                        *dk = B::blend([v0, v1, v2, v3], a);
+                    }
+                }
             }
         } else if border_mode == BorderTypes::Transparent {
             // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L788-L812
@@ -610,7 +632,12 @@ fn remap_nearest_row<T: Copy>(
         // The upper bounds only matter for an empty source, where replicate gives 0.
         if sx >= 0 && sx < cols && sy >= 0 && sy < rows {
             let i = (sy as usize * src.cols + sx as usize) * cn;
-            d.copy_from_slice(&src.data[i..i + cn]);
+            // For one channel a plain store, not a `memcpy` call per pixel.
+            if let [d] = d {
+                *d = src.data[i];
+            } else {
+                d.copy_from_slice(&src.data[i..i + cn]);
+            }
         } else {
             for (k, dk) in d.iter_mut().enumerate() {
                 *dk = border_value.v[k & 3];
