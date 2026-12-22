@@ -1110,7 +1110,23 @@ fn interpolation_flags_from_i32(val: i32) -> Result<purecv::imgproc::Interpolati
     }
 }
 
-/// Applies a generic geometrical transformation to an image.
+/// Applies a generic geometrical transformation to an image, as OpenCV's `remap` with two
+/// `CV_32FC1` maps: `dst(x, y) = src(map1(x, y), map2(x, y))`.
+///
+/// * `src`           – Image of u8, f32 or f64 depth, any number of channels.
+/// * `map1`, `map2`  – The x and the y source coordinate of each output pixel: two f32 Mats of one
+///   channel and of the same size, which is the size of the output. OpenCV's two-channel maps,
+///   fixed-point maps and relative maps (`WARP_RELATIVE_MAP`) are not supported here.
+/// * `interpolation` – Nearest (0) or linear (1); any other value is an error.
+/// * `border_mode`   – Border interpolation (integer). Transparent (5) leaves the pixels whose
+///   source point is outside the image at 0, whatever `border_value` is: there is no dst argument
+///   whose pixels could be kept.
+/// * `border_value`  – The value of a constant border (0). For a u8 image it is truncated to an
+///   integer, and one of 256 or more, or of -1 or less, becomes 0, where OpenCV rounds and
+///   saturates.
+///
+/// Returns a Mat of the depth and channels of `src`. The pixels are those of OpenCV, with linear
+/// coordinates quantised to 1/32 pixel.
 #[wasm_bindgen(js_name = "remap")]
 pub fn remap_wasm(
     src: &Mat,
@@ -1170,7 +1186,25 @@ pub fn remap_wasm(
     })
 }
 
-/// Applies a perspective transformation to an image.
+/// Applies a perspective transformation to an image, as OpenCV's `warpPerspective`.
+///
+/// * `src`          – Image of u8, f32 or f64 depth, any number of channels.
+/// * `m`            – The transformation from `src` to the output: a 3x3 Mat of f64 depth. It is
+///   inverted first; `WARP_INVERSE_MAP` (16) is not supported here.
+/// * `dsize_width`, `dsize_height` – Size of the output. If one of them is zero or negative, the
+///   output has the size of `src`, as in OpenCV.
+/// * `flags`        – Interpolation: nearest (0) or linear (1); any other value is an error.
+/// * `border_mode`  – Border interpolation (integer). Transparent (5) leaves the pixels whose
+///   source point is outside the image at 0, whatever `border_value` is: there is no dst argument
+///   whose pixels could be kept.
+/// * `border_value` – The value of a constant border (0). For a u8 image it is truncated to an
+///   integer, and one of 256 or more, or of -1 or less, becomes 0, where OpenCV rounds and
+///   saturates.
+///
+/// An output pixel whose homogeneous coordinate `W` is 0 takes the source point (0, 0), as in
+/// OpenCV, and not the border; with a singular `m` that is every pixel.
+///
+/// Returns a Mat of the depth and channels of `src`.
 #[wasm_bindgen(js_name = "warpPerspective")]
 pub fn warp_perspective_wasm(
     src: &Mat,
@@ -1924,6 +1958,68 @@ pub fn wasm_corner_sub_pix(
 
     // Flatten back to [x, y, x, y, ...]
     Ok(pts.iter().flat_map(|p| [p.x, p.y]).collect())
+}
+
+/// Extracts a patch around a sub-pixel centre, with bilinear interpolation, as OpenCV's
+/// `getRectSubPix`. Pixels outside the image replicate its border.
+///
+/// * `image`        – Image of u8 or f32 depth, with 1 or 3 channels.
+/// * `patch_width`  – Width of the patch. A side of 0 gives an empty patch, a negative one an error.
+/// * `patch_height` – Height of the patch.
+/// * `center_x`     – Column of the centre of the patch in the image; it can be outside.
+/// * `center_y`     – Row of the centre of the patch in the image; it can be outside.
+/// * `patch_type`   – Depth of the patch: `CV_8U` (0) or `CV_32F` (5). Omitted or negative (-1 in
+///   OpenCV), it is the depth of the image. Only the depth of a type such as `CV_32FC3` (21) is
+///   used: the patch has the channels of the image.
+///
+/// The accepted pairs are u8 to u8 (halves round up: 0.5 gives 1), u8 to f32 and f32 to f32; any
+/// other one is an error, as in OpenCV. An empty image and a centre that is not finite or is
+/// too far away for an `i32` are errors too, where OpenCV's result is undefined.
+///
+/// ```js
+/// const patch  = getRectSubPix(gray, 11, 11, 20.5, 30.25);     // the depth of gray
+/// const patchF = getRectSubPix(gray, 11, 11, 20.5, 30.25, 5);  // f32
+/// ```
+#[wasm_bindgen(js_name = "getRectSubPix")]
+pub fn wasm_get_rect_sub_pix(
+    image: &Mat,
+    patch_width: i32,
+    patch_height: i32,
+    center_x: f32,
+    center_y: f32,
+    patch_type: Option<i32>,
+) -> Result<Mat, JsError> {
+    use purecv::core::types::Point2f;
+    use purecv::imgproc::get_rect_sub_pix;
+
+    let size = Size2i::new(patch_width, patch_height);
+    let center = Point2f::new(center_x, center_y);
+    // As OpenCV: a negative type is the depth of the image.
+    let ddepth = patch_type.filter(|&t| t >= 0).map(|t| MatType(t).depth());
+
+    let data = match (&image.inner.data, ddepth) {
+        (DynamicData::U8(m), None | Some(Depth::CV_8U)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::U8)
+        }
+        (DynamicData::U8(m), Some(Depth::CV_32F)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::F32)
+        }
+        (DynamicData::F32(m), None | Some(Depth::CV_32F)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::F32)
+        }
+        _ => {
+            return Err(JsError::new(&format!(
+                "getRectSubPix supports only u8 to u8, u8 to f32 and f32 to f32, but Mat has depth \
+                 '{}' and patch_type is {}",
+                image.inner.depth_name(),
+                patch_type.unwrap_or(-1)
+            )))
+        }
+    }
+    .map_err(|e| JsError::new(&format!("{e}")))?;
+    Ok(Mat {
+        inner: DynamicMatrix { data },
+    })
 }
 
 /// Calculates a feature map for corner detection.
