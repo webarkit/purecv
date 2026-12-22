@@ -34,8 +34,9 @@
  *
  */
 
-//! Geometric image transformations: [`remap`], [`remap_with`], [`warp_perspective`] and
-//! [`warp_perspective_with`], ports of OpenCV's `cv::remap` and `cv::warpPerspective`.
+//! Geometric image transformations: [`remap`], [`remap_with`], [`remap_into`],
+//! [`warp_perspective`], [`warp_perspective_with`] and [`warp_perspective_into`], ports of OpenCV's
+//! `cv::remap` and `cv::warpPerspective`.
 
 use alloc::{format, string::ToString, vec::Vec};
 use core::marker::PhantomData;
@@ -738,15 +739,41 @@ fn check_data_len<T>(name: &str, what: &str, m: &Matrix<T>) -> Result<()> {
     Ok(())
 }
 
+/// `cv::Mat::create`: keeps `dst` if it has this shape, and otherwise replaces it with a new matrix
+/// of `T::default()` (OpenCV leaves the new pixels uninitialised). `dst` is unchanged if the new
+/// matrix cannot be allocated.
+fn create_dst<T: Default + Clone>(
+    name: &str,
+    dst: &mut Matrix<T>,
+    rows: usize,
+    cols: usize,
+    channels: usize,
+) -> Result<()> {
+    let too_large =
+        || PureCvError::InvalidInput(format!("{name}: a {cols}x{rows} dst cannot be allocated"));
+    let len = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(channels))
+        .ok_or_else(too_large)?;
+    if (dst.rows, dst.cols, dst.channels, dst.data.len()) != (rows, cols, channels, len) {
+        // Only a probe: `Matrix::new` can take pages the system has already zeroed, which the
+        // threads of the kernel then touch first. Filling a reserved `Vec` here is slower.
+        let probe = Vec::<T>::new().try_reserve_exact(len);
+        probe.map_err(|_| too_large())?;
+        *dst = Matrix::new(rows, cols, channels);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 //  remap
 // ---------------------------------------------------------------------------
 
-/// The maps of [`remap_with`]: the source point of each dst pixel, absolute, or its offset from
-/// the dst position with [`WarpFlags::with_relative_map`].
+/// The maps of [`remap_with`] and [`remap_into`]: the source point of each dst pixel, absolute, or
+/// its offset from the dst position with [`WarpFlags::with_relative_map`].
 ///
 /// The enum is `#[non_exhaustive]`: OpenCV's fixed-point `CV_16SC2` maps (with or without their
-/// `CV_16UC1` fractions) are not supported yet.
+/// `CV_16UC1` fractions) and `cv::convertMaps`, which makes them, are not supported yet.
 ///
 /// The formats are those of `cv::remap`'s assertion
 /// ([`imgwarp.cpp` L1911-L1912](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1911-L1912)).
@@ -776,7 +803,8 @@ pub enum RemapMaps<'a> {
 /// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 ///   [`BorderTypes::Transparent`] leaves the pixels whose source point is outside the image
-///   at `T::default()` (0), whatever `border_value` is (see [`remap_with`]).
+///   at `T::default()` (0), whatever `border_value` is; [`remap_into`] keeps those of a dst you
+///   pass.
 /// * `border_value` - Value used with a constant border (channel `k` takes `v[k % 4]`).
 ///
 /// # Errors
@@ -849,9 +877,11 @@ where
 /// fit an `i32` (NaN, an infinity, 1e10) counts as far before the first pixel, whatever its
 /// sign, as in OpenCV on x86.
 ///
-/// OpenCV's fixed-point `CV_16SC2` maps (with or without their `CV_16UC1` fractions) are not
-/// supported yet. `flags.inverse_map()` is an error, as in OpenCV: `cv::remap` leaves
-/// `WARP_INVERSE_MAP` in the interpolation and stops at "Unknown interpolation method"
+/// OpenCV's fixed-point `CV_16SC2` maps (with or without their `CV_16UC1` fractions) and
+/// `cv::convertMaps`, which makes them, are not supported yet.
+///
+/// `flags.inverse_map()` is an error, as in OpenCV: `cv::remap` leaves `WARP_INVERSE_MAP` in the
+/// interpolation and stops at "Unknown interpolation method"
 /// ([L1896](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1896)).
 ///
 /// # Border modes
@@ -859,8 +889,9 @@ where
 /// Constant, replicate, reflect, reflect-101 and wrap behave as in OpenCV.
 /// [`BorderTypes::Transparent`] leaves a dst pixel untouched when its source point is outside
 /// the image (for `Linear`, outside `[0, w-1] x [0, h-1]`; a point on the last row or column is
-/// blended from the taps it has with renormalised weights, as OpenCV does). Since the output
-/// is a new matrix, an untouched pixel is `T::default()` (0), whatever `border_value` is.
+/// blended from the taps it has with renormalised weights, as OpenCV does). Here the output is a
+/// new matrix, so an untouched pixel is `T::default()` (0), whatever `border_value` is;
+/// [`remap_into`] keeps the pixels of a dst you pass.
 ///
 /// # Arguments
 ///
@@ -931,7 +962,8 @@ where
     T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
 {
     let (rows, cols) = check_remap_args(src, maps, interpolation, flags)?;
-    let mut dst = Matrix::<T>::new(rows, cols, src.channels);
+    let mut dst = Matrix::<T>::new(0, 0, src.channels);
+    create_dst("remap", &mut dst, rows, cols, src.channels)?;
     remap_core(
         src,
         &mut dst,
@@ -944,7 +976,73 @@ where
     Ok(dst)
 }
 
-/// Every check of [`remap_with`]; returns the dst size, `(rows, cols)`.
+/// [`remap_with`] into an existing matrix, as `cv::remap` with a `dst` that is already allocated.
+///
+/// If `dst` has the size of the maps and the channels of `src`, it is written in place, without
+/// allocating a new matrix, and [`BorderTypes::Transparent`] keeps the pixels whose source point is
+/// outside the image. Every other border mode overwrites the whole `dst`.
+///
+/// Otherwise (another size or channel count, or data whose length is not
+/// `rows * cols * channels`) `*dst` is replaced by a new matrix, as OpenCV's `create` does
+/// ([L1799](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1799)),
+/// and the result is that of [`remap_with`]. The pixels a transparent border skips are then
+/// `T::default()` (0), where OpenCV leaves them uninitialised.
+///
+/// # Errors
+///
+/// As [`remap_with`], and [`PureCvError::InvalidInput`] if a new `dst` cannot be allocated. `dst`
+/// is unchanged after an error.
+///
+/// # Examples
+///
+/// ```
+/// use purecv::core::{Matrix, types::{BorderTypes, Scalar}};
+/// use purecv::imgproc::{remap_into, InterpolationFlags, RemapMaps, WarpFlags};
+///
+/// let src = Matrix::<u8>::from_vec(1, 2, 1, vec![10, 20]);
+/// let map_x = Matrix::<f32>::from_vec(1, 3, 1, vec![1.0, 0.0, 5.0]);
+/// let map_y = Matrix::<f32>::new(1, 3, 1);
+///
+/// // The last point is outside the source: its pixel keeps the 3.
+/// let mut dst = Matrix::<u8>::from_vec(1, 3, 1, vec![1, 2, 3]);
+/// remap_into(
+///     &src,
+///     &mut dst,
+///     RemapMaps::Planar(&map_x, &map_y),
+///     InterpolationFlags::Nearest,
+///     WarpFlags::default(),
+///     BorderTypes::Transparent,
+///     Scalar::all(0),
+/// )
+/// .unwrap();
+/// assert_eq!(dst.data, vec![20, 10, 3]);
+/// ```
+pub fn remap_into<T>(
+    src: &Matrix<T>,
+    dst: &mut Matrix<T>,
+    maps: RemapMaps<'_>,
+    interpolation: InterpolationFlags,
+    flags: WarpFlags,
+    border_mode: BorderTypes,
+    border_value: Scalar<T>,
+) -> Result<()>
+where
+    T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
+{
+    let (rows, cols) = check_remap_args(src, maps, interpolation, flags)?;
+    create_dst("remap", dst, rows, cols, src.channels)?;
+    remap_core(
+        src,
+        dst,
+        maps,
+        interpolation,
+        flags.relative_map(),
+        border_mode,
+        &border_value,
+    )
+}
+
+/// Every check of [`remap_with`] and [`remap_into`]; returns the dst size, `(rows, cols)`.
 fn check_remap_args<T: 'static>(
     src: &Matrix<T>,
     maps: RemapMaps<'_>,
@@ -1114,8 +1212,8 @@ where
 //  warp_perspective
 // ---------------------------------------------------------------------------
 
-/// Flags of [`warp_perspective_with`] and [`remap_with`] besides the interpolation (OpenCV packs
-/// both into one `int`).
+/// Flags of [`warp_perspective_with`] and [`remap_with`], and of their `_into` forms, besides the
+/// interpolation (OpenCV packs both into one `int`).
 ///
 /// `WARP_INVERSE_MAP` applies to [`warp_perspective_with`] only; [`remap_with`] rejects it.
 /// `WARP_RELATIVE_MAP` applies to [`remap_with`] only; [`warp_perspective_with`] ignores it. Both
@@ -1188,7 +1286,8 @@ impl WarpFlags {
 /// * `flags` - Interpolation method to use (e.g., `InterpolationFlags::Linear`).
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 ///   [`BorderTypes::Transparent`] leaves the pixels whose source point is outside the image
-///   at `T::default()` (0), whatever `border_value` is (see [`warp_perspective_with`]).
+///   at `T::default()` (0), whatever `border_value` is; [`warp_perspective_into`] keeps those of
+///   a dst you pass.
 /// * `border_value` - Value used in case of a constant border.
 ///
 /// # Errors
@@ -1256,8 +1355,9 @@ where
 ///
 /// [`BorderTypes::Transparent`] leaves a dst pixel untouched when its source point is outside
 /// the image (for `Linear`, outside `[0, w-1] x [0, h-1]`; a point on the last row or column is
-/// blended from the pixels it has, as in [`remap`]). Since the output is a new matrix, an
-/// untouched pixel is `T::default()` (0), whatever `border_value` is.
+/// blended from the pixels it has, as in [`remap`]). Here the output is a new matrix, so an
+/// untouched pixel is `T::default()` (0), whatever `border_value` is; [`warp_perspective_into`]
+/// keeps the pixels of a dst you pass.
 ///
 /// A `dsize` with a zero or a negative side is empty, and the output then takes the size of
 /// `src`, as in OpenCV
@@ -1277,7 +1377,8 @@ where
 ///   shorter than `rows * cols * channels`;
 /// * `T` is `u32`, `i64` or `u64` (no OpenCV depth);
 /// * `interpolation` is `Linear` and `T` is `i8` or `i32` (OpenCV has no such kernel);
-/// * `interpolation` is a mode `warp_perspective_with` does not support.
+/// * `interpolation` is a mode `warp_perspective_with` does not support;
+/// * an output of `dsize` cannot be allocated.
 ///
 /// # Examples
 ///
@@ -1312,6 +1413,108 @@ pub fn warp_perspective_with<T>(
 where
     T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
 {
+    check_warp_args(src, m, interpolation)?;
+    // `dsize.empty() ? src.size() : dsize`
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388
+    let (width, height) = if dsize.width <= 0 || dsize.height <= 0 {
+        (src.cols, src.rows)
+    } else {
+        (dsize.width as usize, dsize.height as usize)
+    };
+    let mut dst = Matrix::<T>::new(0, 0, src.channels);
+    create_dst("warp_perspective", &mut dst, height, width, src.channels)?;
+    warp_core(
+        src,
+        &mut dst,
+        m,
+        interpolation,
+        flags.inverse_map(),
+        border_mode,
+        &border_value,
+    )?;
+    Ok(dst)
+}
+
+/// [`warp_perspective_with`] into an existing matrix, as `cv::warpPerspective` with a `dst` that is
+/// already allocated and `dsize = dst.size()`.
+///
+/// The output has the size of `dst`; if `dst` is empty (a side is 0) it takes the size of `src`, as
+/// with an empty `dsize`
+/// ([L3388](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388)).
+///
+/// If `dst` has the channels of `src`, it is written in place, without a new matrix, and
+/// [`BorderTypes::Transparent`] keeps the pixels whose source point is outside the image, so
+/// several images can be warped into one. Every other border mode overwrites the whole `dst`.
+///
+/// Otherwise (an empty `dst`, another channel count, or data whose length is not
+/// `rows * cols * channels`) `*dst` is replaced by a new matrix, as OpenCV's `create` does on the
+/// same line, and the result is that of [`warp_perspective_with`]. The pixels a transparent border
+/// skips are then `T::default()` (0), where OpenCV leaves them uninitialised.
+///
+/// # Errors
+///
+/// As [`warp_perspective_with`], and [`PureCvError::InvalidInput`] if a new `dst` cannot be
+/// allocated. `dst` is unchanged after an error.
+///
+/// # Examples
+///
+/// ```
+/// use purecv::core::{Matrix, types::{BorderTypes, Scalar}};
+/// use purecv::imgproc::{warp_perspective_into, InterpolationFlags, WarpFlags};
+///
+/// let src = Matrix::<u8>::from_vec(1, 2, 1, vec![10, 20]);
+/// // src -> dst: one pixel to the right.
+/// let shift = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+///
+/// let mut dst = Matrix::<u8>::from_vec(1, 4, 1, vec![1, 2, 3, 4]);
+/// warp_perspective_into(
+///     &src,
+///     &mut dst,
+///     &shift,
+///     InterpolationFlags::Nearest,
+///     WarpFlags::default(),
+///     BorderTypes::Transparent,
+///     Scalar::all(0),
+/// )
+/// .unwrap();
+/// assert_eq!(dst.data, vec![1, 10, 20, 4]);
+/// ```
+pub fn warp_perspective_into<T>(
+    src: &Matrix<T>,
+    dst: &mut Matrix<T>,
+    m: &Matrix<f64>,
+    interpolation: InterpolationFlags,
+    flags: WarpFlags,
+    border_mode: BorderTypes,
+    border_value: Scalar<T>,
+) -> Result<()>
+where
+    T: Default + Clone + Copy + ToPrimitive + FromPrimitive + Send + Sync + SimdElement,
+{
+    check_warp_args(src, m, interpolation)?;
+    let (rows, cols) = if dst.rows == 0 || dst.cols == 0 {
+        (src.rows, src.cols)
+    } else {
+        (dst.rows, dst.cols)
+    };
+    create_dst("warp_perspective", dst, rows, cols, src.channels)?;
+    warp_core(
+        src,
+        dst,
+        m,
+        interpolation,
+        flags.inverse_map(),
+        border_mode,
+        &border_value,
+    )
+}
+
+/// Every check of [`warp_perspective_with`] and [`warp_perspective_into`].
+fn check_warp_args<T: 'static>(
+    src: &Matrix<T>,
+    m: &Matrix<f64>,
+    interpolation: InterpolationFlags,
+) -> Result<()> {
     check_remap_interpolation("warp_perspective", interpolation)?;
     check_depth::<T>("warp_perspective", interpolation)?;
     if m.rows != 3 || m.cols != 3 || m.channels != 1 || m.data.len() != 9 {
@@ -1325,30 +1528,33 @@ where
         ));
     }
     check_short_side("warp_perspective", "the source", src.cols, src.rows)?;
-    check_data_len("warp_perspective", "the source", src)?;
+    check_data_len("warp_perspective", "the source", src)
+}
 
-    // `dsize.empty() ? src.size() : dsize`
-    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388
-    let (width, height) = if dsize.width <= 0 || dsize.height <= 0 {
-        (src.cols, src.rows)
-    } else {
-        (dsize.width as usize, dsize.height as usize)
-    };
-    let cn = src.channels;
-    let mut dst = Matrix::<T>::new(height, width, cn);
-    let row_len = width * cn;
+/// Warps `src` into `dst`, which has the channels of `src`; `m` is the dst -> src transformation if
+/// `inverse_map` is set. The arguments have passed [`check_warp_args`].
+fn warp_core<T>(
+    src: &Matrix<T>,
+    dst: &mut Matrix<T>,
+    m: &Matrix<f64>,
+    interpolation: InterpolationFlags,
+    inverse_map: bool,
+    border_mode: BorderTypes,
+    border_value: &Scalar<T>,
+) -> Result<()>
+where
+    T: Default + Copy + ToPrimitive + FromPrimitive + Send + Sync + 'static,
+{
+    let (width, height) = (dst.cols, dst.rows);
+    let row_len = width * dst.channels;
     if row_len == 0 || height == 0 {
-        return Ok(dst);
+        return Ok(());
     }
 
     let mut m0 = [0.0f64; 9];
     m0.copy_from_slice(&m.data);
     // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3462-L3463
-    let mi = if flags.inverse_map() {
-        m0
-    } else {
-        invert_3x3(&m0)
-    };
+    let mi = if inverse_map { m0 } else { invert_3x3(&m0) };
 
     let bw0 = warp_block_width(width, height);
     match interpolation {
@@ -1362,17 +1568,17 @@ where
                 src,
                 points,
                 border_mode,
-                &border_value,
+                border_value,
             )?;
         }
         _ => {
             for_each_row(&mut dst.data, row_len, |r, row| {
                 let points = nearest_warp_points(&mi, r, width, bw0);
-                remap_nearest_row(row, src, points.into_iter(), border_mode, &border_value);
+                remap_nearest_row(row, src, points.into_iter(), border_mode, border_value);
             });
         }
     }
-    Ok(dst)
+    Ok(())
 }
 
 /// The source pixels of dst row `y` for `Nearest`, as `WarpPerspectiveInvoker`

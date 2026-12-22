@@ -64,6 +64,51 @@ def step_map(rows, cols, a, b, n, step):
     return (((x * a + y * b) % n - n // 2) / step).astype(np.float32)
 
 
+def prefilled(shape, depth):
+    """A dst with content: (5*i + 11) % 251 + 1 for the i-th value, never 0."""
+    return ((np.arange(np.prod(shape)) * 5 + 11) % 251 + 1).astype(depth).reshape(shape)
+
+
+def kept_dst(run, src, size):
+    """`run(src, dst, border)` with a prefilled dst of the right size and type, which cv2 writes in
+    place: [checksum, number of pixels left as they were] with BORDER_TRANSPARENT (f32 values as
+    their bits). Every other border overwrites the whole dst."""
+    shape = size + src.shape[2:]
+    before = prefilled(shape, src.dtype)
+    dst = before.copy()
+    out = run(src, dst, cv2.BORDER_TRANSPARENT)
+    assert np.shares_memory(out, dst) and (out == dst).all()
+    zeros = run(src, np.zeros(shape, src.dtype), cv2.BORDER_TRANSPARENT)
+    ones = run(src, np.ones(shape, src.dtype), cv2.BORDER_TRANSPARENT)
+    skipped = (zeros != ones).reshape(*size, -1)
+    assert (skipped.all(axis=2) == skipped.any(axis=2)).all()
+    assert (out.reshape(*size, -1)[skipped] == before.reshape(*size, -1)[skipped]).all()
+    for border in (cv2.BORDER_CONSTANT, cv2.BORDER_REPLICATE, cv2.BORDER_REFLECT, cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101):
+        dst = before.copy()
+        out_b = run(src, dst, border)
+        assert np.shares_memory(out_b, dst)
+        assert (out_b == run(src, None, border)).all()
+    return [checksum(out.view(np.uint32) if out.dtype == np.float32 else out), int(skipped.any(axis=2).sum())]
+
+
+def wrong_dst(run, src, size):
+    """The shape `run` returns for a dst of another size, channel count or depth: a new matrix with
+    the pixels of a call without a dst; the dst passed in is not written."""
+    shapes = {}
+    for name, dst in (
+        ("5x5", prefilled((5, 5), np.uint8)),
+        ("transposed_size", prefilled(size[::-1], np.uint8)),
+        ("3_channels", prefilled((*size, 3), np.uint8)),
+        ("f32", prefilled(size, np.float32)),
+    ):
+        before = dst.copy()
+        out = run(src, dst, cv2.BORDER_CONSTANT)
+        assert not np.shares_memory(out, dst) and (dst == before).all()
+        assert (out == run(src, None, cv2.BORDER_CONSTANT)).all()
+        shapes[name] = [*out.shape, str(out.dtype)]
+    return shapes
+
+
 def main() -> None:
     results = {}
 
@@ -307,6 +352,19 @@ def main() -> None:
             for axis, maps in (("x", (far_rows, zero_rows)), ("y", (zero_rows, far_rows))):
                 rm[f"u8_{interp_name}_far16_{axis}_{border_name}_relative"] = tolist(remap_zeros(distinct, maps, interp | rel, border))
         rm[f"{interp_name}_relative_inverse_map"] = attempt_line(lambda interp=interp: cv2.remap(img8, mapx_frac, mapy_frac, interp | rel | cv2.WARP_INVERSE_MAP))
+    # a dst passed in: an 11x12 dst from an 8x9 source; the maps are exact in f32 and cross every side
+    y, x = np.indices((11, 12)).astype(np.float32)
+    into_maps = (1.25 * x + 0.125 * y - 2, 0.0625 * x + 0.875 * y - 1.5)
+    for interp_name, interp in both_interps:
+
+        def run_remap(src, dst, border, interp=interp):
+            return cv2.remap(src, *into_maps, interp, dst=dst, borderMode=border, borderValue=(9, 8, 7, 6))
+
+        for cn in (1, 3):
+            for depth_name, depth in (("u8", np.uint8), ("f32", np.float32)):
+                src = pattern_u8(8, 9, cn).astype(depth)
+                rm[f"{depth_name}c{cn}_{interp_name}_prefilled_dst_checksum_and_kept"] = kept_dst(run_remap, src, (11, 12))
+        rm[f"u8_{interp_name}_wrong_dst_shapes"] = wrong_dst(run_remap, src8x9, (11, 12))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -412,6 +470,18 @@ def main() -> None:
                 )
                 assert (plain == flagged).all()
                 wp[f"u8_persp_{interp_name}{direction}_relative_map_{border_name}"] = tolist(flagged)
+    # a dst passed in, as for remap: 11x12 from 8x9
+    for m_name, M in (("zoom", zoom), ("persp", persp)):
+        for interp_name, interp in (("nearest", cv2.INTER_NEAREST), ("linear", cv2.INTER_LINEAR)):
+
+            def run_warp(src, dst, border, M=M, interp=interp):
+                return cv2.warpPerspective(src, M, (12, 11), dst=dst, flags=interp, borderMode=border, borderValue=(9, 8, 7, 6))
+
+            for cn in (1, 3):
+                for depth_name, depth in (("u8", np.uint8), ("f32", np.float32)):
+                    src = pattern_u8(8, 9, cn).astype(depth)
+                    wp[f"{depth_name}c{cn}_{m_name}_{interp_name}_prefilled_dst_checksum_and_kept"] = kept_dst(run_warp, src, (11, 12))
+            wp[f"u8_{m_name}_{interp_name}_wrong_dst_shapes"] = wrong_dst(run_warp, src8x9, (11, 12))
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

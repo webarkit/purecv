@@ -1835,6 +1835,22 @@ mod imgproc_tests {
         }
     }
 
+    /// An output that cannot be allocated is an error, not a panic.
+    #[test]
+    fn test_warp_perspective_huge_dsize() {
+        let src = Matrix::from_vec(1, 1, 3, vec![1.0f32, 2.0, 3.0]);
+        let m = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let dst = warp_perspective(
+            &src,
+            &m,
+            Size2i::new(i32::MAX, i32::MAX),
+            InterpolationFlags::Nearest,
+            BorderTypes::Constant,
+            Scalar::all(0.0),
+        );
+        assert!(matches!(dst, Err(PureCvError::InvalidInput(_))));
+    }
+
     /// A source whose data is shorter than its size is an error, not a panic, also where only
     /// `src(0, 0)` is read (a zero `m`, so `W = 0`).
     #[test]

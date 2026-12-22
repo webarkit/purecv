@@ -3465,6 +3465,299 @@ fn warp_perspective_with_ignores_relative_map_like_opencv() {
     }
 }
 
+/// `(5 * i + 11) % 251 + 1` for the i-th value, the `prefilled` of imgproc_geom.py: never 0.
+fn prefilled(rows: usize, cols: usize, channels: usize) -> Matrix<u8> {
+    let v = |i: usize| ((5 * i + 11) % 251 + 1) as u8;
+    let data = (0..rows * cols * channels).map(v).collect();
+    Matrix::from_vec(rows, cols, channels, data)
+}
+
+/// `into_maps` of imgproc_geom.py: an 11x12 dst whose points cross every side of an 8x9 source.
+fn into_maps() -> (Matrix<f32>, Matrix<f32>) {
+    let map = |f: fn(f32, f32) -> f32| {
+        let data = (0..11 * 12).map(|i| f((i % 12) as f32, (i / 12) as f32));
+        Matrix::from_vec(11, 12, 1, data.collect())
+    };
+    (
+        map(|x, y| 1.25 * x + 0.125 * y - 2.0),
+        map(|x, y| 0.0625 * x + 0.875 * y - 1.5),
+    )
+}
+
+/// What `run` leaves in `dst`, which must be written in place: the same buffer and shape.
+fn in_place<T: Clone>(
+    dst: &Matrix<T>,
+    run: impl Fn(&mut Matrix<T>) -> Result<(), PureCvError>,
+) -> Vec<T> {
+    let mut out = dst.clone();
+    let buffer = out.data.as_ptr();
+    run(&mut out).unwrap();
+    assert_eq!(out.data.as_ptr(), buffer, "dst was reallocated");
+    let shape = |m: &Matrix<T>| (m.rows, m.cols, m.channels, m.data.len());
+    assert_eq!(shape(&out), shape(dst));
+    out.data
+}
+
+/// The checksum of `out`, a run into the prefilled dst, and its number of kept pixels: those that
+/// differ from `fresh`, a run into a new matrix.
+fn checksum_and_kept<T: Copy + PartialEq>(
+    out: &[T],
+    fresh: &Matrix<T>,
+    bits: fn(T) -> u32,
+) -> (u32, usize) {
+    let pixels = out.chunks(fresh.channels);
+    let kept = pixels.zip(fresh.data.chunks(fresh.channels));
+    let kept = kept.filter(|(a, b)| a != b).count();
+    let values: Vec<u32> = out.iter().map(|&v| bits(v)).collect();
+    (signed_checksum(&values), kept)
+}
+
+/// The borders that write every dst pixel.
+const WRITING_BORDERS: [BorderTypes; 5] = [
+    BorderTypes::Constant,
+    BorderTypes::Replicate,
+    BorderTypes::Reflect,
+    BorderTypes::Wrap,
+    BorderTypes::Reflect101,
+];
+
+/// The values `[u8c1, f32c1, u8c3, f32c3]` of a `*_prefilled_dst_checksum_and_kept` row.
+type PrefilledRow = ([u32; 4], usize);
+
+/// `remap_into` writes a dst of the right shape in place: `BORDER_TRANSPARENT` keeps the pixels
+/// it skips, every other border overwrites them all.
+#[test]
+fn remap_into_keeps_the_skipped_pixels_like_opencv() {
+    let (mx, my) = into_maps();
+    let maps = RemapMaps::Planar(&mx, &my);
+    let flags = WarpFlags::default();
+    let bv = Scalar::new(9u8, 8, 7, 6);
+    let bvf = Scalar::new(9.0f32, 8.0, 7.0, 6.0);
+    // imgproc_geom.py: "remap", {u8,f32}c{1,3}_{nearest,linear}_prefilled_dst_checksum_and_kept
+    // (f32 values as their bits)
+    #[rustfmt::skip]
+    let cases: [(InterpolationFlags, PrefilledRow); 2] = [
+        (InterpolationFlags::Nearest, ([1065046, 413270016, 9842809, 2824994816], 63)),
+        (InterpolationFlags::Linear, ([1046608, 2280488960, 9786466, 875970560], 67)),
+    ];
+    for (interp, (sums, kept)) in cases {
+        for (cn, sums) in [1, 3].into_iter().zip(sums.chunks(2)) {
+            let (src, before) = (pattern_u8(8, 9, cn), prefilled(11, 12, cn));
+            let (srcf, beforef) = (to_f32(&src), to_f32(&before));
+            let t = BorderTypes::Transparent;
+            let what = format!("{interp:?} {cn} channels");
+            let out = in_place(&before, |d| remap_into(&src, d, maps, interp, flags, t, bv));
+            let fresh = remap_with(&src, maps, interp, flags, t, bv).unwrap();
+            let got = checksum_and_kept(&out, &fresh, u32::from);
+            assert_eq!(got, (sums[0], kept), "u8 {what}");
+            let out = in_place(&beforef, |d| {
+                remap_into(&srcf, d, maps, interp, flags, t, bvf)
+            });
+            let fresh = remap_with(&srcf, maps, interp, flags, t, bvf).unwrap();
+            let got = checksum_and_kept(&out, &fresh, f32::to_bits);
+            assert_eq!(got, (sums[1], kept), "f32 {what}");
+            for border in WRITING_BORDERS {
+                let out = in_place(&before, |d| {
+                    remap_into(&src, d, maps, interp, flags, border, bv)
+                });
+                let fresh = remap_with(&src, maps, interp, flags, border, bv).unwrap();
+                assert_eq!(out, fresh.data, "u8 {what} {border:?}");
+            }
+        }
+    }
+}
+
+/// `warp_perspective_into` writes dst in place and takes the output size from it.
+#[test]
+fn warp_perspective_into_keeps_the_skipped_pixels_like_opencv() {
+    let zoom = Matrix::from_vec(3, 3, 1, OCV_WARP_PERSPECTIVE_ZOOM_M.to_vec());
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let sz = Size2i::new(12, 11);
+    let flags = WarpFlags::default();
+    let bv = Scalar::new(9u8, 8, 7, 6);
+    let bvf = Scalar::new(9.0f32, 8.0, 7.0, 6.0);
+    let (near, lin) = (InterpolationFlags::Nearest, InterpolationFlags::Linear);
+    // imgproc_geom.py: "warp_perspective",
+    // {u8,f32}c{1,3}_{zoom,persp}_{nearest,linear}_prefilled_dst_checksum_and_kept
+    #[rustfmt::skip]
+    let cases: [(&str, &Matrix<f64>, InterpolationFlags, PrefilledRow); 4] = [
+        ("zoom", &zoom, near, ([1104500, 3014721536, 10213937, 1099694080], 90)),
+        ("zoom", &zoom, lin, ([1088639, 2259058688, 10187968, 1442086912], 90)),
+        ("persp", &persp, near, ([1097680, 3592945664, 9973131, 1609105408], 81)),
+        ("persp", &persp, lin, ([1078476, 1346564096, 9891679, 562735104], 82)),
+    ];
+    for (name, m, interp, (sums, kept)) in cases {
+        for (cn, sums) in [1, 3].into_iter().zip(sums.chunks(2)) {
+            let (src, before) = (pattern_u8(8, 9, cn), prefilled(11, 12, cn));
+            let (srcf, beforef) = (to_f32(&src), to_f32(&before));
+            let t = BorderTypes::Transparent;
+            let what = format!("{name} {interp:?} {cn} channels");
+            let out = in_place(&before, |d| {
+                warp_perspective_into(&src, d, m, interp, flags, t, bv)
+            });
+            let fresh = warp_perspective_with(&src, m, sz, interp, flags, t, bv).unwrap();
+            let got = checksum_and_kept(&out, &fresh, u32::from);
+            assert_eq!(got, (sums[0], kept), "u8 {what}");
+            let out = in_place(&beforef, |d| {
+                warp_perspective_into(&srcf, d, m, interp, flags, t, bvf)
+            });
+            let fresh = warp_perspective_with(&srcf, m, sz, interp, flags, t, bvf).unwrap();
+            let got = checksum_and_kept(&out, &fresh, f32::to_bits);
+            assert_eq!(got, (sums[1], kept), "f32 {what}");
+            for border in WRITING_BORDERS {
+                let out = in_place(&before, |d| {
+                    warp_perspective_into(&src, d, m, interp, flags, border, bv)
+                });
+                let fresh = warp_perspective_with(&src, m, sz, interp, flags, border, bv).unwrap();
+                assert_eq!(out, fresh.data, "u8 {what} {border:?}");
+            }
+        }
+    }
+}
+
+/// A prefilled matrix whose data does not have the length of its shape.
+fn wrong_data_len(rows: usize, cols: usize, channels: usize, len: usize) -> Matrix<u8> {
+    let mut m = prefilled(rows, cols, channels);
+    m.data.resize(len, 77);
+    m
+}
+
+/// `remap_into` replaces a dst of another shape, as OpenCV's `create`: the result is the one of
+/// `remap_with`, also for the pixels a transparent border skips (undefined in OpenCV).
+#[test]
+fn remap_into_replaces_a_dst_of_another_shape() {
+    let src = pattern_u8(8, 9, 1);
+    let (mx, my) = into_maps();
+    let pairs = interleave(&mx, &my);
+    let bv = Scalar::all(9u8);
+    // imgproc_geom.py: "remap", u8_{nearest,linear}_wrong_dst_shapes (5x5, transposed_size,
+    // 3_channels: always 11x12, one channel); a wrong data length and the empty dst have no
+    // counterpart in cv2
+    let wrong = [
+        prefilled(5, 5, 1),
+        prefilled(12, 11, 1),
+        prefilled(11, 12, 3),
+        wrong_data_len(11, 12, 1, 100),
+        wrong_data_len(11, 12, 1, 200),
+        Matrix::new(0, 0, 1),
+    ];
+    let absolute = WarpFlags::default();
+    for dst in &wrong {
+        for interp in [InterpolationFlags::Nearest, InterpolationFlags::Linear] {
+            for border in [BorderTypes::Constant, BorderTypes::Transparent] {
+                for (maps, flags) in [
+                    (RemapMaps::Planar(&mx, &my), absolute),
+                    (
+                        RemapMaps::Interleaved(&pairs),
+                        absolute.with_relative_map(true),
+                    ),
+                ] {
+                    let mut out = dst.clone();
+                    remap_into(&src, &mut out, maps, interp, flags, border, bv).unwrap();
+                    let expected = remap_with(&src, maps, interp, flags, border, bv).unwrap();
+                    assert_eq!((out.rows, out.cols, out.channels), (11, 12, 1));
+                    assert_eq!(out.data, expected.data, "{interp:?} {border:?} {flags:?}");
+                }
+            }
+        }
+    }
+}
+
+/// `warp_perspective_into` replaces a dst with other channels or a wrong data length, and an empty
+/// dst takes the size of the source, as an empty `dsize` does.
+#[test]
+fn warp_perspective_into_replaces_a_dst_that_does_not_fit() {
+    let src = pattern_u8(8, 9, 1);
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let bv = Scalar::all(9u8);
+    // imgproc_geom.py: "warp_perspective", u8_persp_{nearest,linear}_wrong_dst_shapes (3_channels:
+    // 11x12, one channel) and u8_6x7_persp_{linear,nearest}_dsize_{0x0,0x5,5x0} (source size)
+    let cases = [
+        (prefilled(11, 12, 3), (11, 12)),
+        (wrong_data_len(11, 12, 1, 100), (11, 12)),
+        (wrong_data_len(11, 12, 1, 200), (11, 12)),
+        (Matrix::new(0, 0, 1), (8, 9)),
+        (Matrix::new(5, 0, 1), (8, 9)),
+        (Matrix::new(0, 5, 3), (8, 9)),
+    ];
+    for (dst, (rows, cols)) in &cases {
+        let sz = Size2i::new(*cols as i32, *rows as i32);
+        for interp in [InterpolationFlags::Nearest, InterpolationFlags::Linear] {
+            for border in [BorderTypes::Constant, BorderTypes::Transparent] {
+                for flags in [false, true].map(|i| WarpFlags::default().with_inverse_map(i)) {
+                    let mut out = dst.clone();
+                    warp_perspective_into(&src, &mut out, &persp, interp, flags, border, bv)
+                        .unwrap();
+                    let expected =
+                        warp_perspective_with(&src, &persp, sz, interp, flags, border, bv).unwrap();
+                    assert_eq!((out.rows, out.cols, out.channels), (*rows, *cols, 1));
+                    assert_eq!(out.data, expected.data, "{interp:?} {border:?} {flags:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The `_into` functions check their arguments before they touch dst: after an error it is as it
+/// was, whether it fits or not. A dst too large to allocate is an error too.
+#[test]
+fn into_functions_leave_dst_unchanged_on_error() {
+    fn unchanged<T: Clone + PartialEq + std::fmt::Debug>(
+        dst: &Matrix<T>,
+        run: impl Fn(&mut Matrix<T>) -> Result<(), PureCvError>,
+    ) {
+        let mut out = dst.clone();
+        assert!(run(&mut out).is_err());
+        assert_eq!(
+            (out.rows, out.cols, out.channels),
+            (dst.rows, dst.cols, dst.channels)
+        );
+        assert_eq!(out.data, dst.data);
+    }
+    let src = pattern_u8(8, 9, 1);
+    let (mx, my) = into_maps();
+    let maps = RemapMaps::Planar(&mx, &my);
+    let ident = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let not_3x3 = Matrix::<f64>::new(2, 3, 1);
+    let (lin, c) = (InterpolationFlags::Linear, BorderTypes::Constant);
+    let (plain, inverse) = (
+        WarpFlags::default(),
+        WarpFlags::default().with_inverse_map(true),
+    );
+    let bv = Scalar::all(9u8);
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    for dst in [prefilled(11, 12, 1), prefilled(5, 5, 3)] {
+        unchanged(&dst, |d| remap_into(&src, d, maps, lin, inverse, c, bv));
+        unchanged(&dst, |d| {
+            remap_into(&src, d, RemapMaps::Interleaved(&mx), lin, plain, c, bv)
+        });
+        unchanged(&dst, |d| remap_into(&empty, d, maps, lin, plain, c, bv));
+        unchanged(&dst, |d| {
+            warp_perspective_into(&src, d, &not_3x3, lin, plain, c, bv)
+        });
+        unchanged(&dst, |d| {
+            warp_perspective_into(&empty, d, &ident, lin, plain, c, bv)
+        });
+        // i32 has no INTER_LINEAR
+        let (srci, dsti) = (
+            src.convert_to::<i32>().unwrap(),
+            dst.convert_to::<i32>().unwrap(),
+        );
+        let bvi = Scalar::all(9);
+        unchanged(&dsti, |d| remap_into(&srci, d, maps, lin, plain, c, bvi));
+        unchanged(&dsti, |d| {
+            warp_perspective_into(&srci, d, &ident, lin, plain, c, bvi)
+        });
+    }
+    for (rows, cols) in [(usize::MAX, 2), (1 << (usize::BITS - 2), 2)] {
+        let mut huge = empty.clone();
+        (huge.rows, huge.cols) = (rows, cols);
+        unchanged(&huge, |d| {
+            warp_perspective_into(&src, d, &ident, lin, plain, c, bv)
+        });
+    }
+}
+
 /// `BORDER_TRANSPARENT` in warp_perspective: the same skip rule as remap, for linear and
 /// nearest.
 #[test]
