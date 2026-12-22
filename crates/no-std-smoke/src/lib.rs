@@ -53,7 +53,7 @@ use purecv::calib3d::rodrigues;
 use purecv::core::error::Result;
 use purecv::core::types::{BorderTypes, Size2i};
 use purecv::core::{add, determinant, mean, Matrix};
-use purecv::imgproc::gaussian_blur;
+use purecv::imgproc::{gaussian_blur, hough_lines_p};
 use purecv::video::build_optical_flow_pyramid;
 
 /// Exercises matrix construction, arithmetic, statistics, and linear algebra.
@@ -106,4 +106,15 @@ pub fn smoke_video() -> Result<usize> {
         BorderTypes::Reflect101,
     )?;
     Ok(pyr.levels.len())
+}
+
+/// Exercises `hough_lines_p`, which seeds its own `Rng` like OpenCV (issue #247).
+pub fn smoke_hough_lines_p() -> Result<usize> {
+    let mut data = vec![0u8; 100];
+    for x in 2..8 {
+        data[50 + x] = 255;
+    }
+    let img = Matrix::<u8>::from_vec(10, 10, 1, data);
+    let segments = hough_lines_p(&img, 1.0, core::f64::consts::PI / 180.0, 3, 5.0, 2.0)?;
+    Ok(segments.len())
 }

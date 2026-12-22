@@ -842,22 +842,53 @@ fn sobel_and_laplacian_large_and_unit_kernels_match_opencv() {
 
 /// OpenCV's `Canny` takes only apertures 3, 5, 7 and -1 (Scharr), whatever `Sobel` accepts:
 /// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L846-L847>.
-/// (Dividing the thresholds by 16 for aperture 7 is #242's.)
+/// Without L2gradient, the bit 1 << 31 of the aperture first turns L2gradient on and is
+/// cleared, so that -1 becomes `i32::MAX` and is rejected:
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp#L838-L844>.
 #[test]
 fn canny_validates_aperture_like_opencv() {
     let src = pattern_u8(8, 8, 1);
-    for aperture in [0, 1, 2, 4, 9, 11, 31, -3, i32::MIN] {
-        assert!(
-            canny(&src, 50.0, 150.0, aperture, false).is_err(),
-            "aperture {aperture}"
-        );
-    }
-    for aperture in [-1, 3, 5, 7] {
-        assert!(
-            canny(&src, 50.0, 150.0, aperture, false).is_ok(),
-            "aperture {aperture}"
-        );
-    }
+    // imgproc_feature.py, "canny": "aperture_checks" (aperture, l2_gradient, accepted)
+    #[rustfmt::skip]
+    let cases = [
+        (0, false, false),
+        (1, false, false),
+        (2, false, false),
+        (3, false, true),
+        (4, false, false),
+        (5, false, true),
+        (7, false, true),
+        (9, false, false),
+        (11, false, false),
+        (31, false, false),
+        (-1, false, false),
+        (-3, false, false),
+        (i32::MIN, false, false),
+        (i32::MIN | 3, false, true),
+        (i32::MIN | 7, false, true),
+        (i32::MIN | 9, false, false),
+        (0, true, false),
+        (1, true, false),
+        (2, true, false),
+        (3, true, true),
+        (4, true, false),
+        (5, true, true),
+        (7, true, true),
+        (9, true, false),
+        (11, true, false),
+        (31, true, false),
+        (-1, true, true),
+        (-3, true, false),
+        (i32::MIN, true, false),
+        (i32::MIN | 3, true, false),
+        (i32::MIN | 7, true, false),
+        (i32::MIN | 9, true, false),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .filter(|&&(aperture, l2, ok)| canny(&src, 50.0, 150.0, aperture, l2).is_ok() != ok)
+        .collect();
+    assert!(wrong.is_empty(), "differ from OpenCV: {wrong:?}");
 }
 
 /// Extreme derivative orders return `InvalidInput` on both kernel paths; `dx + dy` must not
@@ -1038,44 +1069,43 @@ fn sobel_scharr_laplacian_f64_keep_a_unit_step_on_a_large_baseline() {
     assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
 }
 
-/// `canny` filters an f64 image in f64 too: a unit step gives the same edges on a 2^24
-/// baseline as on 0. OpenCV's `Canny` takes 8-bit images only, so this compares purecv with
-/// itself.
+/// OpenCV's `Canny` takes 8-bit images only (D2 of #268), so an `f64` image, which #289 filtered
+/// in `f64`, is `InvalidInput` (imgproc_feature.py, "canny": "f64_rejected").
 #[test]
-fn canny_f64_finds_a_unit_step_on_a_large_baseline() {
-    let step = |base: f64| {
-        let data: Vec<f64> = (0..12 * 12)
-            .map(|i| if i % 12 < 6 { base } else { base + 1.0 })
-            .collect();
-        Matrix::from_vec(12, 12, 1, data)
-    };
-    let mut failed = Vec::new();
-    for (aperture, low, high) in [
-        (-1, 5.0, 10.0),
-        (3, 1.0, 3.0),
-        (5, 20.0, 40.0),
-        (7, 200.0, 500.0),
-    ] {
-        let expected = canny(&step(0.0), low, high, aperture, false).unwrap();
-        assert!(expected.data.contains(&255), "aperture {aperture}: no edge");
-        let got = canny(&step(16_777_216.0), low, high, aperture, false).unwrap();
-        if got.data != expected.data {
-            failed.push(aperture);
-        }
+fn canny_rejects_f64_input() {
+    let data: Vec<f64> = (0..12 * 12)
+        .map(|i| {
+            if i % 12 < 6 {
+                16_777_216.0
+            } else {
+                16_777_217.0
+            }
+        })
+        .collect();
+    let step = Matrix::from_vec(12, 12, 1, data);
+    for (aperture, l2) in [(-1, true), (3, false), (5, false), (7, false)] {
+        assert!(
+            matches!(
+                canny(&step, 1.0, 3.0, aperture, l2),
+                Err(PureCvError::InvalidInput(_))
+            ),
+            "aperture {aperture}"
+        );
     }
-    assert!(failed.is_empty(), "edges lost at apertures {failed:?}");
 }
 
 /// Images that are not f64 keep the f32 intermediate, so `laplacian` on i16 and u16 (which
-/// widens to f64 internally) and `canny` on i32 and f32 (likewise) give the bits they gave
-/// before #289. This pins purecv, not OpenCV: each value is the 64-bit FNV-1a hash of the
-/// output's little-endian bytes, recorded by running this same test on commit 14bdcf6.
+/// widens to f64 internally) gives the bits it gave before #289. This pins purecv, not OpenCV:
+/// each value is the 64-bit FNV-1a hash of the output's little-endian bytes, recorded by
+/// running this same test on commit 14bdcf6.
 ///
 /// `noise` images mostly saturate; the integer ramps keep the result small enough to show the
-/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31 and
-/// both canny hashes at aperture 7.
+/// rounding of the f32 intermediate. An f64 one changes ramp hashes at ksize 11 and 31.
+///
+/// `canny` on i32 and f32, pinned here before, is `InvalidInput` now: OpenCV's `Canny` takes
+/// 8-bit images only (imgproc_feature.py, "canny": "i32_rejected", "f32_rejected").
 #[test]
-fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
+fn laplacian_keeps_the_f32_intermediate_and_canny_rejects_other_types() {
     /// splitmix64
     struct Rng(u64);
     impl Rng {
@@ -1143,11 +1173,8 @@ fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
         }
     }
 
-    // canny: 0 or 2 on a 2^24 baseline, exact in i32 and f32; the sums are not exact in f32.
-    for (aperture, i32_hash, f32_hash) in [
-        (5, 0x78e7_f76b_5c14_a3a5, 0x78e7_f76b_5c14_a3a5),
-        (7, 0x7d01_59b1_abca_4c99, 0x7d01_59b1_abca_4c99),
-    ] {
+    // canny: 0 or 2 on a 2^24 baseline in i32 and f32, rejected.
+    for aperture in [5, 7] {
         let mut rng = Rng(200 + aperture as u64);
         let v: Vec<i32> = (0..ROWS * COLS)
             .map(|_| 16_777_216 + 2 * rng.below(2) as i32)
@@ -1155,23 +1182,17 @@ fn laplacian_and_canny_keep_the_f32_intermediate_for_other_types() {
         let (low, high) = (30.0 * aperture as f64, 60.0 * aperture as f64);
         let f = Matrix::from_vec(ROWS, COLS, 1, v.iter().map(|&v| v as f32).collect());
         let s = Matrix::from_vec(ROWS, COLS, 1, v);
-        let got = fnv1a64(
-            canny(&s, low, high, aperture, false)
-                .unwrap()
-                .data
-                .into_iter(),
-        );
-        if got != i32_hash {
-            failed.push(format!("canny i32 k{aperture}: {got:#018x}"));
+        if !matches!(
+            canny(&s, low, high, aperture, false),
+            Err(PureCvError::InvalidInput(_))
+        ) {
+            failed.push(format!("canny i32 k{aperture}: not rejected"));
         }
-        let got = fnv1a64(
-            canny(&f, low, high, aperture, false)
-                .unwrap()
-                .data
-                .into_iter(),
-        );
-        if got != f32_hash {
-            failed.push(format!("canny f32 k{aperture}: {got:#018x}"));
+        if !matches!(
+            canny(&f, low, high, aperture, false),
+            Err(PureCvError::InvalidInput(_))
+        ) {
+            failed.push(format!("canny f32 k{aperture}: not rejected"));
         }
     }
     assert!(failed.is_empty(), "changed since 14bdcf6: {failed:#?}");
@@ -4057,7 +4078,6 @@ fn clahe_u16_rounding_matches_opencv() {
 /// OpenCV: single-pixel edges (`m > left && m >= right` non-maximum suppression on CV_16S
 /// Sobel with BORDER_REPLICATE), and border pixels can be edges.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #242"]
 fn canny_matches_opencv() {
     let sq = square_u8(16, 20, 220, 4, 12);
     assert_eq!(
@@ -4071,6 +4091,582 @@ fn canny_matches_opencv() {
         OCV_CANNY_PATTERN_T100_T200.to_vec(),
         "pattern"
     );
+}
+
+/// `mixed` of imgproc_feature.py: `square_u8(16, 20, 160)` plus the ramp `3 * x`.
+fn mixed_u8() -> Matrix<u8> {
+    let mut m = square_u8(16, 20, 160, 4, 12);
+    for (i, v) in m.data.iter_mut().enumerate() {
+        *v += 3 * (i % 16) as u8;
+    }
+    m
+}
+
+/// `diamond_u8` of imgproc_feature.py: 200 inside `|x - 12| + |y - 11| <= 7`, 30 outside.
+fn diamond_u8() -> Matrix<u8> {
+    let (rows, cols) = (24, 26);
+    let data = (0..rows * cols)
+        .map(|i| {
+            let (y, x) = ((i / cols) as i32, (i % cols) as i32);
+            if (x - 12).abs() + (y - 11).abs() <= 7 {
+                200
+            } else {
+                30
+            }
+        })
+        .collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// `border_u8` of imgproc_feature.py: 12x14, 30, row 0 and column 0 at 200, the corner from
+/// row 9 and column 10 at 160.
+fn border_u8() -> Matrix<u8> {
+    let (rows, cols) = (12, 14);
+    let data = (0..rows * cols)
+        .map(|i| {
+            let (y, x) = (i / cols, i % cols);
+            if y == 0 || x == 0 {
+                200
+            } else if y >= 9 && x >= 10 {
+                160
+            } else {
+                30
+            }
+        })
+        .collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// `blobs_u8` of imgproc_feature.py: 14 discs of hashed centres, radii and levels over hashed
+/// noise, 75x101.
+fn blobs_u8() -> Matrix<u8> {
+    let (rows, cols) = (75u32, 101u32);
+    let mut level = vec![40u32; (rows * cols) as usize];
+    for i in 0..14u32 {
+        let h = ref_hash32(i ^ 0x9e37_79b9);
+        let (cx, cy) = ((h % cols) as i64, ((h >> 8) % rows) as i64);
+        let (r, v) = (3 + ((h >> 16) % 13) as i64, (h >> 24) & 0xdf);
+        for y in 0..rows as i64 {
+            for x in 0..cols as i64 {
+                if (x - cx).pow(2) + (y - cy).pow(2) <= r * r {
+                    level[(y * cols as i64 + x) as usize] = v;
+                }
+            }
+        }
+    }
+    let data = (0..rows * cols)
+        .map(|i| (level[i as usize] + (ref_hash32(i ^ 0x85eb_ca6b) & 0x1f)) as u8)
+        .collect();
+    Matrix::from_vec(rows as usize, cols as usize, 1, data)
+}
+
+/// (name, image, threshold1, threshold2, aperture_size, l2_gradient, OpenCV's output)
+type CannyCase<'a> = (&'a str, &'a Matrix<u8>, f64, f64, i32, bool, &'a [u8]);
+
+/// Runs `canny` on each case and compares the output with OpenCV's exactly.
+fn assert_canny_cases(cases: &[CannyCase]) {
+    let mut failed = Vec::new();
+    for &(name, src, t1, t2, aperture, l2, expected) in cases {
+        match canny(src, t1, t2, aperture, l2) {
+            Ok(got) if (got.rows, got.cols, got.channels) != (src.rows, src.cols, 1) => {
+                failed.push(format!("{name}: shape {}x{}", got.rows, got.cols))
+            }
+            Ok(got) if got.data != expected => {
+                let differ = got.data.iter().zip(expected).filter(|(a, b)| a != b);
+                failed.push(format!("{name}: {} pixels differ", differ.count()));
+            }
+            Ok(_) => {}
+            Err(e) => failed.push(format!("{name}: {e:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// Thresholds as OpenCV: `m > low` and `m > high` (ties), swapped when `low > high`, squared
+/// for L2 after `min(32767, t)`, then `cvFloor` as on x86-64: NaN or a value above `i32::MAX`
+/// gives `i32::MIN`, so every local maximum is an edge; a value below `i32::MIN` wraps to
+/// `i32::MAX`, so nothing is.
+#[test]
+fn canny_thresholds_match_opencv() {
+    use ocv_canny::*;
+    let (sq, mixed, p) = (
+        square_u8(16, 20, 220, 4, 12),
+        mixed_u8(),
+        pattern_u8(8, 8, 1),
+    );
+    let nan = f64::NAN;
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "square_t50_t150_l2",
+            &sq,
+            50.0,
+            150.0,
+            3,
+            true,
+            &SQUARE_T50_T150_L2,
+        ),
+        (
+            "square_t100_t800_l1",
+            &sq,
+            100.0,
+            800.0,
+            3,
+            false,
+            &SQUARE_T100_T800_L1,
+        ),
+        (
+            "square_t799_t801_l1_tie",
+            &sq,
+            799.0,
+            801.0,
+            3,
+            false,
+            &SQUARE_T799_T801_L1_TIE,
+        ),
+        (
+            "square_t800_t800_l1_tie",
+            &sq,
+            800.0,
+            800.0,
+            3,
+            false,
+            &SQUARE_T800_T800_L1_TIE,
+        ),
+        (
+            "square_swapped_thresholds",
+            &sq,
+            150.0,
+            50.0,
+            3,
+            false,
+            &SQUARE_SWAPPED_THRESHOLDS,
+        ),
+        (
+            "mixed_t50_t150",
+            &mixed,
+            50.0,
+            150.0,
+            3,
+            false,
+            &MIXED_T50_T150,
+        ),
+        (
+            "mixed_t50_t150_l2",
+            &mixed,
+            50.0,
+            150.0,
+            3,
+            true,
+            &MIXED_T50_T150_L2,
+        ),
+        (
+            "pattern_t100_t200_l2",
+            &p,
+            100.0,
+            200.0,
+            3,
+            true,
+            &PATTERN_T100_T200_L2,
+        ),
+        (
+            "mixed_huge_thresholds",
+            &mixed,
+            1e10,
+            1e10,
+            3,
+            false,
+            &MIXED_HUGE_THRESHOLDS,
+        ),
+        (
+            "mixed_nan_thresholds",
+            &mixed,
+            nan,
+            nan,
+            3,
+            false,
+            &MIXED_NAN_THRESHOLDS,
+        ),
+        (
+            "mixed_nan_thresholds_l2",
+            &mixed,
+            nan,
+            nan,
+            3,
+            true,
+            &MIXED_NAN_THRESHOLDS_L2,
+        ),
+        (
+            "mixed_negative_thresholds",
+            &mixed,
+            -20.0,
+            -5.0,
+            3,
+            false,
+            &MIXED_NEGATIVE_THRESHOLDS,
+        ),
+        (
+            "mixed_huge_negative_thresholds",
+            &mixed,
+            -1e10,
+            -1e10,
+            3,
+            false,
+            &MIXED_HUGE_NEGATIVE_THRESHOLDS,
+        ),
+        (
+            "mixed_huge_negative_thresholds_l2",
+            &mixed,
+            -1e10,
+            -1e10,
+            3,
+            true,
+            &MIXED_HUGE_NEGATIVE_THRESHOLDS_L2,
+        ),
+    ]);
+}
+
+/// Apertures 5, 7 (CV_16S Sobel scaled by 1/16, thresholds divided by 16) and Scharr, which
+/// OpenCV takes only with L2gradient; `3 | (1 << 31)` is aperture 3 with L2gradient.
+#[test]
+fn canny_apertures_match_opencv() {
+    use ocv_canny::*;
+    let (sq, mixed) = (square_u8(16, 20, 220, 4, 12), mixed_u8());
+    let flag = 3 | i32::MIN;
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "mixed_t20_t60_k5",
+            &mixed,
+            20.0,
+            60.0,
+            5,
+            false,
+            &MIXED_T20_T60_K5,
+        ),
+        (
+            "square_t50_t150_k7",
+            &sq,
+            50.0,
+            150.0,
+            7,
+            false,
+            &SQUARE_T50_T150_K7,
+        ),
+        (
+            "square_t50_t150_k7_l2",
+            &sq,
+            50.0,
+            150.0,
+            7,
+            true,
+            &SQUARE_T50_T150_K7_L2,
+        ),
+        (
+            "mixed_t300_t900_k7",
+            &mixed,
+            300.0,
+            900.0,
+            7,
+            false,
+            &MIXED_T300_T900_K7,
+        ),
+        (
+            "mixed_t300_t900_k7_l2",
+            &mixed,
+            300.0,
+            900.0,
+            7,
+            true,
+            &MIXED_T300_T900_K7_L2,
+        ),
+        (
+            "square_t50_t150_scharr_l2",
+            &sq,
+            50.0,
+            150.0,
+            -1,
+            true,
+            &SQUARE_T50_T150_SCHARR_L2,
+        ),
+        (
+            "mixed_t200_t600_scharr_l2",
+            &mixed,
+            200.0,
+            600.0,
+            -1,
+            true,
+            &MIXED_T200_T600_SCHARR_L2,
+        ),
+        (
+            "square_t50_t150_k3_l2_flag",
+            &sq,
+            50.0,
+            150.0,
+            flag,
+            false,
+            &SQUARE_T50_T150_K3_L2_FLAG,
+        ),
+    ]);
+}
+
+/// Diagonal gradients: the `tan 22.5Â°` integer test and the strict comparisons along both
+/// diagonals.
+#[test]
+fn canny_diagonal_edges_match_opencv() {
+    use ocv_canny::*;
+    let d = diamond_u8();
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "diamond_t50_t150",
+            &d,
+            50.0,
+            150.0,
+            3,
+            false,
+            &DIAMOND_T50_T150,
+        ),
+        (
+            "diamond_t50_t150_l2",
+            &d,
+            50.0,
+            150.0,
+            3,
+            true,
+            &DIAMOND_T50_T150_L2,
+        ),
+    ]);
+}
+
+/// Pixels on the border of the image can be edges (BORDER_REPLICATE Sobel, magnitude 0
+/// outside the image), and images of one row, one column or one pixel.
+#[test]
+fn canny_border_pixels_match_opencv() {
+    use ocv_canny::*;
+    let b = border_u8();
+    let row = Matrix::from_vec(1, 12, 1, [[0u8; 6], [200; 6]].concat());
+    let column = Matrix::from_vec(9, 1, 1, [vec![0u8; 5], vec![200; 4]].concat());
+    let pixel = Matrix::from_vec(1, 1, 1, vec![200u8]);
+    assert_canny_cases(&[
+        // imgproc_feature.py, "canny": <name>
+        (
+            "border_t50_t150",
+            &b,
+            50.0,
+            150.0,
+            3,
+            false,
+            &BORDER_T50_T150,
+        ),
+        (
+            "border_t100_t400_k5_l2",
+            &b,
+            100.0,
+            400.0,
+            5,
+            true,
+            &BORDER_T100_T400_K5_L2,
+        ),
+        ("one_row_step", &row, 50.0, 150.0, 3, false, &ONE_ROW_STEP),
+        (
+            "one_column_step",
+            &column,
+            50.0,
+            150.0,
+            3,
+            false,
+            &ONE_COLUMN_STEP,
+        ),
+        ("one_pixel", &pixel, 50.0, 150.0, 3, false, &ONE_PIXEL),
+    ]);
+}
+
+/// A 75x101 image with many edges in every direction, against OpenCV's output (FNV-1a and
+/// number of edge pixels).
+#[test]
+fn canny_large_image_matches_opencv() {
+    let blobs = blobs_u8();
+    // imgproc_feature.py, "canny": "src_blobs_fnv1a32"
+    assert_eq!(fnv1a32(&blobs.data), 1_368_851_452, "the blobs image");
+    let mut failed = Vec::new();
+    // imgproc_feature.py, "canny": (name, t1, t2, aperture, l2, fnv1a32, edges)
+    for (name, t1, t2, aperture, l2, hash, edges) in [
+        (
+            "blobs_t40_t120",
+            40.0,
+            120.0,
+            3,
+            false,
+            3_216_198_945u32,
+            1652,
+        ),
+        ("blobs_t40_t120_l2", 40.0, 120.0, 3, true, 164_830_745, 800),
+        (
+            "blobs_t150_t450_k5",
+            150.0,
+            450.0,
+            5,
+            false,
+            2_628_798_346,
+            2507,
+        ),
+        (
+            "blobs_t600_t1800_k7_l2",
+            600.0,
+            1800.0,
+            7,
+            true,
+            2_425_413_509,
+            2354,
+        ),
+        (
+            "blobs_t150_t450_scharr_l2",
+            150.0,
+            450.0,
+            -1,
+            true,
+            3_876_037_192,
+            985,
+        ),
+    ] {
+        let got = canny(&blobs, t1, t2, aperture, l2).unwrap();
+        let got_edges = got.data.iter().filter(|&&v| v != 0).count();
+        if (fnv1a32(&got.data), got_edges) != (hash, edges) {
+            failed.push(format!(
+                "{name}: FNV-1a {}, {got_edges} edges; OpenCV {hash}, {edges}",
+                fnv1a32(&got.data)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "differ from OpenCV: {failed:#?}");
+}
+
+/// OpenCV processes bands of rows in parallel and joins the edges in a last serial pass; the
+/// output does not depend on the number of threads.
+#[cfg(feature = "parallel")]
+#[test]
+fn canny_does_not_depend_on_the_number_of_threads() {
+    let blobs = blobs_u8();
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| canny(&blobs, 40.0, 120.0, 3, false).unwrap().data)
+    };
+    let one = run(1);
+    for threads in [2, 3, 7] {
+        assert!(run(threads) == one, "{threads} threads");
+    }
+}
+
+/// OpenCV takes only 8-bit images (canny.cpp L829) and Scharr only with L2gradient. purecv
+/// also rejects more than one channel, where OpenCV takes, at each pixel, the channel of the
+/// largest magnitude ("three_channels_t50_t150"). An image without rows gives an empty output,
+/// as in OpenCV, and one with rows but no columns is an error, as OpenCV's Sobel raises one; an
+/// image whose data is shorter than its size is an error.
+#[test]
+fn canny_rejects_what_opencv_rejects() {
+    let sq = square_u8(16, 20, 220, 4, 12);
+    let invalid =
+        |r: Result<Matrix<u8>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    // imgproc_feature.py, "canny": f32_rejected, i32_rejected, f64_rejected, u16_rejected
+    assert!(invalid(canny(&to_f32(&sq), 50.0, 150.0, 3, false)), "f32");
+    let i32_img: Matrix<i32> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&i32_img, 50.0, 150.0, 3, false)), "i32");
+    let f64_img: Matrix<f64> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&f64_img, 50.0, 150.0, 3, false)), "f64");
+    let u16_img: Matrix<u16> = sq.convert_to().unwrap();
+    assert!(invalid(canny(&u16_img, 50.0, 150.0, 3, false)), "u16");
+    // "scharr_l1_rejected", "k4_rejected"
+    assert!(invalid(canny(&sq, 50.0, 150.0, -1, false)), "scharr L1");
+    assert!(invalid(canny(&sq, 50.0, 150.0, 4, false)), "k4");
+    // "three_channels_t50_t150": OpenCV finds edges; purecv rejects it.
+    assert!(
+        invalid(canny(&pattern_u8(16, 16, 3), 50.0, 150.0, 3, false)),
+        "3 channels"
+    );
+    // "empty_0x0", "empty_0x5": OpenCV returns an empty image.
+    for (rows, cols) in [(0, 0), (0, 5)] {
+        let e = canny(&Matrix::<u8>::new(rows, cols, 1), 50.0, 150.0, 3, false).unwrap();
+        assert_eq!(
+            (e.rows, e.cols, e.data.len()),
+            (rows, cols, 0),
+            "{rows}x{cols}"
+        );
+    }
+    // "empty_5x0": rows without columns reach OpenCV's Sobel, which rejects an empty image.
+    assert!(
+        invalid(canny(&Matrix::<u8>::new(5, 0, 1), 50.0, 150.0, 3, false)),
+        "5x0"
+    );
+    let mut short = square_u8(16, 20, 220, 4, 12);
+    short.data.truncate(100);
+    assert!(invalid(canny(&short, 50.0, 150.0, 3, false)), "short data");
+}
+
+/// OpenCV's canny outputs (`imgproc_feature.py`, "canny"), on the generic path; the dispatched
+/// path gives the same (its "dispatched_path_differs" is empty).
+mod ocv_canny {
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T100_T800_L1: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T799_T801_L1_TIE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T800_T800_L1_TIE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T50_T150: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T50_T150_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T20_T60_K5: [u8; 256] = [0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const PATTERN_T100_T200_L2: [u8; 64] = [255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_SWAPPED_THRESHOLDS: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K7: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_SCHARR_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T200_T600_SCHARR_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K3_L2_FLAG: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const SQUARE_T50_T150_K7_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T300_T900_K7: [u8; 256] = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_T300_T900_K7_L2: [u8; 256] = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const ONE_PIXEL: [u8; 1] = [0];
+    #[rustfmt::skip]
+    pub const ONE_ROW_STEP: [u8; 12] = [0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const ONE_COLUMN_STEP: [u8; 9] = [0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const DIAMOND_T50_T150: [u8; 624] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const DIAMOND_T50_T150_L2: [u8; 624] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const BORDER_T50_T150: [u8; 168] = [0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const BORDER_T100_T400_K5_L2: [u8; 168] = [0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NAN_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NAN_THRESHOLDS_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_NEGATIVE_THRESHOLDS: [u8; 256] = [0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_NEGATIVE_THRESHOLDS: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const MIXED_HUGE_NEGATIVE_THRESHOLDS_L2: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5107,25 +5703,148 @@ fn hough_lines_finds_opencv_lines() {
 }
 
 /// OpenCV orders equal votes by accumulator index (angle-major, `hough_cmp_gt`) and uses
-/// `numrho = cvRound((2 * (w + h) + 1) / rho)`.
+/// `numrho = cvRound((2 * (w + h) + 1) / rho)` (imgproc_feature.py "hough_lines"). Exact.
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #246"]
 fn hough_lines_order_and_rho_bins_match_opencv() {
     let img = lines_image();
     let pi = std::f64::consts::PI;
     let got: Vec<f32> = hough_lines(&img, 1.0, pi / 180.0, 15, 0.0, pi)
         .unwrap()
         .concat();
-    assert_close(&got, &OCV_HOUGH_LINES_RHO1_THETA_PI180_T15, 1e-6, "order");
+    assert_eq!(got, OCV_HOUGH_LINES_RHO1_THETA_PI180_T15, "order");
     let rho2: Vec<f32> = hough_lines(&img, 2.0, pi / 90.0, 10, 0.0, pi)
         .unwrap()
         .concat();
-    assert_close(&rho2, &OCV_HOUGH_LINES_RHO2_THETA_PI90_T10, 1e-6, "rho 2");
+    assert_eq!(rho2, OCV_HOUGH_LINES_RHO2_THETA_PI90_T10, "rho 2");
 }
 
-/// OpenCV seeds its shuffle with `RNG((uint64)-1)`, so `HoughLinesP` is deterministic.
+/// `lines_wide_u8` of imgproc_feature.py: 64x48, 255 on the columns 3, 9 and 21, on the rows
+/// 10 and 31 and on the diagonal y = x.
+fn lines_wide_image() -> Matrix<u8> {
+    mask_u8(48, 64, |y, x| {
+        [3, 9, 21].contains(&x) || [10, 31].contains(&y) || x == y
+    })
+}
+
+/// `hough_lines` compared exactly, order included, with a case of imgproc_feature.py
+/// "hough_lines".
+fn assert_hough_lines(img: &Matrix<u8>, args: (f64, f64, i32, f64, f64), want: &[[f32; 2]]) {
+    let (rho, theta, threshold, min_theta, max_theta) = args;
+    let got = hough_lines(img, rho, theta, threshold, min_theta, max_theta);
+    assert_eq!(got.unwrap(), want, "{args:?}");
+}
+
+/// One angle (min_theta == max_theta), angles outside [0, pi] and thresholds <= 0, which OpenCV
+/// accepts (imgproc_feature.py "hough_lines"; the dispatched path gives the same).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #247"]
+fn hough_lines_accepts_what_opencv_accepts() {
+    use ocv_hough_lines::*;
+    let img = lines_image();
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    assert_hough_lines(&img, (1.0, d, 1, 0.5, 0.5), &MIN_EQ_MAX_0_5_T1);
+    assert_hough_lines(&img, (1.0, d, 10, -0.5, 1.0), &MIN_M0_5_MAX_1_T10);
+    assert_hough_lines(&img, (1.0, d, 10, 0.0, 4.0), &MIN_0_MAX_4_T10);
+    assert_hough_lines(&img, (1.0, d, 10, -2.0, -0.5), &MIN_M2_MAX_M0_5_T10);
+    assert_hough_lines(&img, (1.0, pi / 4.0, 0, 0.0, pi), &THETA_PI4_T0);
+    assert_hough_lines(&img, (1.0, pi / 4.0, -5, 0.0, pi), &THETA_PI4_TM5);
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    assert_hough_lines(&empty, (1.0, d, 15, 0.0, pi), &[]);
+}
+
+/// computeNumangle's last-angle rule (imgproc_feature.py "hough_lines", with the counts in
+/// "numangle_*"): pi / 8 gives floor(8) + 1 = 9 angles and drops the 9th, so the vertical line
+/// is not found again at theta = pi; pi / 4.6 keeps its 5; the same on [0.3, 0.3 + pi].
+#[test]
+fn hough_lines_numangle_matches_opencv() {
+    use ocv_hough_lines::*;
+    let img = lines_image();
+    let pi = std::f64::consts::PI;
+    assert_hough_lines(&img, (1.0, pi / 8.0, 10, 0.0, pi), &THETA_PI8_T10);
+    assert_hough_lines(&img, (1.0, pi / 4.6, 5, 0.0, pi), &THETA_PI4_6_T5);
+    let range = (1.0, pi / 8.0, 10, 0.3, 0.3 + pi);
+    assert_hough_lines(&img, range, &THETA_PI8_T10_MIN_0_3_MAX_0_3_PI);
+}
+
+/// rho 0.5 and 2, cvRound ties of the votes (rho 2 at theta 0: j * 0.5, half to even) and
+/// equal votes at several angles and radii on the 64x48 image (imgproc_feature.py
+/// "hough_lines").
+#[test]
+fn hough_lines_bins_ties_and_order_match_opencv() {
+    use ocv_hough_lines::*;
+    let pi = std::f64::consts::PI;
+    let img = lines_image();
+    assert_hough_lines(
+        &img,
+        (0.5, pi / 180.0, 15, 0.0, pi),
+        &RHO0_5_THETA_PI180_T15,
+    );
+    let wide = lines_wide_image();
+    assert_eq!(fnv1a32(&wide.data), SRC_WIDE_FNV1A32, "source image");
+    assert_hough_lines(
+        &wide,
+        (2.0, pi / 180.0, 5, 0.0, 0.0),
+        &WIDE_RHO2_THETA0_ONLY_T5,
+    );
+    let args = (1.0, pi / 180.0, 30, 0.0, pi);
+    assert_hough_lines(&wide, args, &WIDE_RHO1_THETA_PI180_T30);
+    let args = (2.0, pi / 90.0, 20, 0.0, pi);
+    assert_hough_lines(&wide, args, &WIDE_RHO2_THETA_PI90_T20);
+}
+
+/// imgproc_feature.py "hough_lines": cv2 raises -215 (`s >= 0`, a negative accumulator size)
+/// for the rho and theta of `rho_*` and `theta_*`, std::bad_array_new_length for theta -1.2
+/// and -3, and -2 (CV_CheckGE) for a NaN or reversed theta range. For the `deviation_*` cases
+/// (rho -55, -100, -162, -200, -1e6, +-inf; theta inf, -3.2, -10, and -0.1 with min_theta ==
+/// max_theta) cv2 returns no lines, NaN angles or lines. For rho -50 its accumulator has no
+/// cells and it writes through a null pointer (not run; see the script). purecv rejects every
+/// rho and theta that is not finite and positive, a documented deviation.
+#[test]
+fn hough_lines_rejects_non_positive_steps_and_reversed_ranges() {
+    let img = lines_image();
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    let invalid =
+        |r: Result<Vec<[f32; 2]>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    let rhos = [
+        0.0, -0.5, -1.0, -50.0, nan, 1e-9, -55.0, -100.0, -162.0, -200.0, -1e6,
+    ];
+    for rho in rhos.into_iter().chain([-inf, inf]) {
+        assert!(invalid(hough_lines(&img, rho, d, 15, 0.0, pi)), "rho {rho}");
+    }
+    for theta in [0.0, -0.1, nan, 1e-12, -1.2, -3.0, inf, -3.2, -10.0] {
+        assert!(
+            invalid(hough_lines(&img, 1.0, theta, 1, 0.0, pi)),
+            "theta {theta}"
+        );
+    }
+    assert!(
+        invalid(hough_lines(&img, 1.0, -0.1, 1, 0.5, 0.5)),
+        "theta -0.1, one angle"
+    );
+    for (min, max) in [(nan, 1.0), (0.0, nan), (2.0, 1.0)] {
+        assert!(
+            invalid(hough_lines(&img, 1.0, d, 15, min, max)),
+            "{min}..{max}"
+        );
+    }
+    let mut short = lines_image();
+    short.data.truncate(399);
+    assert!(
+        invalid(hough_lines(&short, 1.0, d, 15, 0.0, pi)),
+        "short data"
+    );
+    let three = Matrix::<u8>::new(4, 4, 3);
+    assert!(
+        invalid(hough_lines(&three, 1.0, d, 15, 0.0, pi)),
+        "3 channels"
+    );
+}
+
+/// OpenCV seeds its RNG with `(uint64)-1` on each call, so `HoughLinesP` is deterministic
+/// (imgproc_feature.py "hough_lines_p"; the dispatched path gives the same).
+#[test]
 fn hough_lines_p_is_deterministic_like_opencv() {
     let img = lines_image();
     let got = hough_lines_p(&img, 1.0, std::f64::consts::PI / 180.0, 10, 5.0, 2.0).unwrap();
@@ -5133,6 +5852,207 @@ fn hough_lines_p_is_deterministic_like_opencv() {
     assert_eq!(
         flat,
         OCV_HOUGH_LINES_P_RHO1_THETA_PI180_T10_LEN5_GAP2.to_vec()
+    );
+}
+
+/// `segments_u8` of imgproc_feature.py: 64x48, segments with gaps of 1, 2 and 3 pixels, short
+/// segments and noise.
+fn hough_segments_image() -> Matrix<u8> {
+    mask_u8(48, 64, |y, x| {
+        let (x, y) = (x as i64, y as i64);
+        (y == 8 && (4..=40).contains(&x) && ![12, 30, 31].contains(&x) && !(20..=22).contains(&x))
+            || (x == 50 && (3..=44).contains(&y) && !(20..=22).contains(&y))
+            || (y == 40 - x && (10..=35).contains(&x) && !(25..=27).contains(&x))
+            || (y == 30 && (55..=58).contains(&x))
+            || (y == 44 && (5..=7).contains(&x))
+            || (x * 7 + y * 13) % 29 == 0
+    })
+}
+
+/// `dense_u8` of imgproc_feature.py: 128x96 with 1320 points.
+fn hough_dense_image() -> Matrix<u8> {
+    mask_u8(96, 128, |y, x| {
+        (x * x + 3 * y * y + x * y) % 11 == 0 || y == 2 * x / 3 + 5 || x == 100
+    })
+}
+
+/// `strip_u8` of imgproc_feature.py: 40x10.
+fn hough_strip_image() -> Matrix<u8> {
+    mask_u8(10, 40, |y, x| {
+        (y == 2 && (3..=36).contains(&x)) || x == 30 || x == 2 * y + 5
+    })
+}
+
+/// `hough_lines_p` compared exactly, order included, with a case of imgproc_feature.py
+/// "hough_lines_p".
+fn assert_hough_lines_p(img: &Matrix<u8>, args: (f64, f64, i32, f64, f64), want: &[[i32; 4]]) {
+    let (rho, theta, threshold, min_line_length, max_line_gap) = args;
+    let got = hough_lines_p(img, rho, theta, threshold, min_line_length, max_line_gap);
+    assert_eq!(got.unwrap(), want, "{args:?}");
+}
+
+/// The segments of OpenCV on four images, among them one with 1320 points, where the order
+/// the RNG picks the points in decides the segments (imgproc_feature.py "hough_lines_p").
+#[test]
+fn hough_lines_p_segments_match_opencv() {
+    use ocv_hough_lines_p::*;
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    let lines = lines_image();
+    assert_hough_lines_p(&lines, (1.0, d, 5, 0.0, 0.0), &T5_LEN0_GAP0);
+    let seg = hough_segments_image();
+    assert_eq!(fnv1a32(&seg.data), SRC_SEG_FNV1A32, "segments image");
+    assert_hough_lines_p(&seg, (1.0, d, 8, 3.0, 2.0), &SEG_T8_LEN3_GAP2);
+    let dense = hough_dense_image();
+    assert_eq!(fnv1a32(&dense.data), SRC_DENSE_FNV1A32, "dense image");
+    assert_hough_lines_p(&dense, (1.0, d, 15, 10.0, 4.0), &DENSE_T15_LEN10_GAP4);
+    let args = (2.0, pi / 90.0, 12, 8.0, 2.0);
+    assert_hough_lines_p(&dense, args, &DENSE_RHO2_THETA_PI90_T12_LEN8_GAP2);
+    // numrho = cvRound(101 / 50) = 2 with offset 0: the votes at r = -1 land in the last cell
+    // of the previous angle's row, as in OpenCV's flat accumulator.
+    let strip = hough_strip_image();
+    assert_eq!(fnv1a32(&strip.data), SRC_STRIP_FNV1A32, "strip image");
+    assert_hough_lines_p(
+        &strip,
+        (50.0, pi / 20.0, 1, 0.0, 0.0),
+        &STRIP_RHO50_THETA_PI20_T1,
+    );
+    // numrho = cvRound(81 / 100) = 1
+    assert_hough_lines_p(&lines, (100.0, d, 1, 0.0, 0.0), &RHO100_T1_LEN0_GAP0);
+}
+
+/// Two calls give the same segments, OpenCV's (imgproc_feature.py "hough_lines_p",
+/// "dense_t15_len10_gap4"): the RNG is local and seeded on each call, so neither
+/// `set_rng_seed` nor `set_rng_generator` changes the result. The thread's generator is
+/// restored afterwards, also on a failure.
+#[test]
+#[cfg(feature = "std")]
+fn hough_lines_p_is_repeatable() {
+    use purecv::core::{rng_generator, set_rng_generator, set_rng_seed, RngGenerator};
+    struct Restore(RngGenerator);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_rng_generator(self.0);
+        }
+    }
+    let _restore = Restore(rng_generator());
+    let dense = hough_dense_image();
+    let d = std::f64::consts::PI / 180.0;
+    let run = || hough_lines_p(&dense, 1.0, d, 15, 10.0, 4.0).unwrap();
+    let first = run();
+    set_rng_seed(12345);
+    let second = run();
+    set_rng_generator(RngGenerator::Xoshiro256StarStar);
+    set_rng_seed(7);
+    let third = run();
+    assert_eq!(first, second, "set_rng_seed");
+    assert_eq!(first, third, "set_rng_generator");
+    assert_eq!(first, ocv_hough_lines_p::DENSE_T15_LEN10_GAP4);
+}
+
+/// The lengths go through cvRound, half to even (2.5 -> 2, 3.5 -> 4; NaN and values outside
+/// `i32` -> `i32::MIN`), and the angle count is computeNumangle(0, pi, (float)theta), not
+/// round(pi / theta): 2 angles for pi / 2.5 (round: 3), 1 for theta 7 (round: 0)
+/// (imgproc_feature.py "hough_lines_p", "numangle_*" and "round_*").
+#[test]
+fn hough_lines_p_lengths_and_numangle_match_opencv() {
+    use ocv_hough_lines_p::*;
+    let pi = std::f64::consts::PI;
+    let d = pi / 180.0;
+    let nan = f64::NAN;
+    let seg = hough_segments_image();
+    assert_hough_lines_p(&seg, (1.0, d, 5, 2.5, 3.5), &SEG_T5_LEN2_5_GAP3_5);
+    assert_hough_lines_p(&seg, (1.0, d, 5, 3.5, 2.5), &SEG_T5_LEN3_5_GAP2_5);
+    let img = lines_image();
+    assert_hough_lines_p(&img, (1.0, d, 10, -3.0, 2.0), &LEN_M3);
+    assert_hough_lines_p(&img, (1.0, d, 10, nan, 2.0), &LEN_NAN);
+    assert_hough_lines_p(&img, (1.0, d, 10, 1e10, 2.0), &LEN_1E10);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, -3.0), &GAP_M3);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, nan), &GAP_NAN);
+    assert_hough_lines_p(&img, (1.0, d, 10, 5.0, 1e10), &GAP_1E10);
+    assert_hough_lines_p(
+        &img,
+        (1.0, pi / 2.5, 3, 3.0, 1.0),
+        &THETA_PI_2_5_T3_LEN3_GAP1,
+    );
+    assert_hough_lines_p(&img, (1.0, 7.0, 5, 0.0, 0.0), &THETA_7_T5_LEN0_GAP0);
+}
+
+/// Thresholds <= 0 and images without non-zero pixels, which OpenCV accepts; `i32::MIN` makes
+/// `threshold - 1` wrap to `i32::MAX`, as in OpenCV. Without a non-zero pixel even a rho with
+/// no radius bin (numrho 0: rho >= 2 on a 0x0 image, rho 1000 on a blank 20x20 one) gives no
+/// segments, as in OpenCV, which then has no vote to write (imgproc_feature.py
+/// "hough_lines_p": "empty_0x0*", "rho1000_no_points").
+#[test]
+fn hough_lines_p_accepts_what_opencv_accepts() {
+    use ocv_hough_lines_p::*;
+    let d = std::f64::consts::PI / 180.0;
+    let img = lines_image();
+    assert_hough_lines_p(&img, (1.0, d, 0, 5.0, 2.0), &T0);
+    assert_hough_lines_p(&img, (1.0, d, -5, 5.0, 2.0), &TM5);
+    assert_hough_lines_p(&img, (1.0, d, i32::MIN, 5.0, 2.0), &T_INT_MIN);
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    for rho in [1.0, 2.0, 1000.0] {
+        assert_hough_lines_p(&empty, (rho, d, 10, 5.0, 2.0), &[]);
+    }
+    let blank = Matrix::<u8>::new(20, 20, 1);
+    assert_hough_lines_p(&blank, (1000.0, d, 10, 5.0, 2.0), &[]);
+}
+
+/// A pin of purecv, not an OpenCV value: with one angle (theta 3 > 2pi / 3), one radius bin
+/// (rho 70: numrho = cvRound(101 / 70) = 1) and the 40x10 strip, wider than 2 * rows + 4, the
+/// pixel (36, 2) votes at cvRound(36 / 70) = 1, one cell past the end of the accumulator.
+/// OpenCV increments the int after its buffer there, a heap overflow (undefined behaviour), so
+/// its output is no reference. imgproc_feature.py "hough_lines_p", "ub_strip_rho70_theta3_t1",
+/// records what cv2 gave in fresh processes on the measured build; purecv drops that vote, so
+/// (36, 2) never starts a segment and the only difference is the missing [36, 2, 36, 2].
+#[test]
+fn hough_lines_p_drops_a_vote_past_the_accumulator() {
+    let strip = hough_strip_image();
+    let mut want = ocv_hough_lines_p::UB_STRIP_RHO70_THETA3_T1.to_vec();
+    want.retain(|s| s != &[36, 2, 36, 2]);
+    assert_hough_lines_p(&strip, (70.0, 3.0, 1, 0.0, 0.0), &want);
+}
+
+/// imgproc_feature.py "hough_lines_p": cv2 raises -215 for the rho and theta of `rho_*` and
+/// `theta_*` and for 3 channels, and returns no segments for theta -3.2 and -10 (numangle 0,
+/// the `deviation_*` cases). For rho 162, 163, 1000, -162, -200, -1e6, +-inf (numrho 0, an
+/// accumulator without data) and theta inf (a NaN vote index) its votes write outside its
+/// accumulator (not run; see the script). purecv rejects every rho and theta that is not finite
+/// and positive, a documented deviation, and numrho 0 on an image with a non-zero pixel.
+#[test]
+fn hough_lines_p_rejects_non_positive_steps() {
+    let img = lines_image();
+    let d = std::f64::consts::PI / 180.0;
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    let invalid =
+        |r: Result<Vec<[i32; 4]>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    let rhos = [
+        0.0, -0.5, -1.0, -50.0, -55.0, -100.0, nan, 1e-9, 162.0, 163.0, 1000.0, -162.0, -200.0,
+        -1e6,
+    ];
+    for rho in rhos.into_iter().chain([-inf, inf]) {
+        assert!(
+            invalid(hough_lines_p(&img, rho, d, 10, 5.0, 2.0)),
+            "rho {rho}"
+        );
+    }
+    for theta in [0.0, -0.1, -1.2, -3.0, nan, 1e-12, -3.2, -10.0, inf] {
+        assert!(
+            invalid(hough_lines_p(&img, 1.0, theta, 10, 5.0, 2.0)),
+            "theta {theta}"
+        );
+    }
+    let mut short = lines_image();
+    short.data.truncate(399);
+    assert!(
+        invalid(hough_lines_p(&short, 1.0, d, 10, 5.0, 2.0)),
+        "short data"
+    );
+    let three = Matrix::<u8>::new(8, 8, 3);
+    assert!(
+        invalid(hough_lines_p(&three, 1.0, d, 10, 5.0, 2.0)),
+        "3 channels"
     );
 }
 
@@ -5150,9 +6070,10 @@ fn ring() -> Matrix<u8> {
 }
 
 /// OpenCV's HOUGH_GRADIENT (Canny edges, fixed-point gradient voting, radius histogram) and
-/// `maxRadius <= 0` meaning the image size; `dp <= 0` is an error. purecv panics on dp = 0.
+/// `maxRadius <= 0` meaning the image size; `dp <= 0` is an error. Compared exactly with
+/// imgproc_feature.py "hough_circles", "gradient_dp1_md10_p100_p10_r5_15" and
+/// "gradient_dp1_md10_p100_p10_r0_0".
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #248"]
 fn hough_circles_matches_opencv() {
     let img = ring();
     let got: Vec<f32> = hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 5, 15)
@@ -5161,7 +6082,7 @@ fn hough_circles_matches_opencv() {
     assert_close(
         &got,
         &OCV_HOUGH_CIRCLES_GRADIENT_DP1_MD10_P100_P10_R5_15,
-        1e-4,
+        0.0,
         "r 5..15",
     );
     let unbounded: Vec<f32> = hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 0, 0)
@@ -5170,7 +6091,7 @@ fn hough_circles_matches_opencv() {
     assert_close(
         &unbounded,
         &OCV_HOUGH_CIRCLES_GRADIENT_DP1_MD10_P100_P10_R0_0,
-        1e-4,
+        0.0,
         "r 0..0",
     );
     assert!(
@@ -5181,7 +6102,7 @@ fn hough_circles_matches_opencv() {
 
 /// `imgproc_hough_circles_args.py`: OpenCV raises `StsOutOfRange` (-211) when `dp`,
 /// `minDist`, `param1` or `param2` is not positive. purecv returned circles or panicked
-/// (`dp = 0`); it now returns an error. The algorithm itself is still #248.
+/// (`dp = 0`); it returns an error since #288. `dp = 0.5` is accepted and clamped to 1.
 #[test]
 fn hough_circles_rejects_non_positive_arguments() {
     let img = ring();
@@ -5201,6 +6122,549 @@ fn hough_circles_rejects_non_positive_arguments() {
         hough_circles(&img, 0.5, 10.0, 100.0, 10.0, 0, 0).is_ok(),
         "dp0_5"
     );
+}
+
+/// `hough_circles` as a flat list of `(x, y, radius)`, compared exactly with `expected`.
+fn assert_circles(what: &str, got: Result<Vec<[f32; 3]>, PureCvError>, expected: &[[f32; 3]]) {
+    let got = got.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert_eq!(got, expected, "{what}");
+}
+
+/// `circles_rings_u8` of imgproc_feature.py: 90x120, rings 2 px wide (|dist - r| < 1) around
+/// (30, 30) r 12, (85, 35) r 20, (40, 68) r 15, and a pair closer than minDist, (95, 72) r 9
+/// and (99, 70) r 13.
+fn circles_rings_u8() -> Matrix<u8> {
+    let (rows, cols) = (90, 120);
+    let mut m = Matrix::<u8>::new(rows, cols, 1);
+    for (cx, cy, r) in [
+        (30.0, 30.0, 12.0),
+        (85.0, 35.0, 20.0),
+        (40.0, 68.0, 15.0),
+        (95.0, 72.0, 9.0),
+        (99.0, 70.0, 13.0),
+    ] {
+        for y in 0..rows {
+            for x in 0..cols {
+                let d = ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt();
+                if (d - r).abs() < 1.0 {
+                    m.set(y, x, 0, 255);
+                }
+            }
+        }
+    }
+    m
+}
+
+/// `circles_disc_u8`: 64x64, 200 where dist((x, y), (32, 30)) <= 14, 30 elsewhere.
+fn circles_disc_u8() -> Matrix<u8> {
+    let mut m = Matrix::<u8>::new(64, 64, 1);
+    for y in 0..64 {
+        for x in 0..64 {
+            let d = ((x as f64 - 32.0).powi(2) + (y as f64 - 30.0).powi(2)).sqrt();
+            m.set(y, x, 0, if d <= 14.0 { 200 } else { 30 });
+        }
+    }
+    m
+}
+
+/// `circles_noisy_u8`: 70x96, 90 + (37x + 91y + 13xy) % 31, plus 80 where
+/// dist((x, y), (50, 33)) <= 18.
+fn circles_noisy_u8() -> Matrix<u8> {
+    let mut m = Matrix::<u8>::new(70, 96, 1);
+    for y in 0..70usize {
+        for x in 0..96usize {
+            let base = 90 + (x * 37 + y * 91 + x * y * 13) % 31;
+            let d = ((x as f64 - 50.0).powi(2) + (y as f64 - 33.0).powi(2)).sqrt();
+            m.set(y, x, 0, (base + if d <= 18.0 { 80 } else { 0 }) as u8);
+        }
+    }
+    m
+}
+
+/// The other arguments on the ring, imgproc_feature.py "hough_circles": dp < 1 is clamped to
+/// 1; maxRadius < 0 gives the centres with radius 0; maxRadius <= minRadius becomes
+/// minRadius + 2; param1 and param2 are rounded with cvRound (half to even; NaN and values
+/// outside `int` give `i32::MIN`, as on x86-64); a NaN minDist keeps every circle; an
+/// infinite dp gives an empty accumulator.
+#[test]
+fn hough_circles_arguments_match_opencv() {
+    let img = ring();
+    let hc = |dp: f64, md: f64, p1: f64, p2: f64, r0: i32, r1: i32| {
+        hough_circles(&img, dp, md, p1, p2, r0, r1)
+    };
+    use ocv_hough_circles::*;
+    assert_circles(
+        "gradient_dp2_md10_p100_p10_r5_15",
+        hc(2.0, 10.0, 100.0, 10.0, 5, 15),
+        &GRADIENT_DP2_MD10_P100_P10_R5_15,
+    );
+    assert_circles(
+        "ring_dp0_5_md10_p100_p10_r5_15",
+        hc(0.5, 10.0, 100.0, 10.0, 5, 15),
+        &RING_DP0_5_MD10_P100_P10_R5_15,
+    );
+    assert_circles(
+        "ring_dp1_md10_p100_p10_r5_m1",
+        hc(1.0, 10.0, 100.0, 10.0, 5, -1),
+        &RING_DP1_MD10_P100_P10_R5_M1,
+    );
+    assert_circles(
+        "ring_dp1_md10_p100_p10_r8_5",
+        hc(1.0, 10.0, 100.0, 10.0, 8, 5),
+        &RING_DP1_MD10_P100_P10_R8_5,
+    );
+    assert_circles(
+        "ring_dp1_md10_p100_5_p10_r5_15",
+        hc(1.0, 10.0, 100.5, 10.0, 5, 15),
+        &RING_DP1_MD10_P100_5_P10_R5_15,
+    );
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    assert_circles(
+        "ring_param1_nan",
+        hc(1.0, 10.0, nan, 10.0, 0, 0),
+        &RING_PARAM1_NAN,
+    );
+    assert_circles(
+        "ring_param1_1e10",
+        hc(1.0, 10.0, 1e10, 10.0, 0, 0),
+        &RING_PARAM1_1E10,
+    );
+    assert_circles(
+        "ring_param2_nan",
+        hc(1.0, 10.0, 100.0, nan, 0, 0),
+        &RING_PARAM2_NAN,
+    );
+    assert_circles(
+        "ring_param2_3e9",
+        hc(1.0, 10.0, 100.0, 3e9, 0, 0),
+        &RING_PARAM2_3E9,
+    );
+    assert_circles(
+        "ring_min_dist_nan",
+        hc(1.0, nan, 100.0, 10.0, 0, 0),
+        &RING_MIN_DIST_NAN,
+    );
+    assert_circles(
+        "ring_min_dist_inf",
+        hc(1.0, inf, 100.0, 10.0, 0, 0),
+        &RING_MIN_DIST_INF,
+    );
+    assert_circles(
+        "ring_dp_inf",
+        hc(inf, 10.0, 100.0, 10.0, 0, 0),
+        &RING_DP_INF,
+    );
+    assert_circles(
+        "ring_dp1_md10_p100_p10_r5_1000000",
+        hc(1.0, 10.0, 100.0, 10.0, 5, 1_000_000),
+        &RING_DP1_MD10_P100_P10_R5_1000000,
+    );
+}
+
+/// Several rings and a pair closer than minDist (RemoveOverlaps keeps the one with more
+/// votes), non-integer dp, maxRadius 0 (the image size) and centres only; imgproc_feature.py
+/// "hough_circles", "rings_*".
+#[test]
+fn hough_circles_rings_match_opencv() {
+    let img = circles_rings_u8();
+    use ocv_hough_circles::*;
+    assert_eq!(fnv1a32(&img.data), SRC_RINGS_FNV1A32, "source image");
+    let hc = |dp: f64, md: f64, p1: f64, p2: f64, r0: i32, r1: i32| {
+        hough_circles(&img, dp, md, p1, p2, r0, r1)
+    };
+    assert_circles(
+        "rings_dp1_md20_p100_p20_r5_30",
+        hc(1.0, 20.0, 100.0, 20.0, 5, 30),
+        &RINGS_DP1_MD20_P100_P20_R5_30,
+    );
+    assert_circles(
+        "rings_dp1_md20_p100_p22_5_r5_30",
+        hc(1.0, 20.0, 100.0, 22.5, 5, 30),
+        &RINGS_DP1_MD20_P100_P22_5_R5_30,
+    );
+    assert_circles(
+        "rings_dp1_md3_p100_p12_r5_30",
+        hc(1.0, 3.0, 100.0, 12.0, 5, 30),
+        &RINGS_DP1_MD3_P100_P12_R5_30,
+    );
+    assert_circles(
+        "rings_dp1_5_md20_p100_p15_r0_0",
+        hc(1.5, 20.0, 100.0, 15.0, 0, 0),
+        &RINGS_DP1_5_MD20_P100_P15_R0_0,
+    );
+    assert_circles(
+        "rings_dp2_md20_p100_p10_r5_m1",
+        hc(2.0, 20.0, 100.0, 10.0, 5, -1),
+        &RINGS_DP2_MD20_P100_P10_R5_M1,
+    );
+    assert_circles(
+        "rings_dp1_3_md15_p80_p8_r4_40",
+        hc(1.3, 15.0, 80.0, 8.0, 4, 40),
+        &RINGS_DP1_3_MD15_P80_P8_R4_40,
+    );
+}
+
+/// A filled disc; imgproc_feature.py "hough_circles", "disc_*".
+#[test]
+fn hough_circles_disc_matches_opencv() {
+    let img = circles_disc_u8();
+    use ocv_hough_circles::*;
+    assert_eq!(fnv1a32(&img.data), SRC_DISC_FNV1A32, "source image");
+    assert_circles(
+        "disc_dp1_md10_p100_p10_r0_0",
+        hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 0, 0),
+        &DISC_DP1_MD10_P100_P10_R0_0,
+    );
+    assert_circles(
+        "disc_dp1_md10_p100_p10_r5_30",
+        hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 5, 30),
+        &DISC_DP1_MD10_P100_P10_R5_30,
+    );
+}
+
+/// A non-square image with noise: many centres, so the order of equal votes (cmpAccum: votes,
+/// then larger radius, smaller x, smaller y) shows; cvRound(10.5) = 10 and cvRound(11.5) = 12.
+/// With radii 3..12 there are more edge points than maxRadius^2 (imgproc_feature.py
+/// "noisy_p60_edge_points": 2069 >= 144), so OpenCV estimates the radii from the map of the
+/// points (NZPointSet), not from their list. imgproc_feature.py "hough_circles", "noisy_*".
+#[test]
+fn hough_circles_noisy_image_matches_opencv() {
+    let img = circles_noisy_u8();
+    use ocv_hough_circles::*;
+    assert_eq!(fnv1a32(&img.data), SRC_NOISY_FNV1A32, "source image");
+    let hc = |dp: f64, md: f64, p1: f64, p2: f64, r0: i32, r1: i32| {
+        hough_circles(&img, dp, md, p1, p2, r0, r1)
+    };
+    assert_circles(
+        "noisy_dp1_md20_p100_p10_5_r5_30",
+        hc(1.0, 20.0, 100.0, 10.5, 5, 30),
+        &NOISY_DP1_MD20_P100_P10_5_R5_30,
+    );
+    assert_circles(
+        "noisy_dp1_md20_p100_p11_5_r5_30",
+        hc(1.0, 20.0, 100.0, 11.5, 5, 30),
+        &NOISY_DP1_MD20_P100_P11_5_R5_30,
+    );
+    assert_circles(
+        "noisy_dp2_md20_p100_p8_r5_30",
+        hc(2.0, 20.0, 100.0, 8.0, 5, 30),
+        &NOISY_DP2_MD20_P100_P8_R5_30,
+    );
+    assert_circles(
+        "noisy_dp1_md5_p60_p5_r0_0",
+        hc(1.0, 5.0, 60.0, 5.0, 0, 0),
+        &NOISY_DP1_MD5_P60_P5_R0_0,
+    );
+    assert_circles(
+        "noisy_dp1_md5_p60_p5_r0_m1",
+        hc(1.0, 5.0, 60.0, 5.0, 0, -1),
+        &NOISY_DP1_MD5_P60_P5_R0_M1,
+    );
+    assert_circles(
+        "noisy_dp1_md5_p60_p5_r3_12",
+        hc(1.0, 5.0, 60.0, 5.0, 3, 12),
+        &NOISY_DP1_MD5_P60_P5_R3_12,
+    );
+}
+
+/// `circles_tall_u8` of imgproc_feature.py: 448x64, seven rings 2 px wide (|dist - 14| < 1)
+/// around (32, 32 + 64k), k = 0..6; tall enough for seven bands of rows.
+fn circles_tall_u8() -> Matrix<u8> {
+    let mut m = Matrix::<u8>::new(448, 64, 1);
+    for k in 0..7 {
+        let cy = 32.0 + 64.0 * k as f64;
+        for y in 0..448 {
+            for x in 0..64 {
+                let d = ((x as f64 - 32.0).powi(2) + (y as f64 - cy).powi(2)).sqrt();
+                if (d - 14.0).abs() < 1.0 {
+                    m.set(y, x, 0, 255);
+                }
+            }
+        }
+    }
+    m
+}
+
+/// `circles_corner_disc_u8` of imgproc_feature.py: 2100x2100, a disc of 255 where
+/// dist((x, y), (2074, 2074)) <= 20, 0 elsewhere.
+fn circles_corner_disc_u8() -> Matrix<u8> {
+    let mut m = Matrix::<u8>::new(2100, 2100, 1);
+    for y in 2048..2100 {
+        for x in 2048..2100 {
+            let d = ((x as f64 - 2074.0).powi(2) + (y as f64 - 2074.0).powi(2)).sqrt();
+            if d <= 20.0 {
+                m.set(y, x, 0, 255);
+            }
+        }
+    }
+    m
+}
+
+/// A tall image, voted in several bands of rows; imgproc_feature.py "hough_circles",
+/// "tall_*".
+#[test]
+fn hough_circles_tall_image_matches_opencv() {
+    let img = circles_tall_u8();
+    use ocv_hough_circles::*;
+    assert_eq!(fnv1a32(&img.data), SRC_TALL_FNV1A32, "source image");
+    assert_circles(
+        "tall_dp1_md20_p100_p15_r8_20",
+        hough_circles(&img, 1.0, 20.0, 100.0, 15.0, 8, 20),
+        &TALL_DP1_MD20_P100_P15_R8_20,
+    );
+    assert_circles(
+        "tall_dp1_md20_p100_p5_r0_0",
+        hough_circles(&img, 1.0, 20.0, 100.0, 5.0, 0, 0),
+        &TALL_DP1_MD20_P100_P5_R0_0,
+    );
+}
+
+/// With dp 2048 every voting step rounds to 0 (sx = sy = 0): each edge point gives all its
+/// votes to one accumulator cell, which purecv adds at once. imgproc_feature.py
+/// "hough_circles", "corner_*".
+#[test]
+fn hough_circles_zero_voting_steps_match_opencv() {
+    let img = circles_corner_disc_u8();
+    use ocv_hough_circles::*;
+    assert_eq!(fnv1a32(&img.data), SRC_CORNER_FNV1A32, "source image");
+    assert_circles(
+        "corner_dp2048_md10_p100_p10_r0_0",
+        hough_circles(&img, 2048.0, 10.0, 100.0, 10.0, 0, 0),
+        &CORNER_DP2048_MD10_P100_P10_R0_0,
+    );
+    assert_circles(
+        "corner_dp2048_md10_p100_p10_r0_m1",
+        hough_circles(&img, 2048.0, 10.0, 100.0, 10.0, 0, -1),
+        &CORNER_DP2048_MD10_P100_P10_R0_M1,
+    );
+}
+
+/// An image without edges has no circle (imgproc_feature.py "hough_circles",
+/// "flat_dp1_md10_p100_p10").
+#[test]
+fn hough_circles_flat_image_finds_nothing() {
+    let img = Matrix::from_vec(30, 40, 1, vec![128u8; 1200]);
+    assert_circles(
+        "flat_dp1_md10_p100_p10",
+        hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 0, 0),
+        &ocv_hough_circles::FLAT_DP1_MD10_P100_P10,
+    );
+}
+
+/// `imgproc_hough_circles_args.py`: OpenCV asserts a non-empty 8-bit single-channel image
+/// (StsAssert); a NaN dp gives the accumulator a negative size (StsAssert); a number of radius
+/// bins that overflows `int` fails to allocate ("bad array new length"). purecv returns
+/// `InvalidInput` for these, and for an image whose data is shorter than its size.
+#[test]
+fn hough_circles_rejects_what_opencv_rejects() {
+    let invalid =
+        |r: Result<Vec<[f32; 3]>, PureCvError>| matches!(r, Err(PureCvError::InvalidInput(_)));
+    let hc = |img: &Matrix<u8>| hough_circles(img, 1.0, 10.0, 100.0, 10.0, 0, 0);
+    for (rows, cols, what) in [
+        (0, 0, "empty_0x0"),
+        (0, 5, "empty_0x5"),
+        (5, 0, "empty_5x0"),
+    ] {
+        assert!(invalid(hc(&Matrix::<u8>::new(rows, cols, 1))), "{what}");
+    }
+    assert!(invalid(hc(&Matrix::<u8>::new(40, 40, 3))), "three_channels");
+    let img = ring();
+    assert!(
+        invalid(hough_circles(&img, f64::NAN, 10.0, 100.0, 10.0, 0, 0)),
+        "dp_nan"
+    );
+    for (r1, what) in [
+        (300_000_000, "max_radius_3e8"),
+        (i32::MAX, "max_radius_int_max"),
+    ] {
+        assert!(
+            invalid(hough_circles(&img, 1.0, 10.0, 100.0, 10.0, 5, r1)),
+            "{what}"
+        );
+    }
+    let mut short = ring();
+    short.data.truncate(1000);
+    assert!(invalid(hc(&short)), "short data");
+}
+
+/// OpenCV sums per-thread accumulators and sorts the centres and the circles with total
+/// orders; its output is the same with one thread (imgproc_feature.py "hough_circles",
+/// "single_thread_differs" is empty), and so is purecv's: on the 448-row image it votes in 1,
+/// 2, 4 and 7 bands of rows ("tall_dp1_md20_p100_p5_r0_0").
+#[cfg(feature = "parallel")]
+#[test]
+fn hough_circles_does_not_depend_on_the_number_of_threads() {
+    let img = circles_tall_u8();
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| hough_circles(&img, 1.0, 20.0, 100.0, 5.0, 0, 0).unwrap())
+    };
+    for threads in [1, 2, 4, 7] {
+        assert_circles(
+            &format!("{threads} threads"),
+            Ok(run(threads)),
+            &ocv_hough_circles::TALL_DP1_MD20_P100_P5_R0_0,
+        );
+    }
+}
+
+/// OpenCV's HoughLines outputs (`imgproc_feature.py`, "hough_lines"), on the generic path; the
+/// dispatched path gives the same ("dispatched_path_differs" is empty).
+#[allow(clippy::approx_constant)]
+mod ocv_hough_lines {
+    pub const SRC_WIDE_FNV1A32: u32 = 705_513_678;
+    #[rustfmt::skip]
+    pub const MIN_EQ_MAX_0_5_T1: [[f32; 2]; 6] = [[16.0, 0.5], [14.0, 0.5], [18.0, 0.5], [9.0, 0.5], [12.0, 0.5], [3.0, 0.5]];
+    #[rustfmt::skip]
+    pub const MIN_M0_5_MAX_1_T10: [[f32; 2]; 3] = [[14.0, -0.011307806], [13.0, -0.08112097], [15.0, 0.07595867]];
+    #[rustfmt::skip]
+    pub const MIN_0_MAX_4_T10: [[f32; 2]; 12] = [[0.0, 2.338741], [0.0, 2.3736477], [14.0, 0.0], [5.0, 1.553343], [-14.0, 3.1241393], [4.0, 1.6406095], [1.0, 2.3038347], [-1.0, 2.4085543], [-13.0, 3.0717795], [15.0, 0.06981317], [6.0, 1.5009831], [-15.0, 3.2114058]];
+    #[rustfmt::skip]
+    pub const MIN_M2_MAX_M0_5_T10: [[f32; 2]; 6] = [[-5.0, -1.581121], [0.0, -0.79572284], [-4.0, -1.4938545], [1.0, -0.7259097], [-6.0, -1.6509342], [-1.0, -0.83062947]];
+    #[rustfmt::skip]
+    pub const THETA_PI4_T0: [[f32; 2]; 17] = [[14.0, 0.0], [5.0, 1.5707964], [0.0, 2.3561945], [11.0, 0.7853982], [16.0, 0.7853982], [13.0, 0.7853982], [-8.0, 2.3561945], [-4.0, 2.3561945], [4.0, 0.7853982], [6.0, 0.7853982], [8.0, 0.7853982], [21.0, 0.7853982], [23.0, 0.7853982], [-6.0, 2.3561945], [0.0, 0.0], [-10.0, 2.3561945], [27.0, 0.7853982]];
+    #[rustfmt::skip]
+    pub const THETA_PI4_TM5: [[f32; 2]; 17] = [[14.0, 0.0], [5.0, 1.5707964], [0.0, 2.3561945], [11.0, 0.7853982], [16.0, 0.7853982], [13.0, 0.7853982], [-8.0, 2.3561945], [-4.0, 2.3561945], [4.0, 0.7853982], [6.0, 0.7853982], [8.0, 0.7853982], [21.0, 0.7853982], [23.0, 0.7853982], [-6.0, 2.3561945], [0.0, 0.0], [-10.0, 2.3561945], [27.0, 0.7853982]];
+    #[rustfmt::skip]
+    pub const THETA_PI8_T10: [[f32; 2]; 3] = [[14.0, 0.0], [5.0, 1.5707964], [0.0, 2.3561945]];
+    #[rustfmt::skip]
+    pub const THETA_PI4_6_T5: [[f32; 2]; 5] = [[14.0, 0.0], [7.0, 1.3659098], [3.0, 2.0488648], [-8.0, 2.7318196], [-6.0, 2.7318196]];
+    #[rustfmt::skip]
+    pub const THETA_PI8_T10_MIN_0_3_MAX_0_3_PI: [[f32; 2]; 2] = [[6.0, 1.4780972], [-13.0, 3.0488937]];
+    #[rustfmt::skip]
+    pub const RHO0_5_THETA_PI180_T15: [[f32; 2]; 3] = [[13.75, 0.0], [4.75, 1.5707964], [-0.25, 2.3561945]];
+    #[rustfmt::skip]
+    pub const WIDE_RHO2_THETA0_ONLY_T5: [[f32; 2]; 16] = [[3.0, 0.0], [7.0, 0.0], [19.0, 0.0], [11.0, 0.0], [15.0, 0.0], [23.0, 0.0], [27.0, 0.0], [35.0, 0.0], [39.0, 0.0], [43.0, 0.0], [31.0, 0.0], [47.0, 0.0], [-1.0, 0.0], [51.0, 0.0], [55.0, 0.0], [59.0, 0.0]];
+    #[rustfmt::skip]
+    pub const WIDE_RHO1_THETA_PI180_T30: [[f32; 2]; 13] = [[10.0, 1.5707964], [31.0, 1.5707964], [3.0, 0.0], [9.0, 0.0], [21.0, 0.0], [0.0, 2.3561945], [11.0, 1.553343], [32.0, 1.553343], [9.0, 1.5882496], [30.0, 1.5882496], [-1.0, 2.3736477], [4.0, 0.034906585], [1.0, 2.338741]];
+    #[rustfmt::skip]
+    pub const WIDE_RHO2_THETA_PI90_T20: [[f32; 2]; 35] = [[9.0, 1.5707964], [29.0, 1.5707964], [31.0, 1.5358897], [3.0, 0.0], [7.0, 0.0], [19.0, 0.0], [-21.0, 3.106686], [-9.0, 3.106686], [-3.0, 3.106686], [21.0, 0.034906585], [-1.0, 2.338741], [9.0, 0.034906585], [11.0, 1.5358897], [7.0, 1.6057029], [-3.0, 2.4085543], [1.0, 2.3038347], [33.0, 1.5009831], [27.0, 1.6406095], [3.0, 2.268928], [9.0, 0.17453292], [35.0, 1.4660766], [-3.0, 2.9670596], [25.0, 1.6755161], [-5.0, 2.443461], [-1.0, 3.0368729], [-7.0, 3.0368729], [11.0, 0.20943952], [23.0, 1.7104226], [-3.0, 2.7227137], [5.0, 2.024582], [5.0, 2.0943952], [3.0, 2.1642082], [13.0, 0.27925268], [7.0, 1.9547688], [-3.0, 2.86234]];
+}
+
+/// OpenCV's HoughLinesP outputs (`imgproc_feature.py`, "hough_lines_p", from
+/// `hough_lines_p_cases`), on the generic path; the dispatched path gives the same.
+mod ocv_hough_lines_p {
+    #[rustfmt::skip]
+    pub const UB_STRIP_RHO70_THETA3_T1: [[i32; 4]; 30] = [[8, 2, 8, 2], [30, 9, 30, 0], [15, 2, 15, 2], [7, 2, 7, 1], [35, 2, 35, 2], [23, 2, 23, 2], [19, 7, 19, 7], [33, 2, 33, 2], [11, 3, 11, 2], [10, 2, 10, 2], [15, 5, 15, 5], [32, 2, 32, 2], [36, 2, 36, 2], [28, 2, 28, 2], [22, 2, 22, 2], [16, 2, 16, 2], [3, 2, 3, 2], [13, 2, 13, 2], [20, 2, 20, 2], [26, 2, 26, 2], [21, 8, 21, 8], [5, 0, 5, 0], [21, 2, 21, 2], [17, 6, 17, 6], [5, 2, 5, 2], [23, 9, 23, 9], [9, 2, 9, 2], [17, 2, 17, 2], [29, 2, 29, 2], [18, 2, 18, 2]];
+    pub const SRC_SEG_FNV1A32: u32 = 3_908_428_453;
+    pub const SRC_DENSE_FNV1A32: u32 = 1_663_266_309;
+    pub const SRC_STRIP_FNV1A32: u32 = 1_344_031_041;
+    #[rustfmt::skip]
+    pub const T5_LEN0_GAP0: [[i32; 4]; 7] = [[14, 19, 14, 0], [15, 15, 19, 19], [0, 0, 7, 7], [7, 5, 13, 5], [4, 5, 4, 5], [2, 5, 2, 5], [10, 10, 13, 13]];
+    #[rustfmt::skip]
+    pub const RHO100_T1_LEN0_GAP0: [[i32; 4]; 17] = [[9, 9, 9, 9], [10, 5, 10, 5], [14, 19, 14, 0], [9, 5, 9, 5], [16, 5, 16, 5], [19, 5, 19, 5], [13, 5, 13, 5], [18, 18, 18, 18], [15, 15, 15, 15], [16, 16, 16, 16], [18, 5, 18, 5], [4, 5, 4, 4], [17, 5, 17, 5], [12, 12, 12, 12], [8, 5, 8, 5], [0, 5, 0, 5], [17, 17, 17, 17]];
+    #[rustfmt::skip]
+    pub const STRIP_RHO50_THETA_PI20_T1: [[i32; 4]; 35] = [[8, 2, 8, 2], [30, 9, 30, 0], [13, 4, 13, 4], [4, 2, 4, 2], [6, 2, 6, 2], [34, 2, 34, 2], [12, 2, 12, 2], [24, 2, 24, 2], [25, 2, 25, 2], [19, 2, 19, 2], [15, 2, 15, 2], [7, 2, 7, 1], [35, 2, 35, 2], [23, 2, 23, 2], [19, 7, 19, 7], [33, 2, 33, 2], [11, 3, 11, 2], [10, 2, 10, 2], [15, 5, 15, 5], [36, 2, 36, 2], [22, 2, 22, 2], [16, 2, 16, 2], [3, 2, 3, 2], [13, 2, 13, 2], [20, 2, 20, 2], [26, 2, 26, 2], [21, 8, 21, 8], [5, 0, 5, 0], [21, 2, 21, 2], [17, 6, 17, 6], [5, 2, 5, 2], [23, 9, 23, 9], [9, 2, 9, 2], [17, 2, 17, 2], [18, 2, 18, 2]];
+    #[rustfmt::skip]
+    pub const THETA_PI_2_5_T3_LEN3_GAP1: [[i32; 4]; 2] = [[14, 19, 14, 0], [6, 6, 10, 5]];
+    #[rustfmt::skip]
+    pub const THETA_7_T5_LEN0_GAP0: [[i32; 4]; 1] = [[14, 19, 14, 0]];
+    #[rustfmt::skip]
+    pub const T0: [[i32; 4]; 4] = [[14, 6, 14, 0], [6, 6, 13, 5], [14, 18, 14, 10], [7, 7, 17, 17]];
+    #[rustfmt::skip]
+    pub const TM5: [[i32; 4]; 4] = [[14, 6, 14, 0], [6, 6, 13, 5], [14, 18, 14, 10], [7, 7, 17, 17]];
+    #[rustfmt::skip]
+    pub const T_INT_MIN: [[i32; 4]; 1] = [[14, 19, 14, 0]];
+    #[rustfmt::skip]
+    pub const LEN_M3: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const LEN_NAN: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const LEN_1E10: [[i32; 4]; 4] = [[14, 13, 14, 13], [0, 0, 16, 16], [14, 19, 14, 0], [0, 5, 19, 5]];
+    #[rustfmt::skip]
+    pub const GAP_M3: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const GAP_NAN: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const GAP_1E10: [[i32; 4]; 3] = [[0, 0, 16, 16], [14, 12, 14, 0], [6, 5, 13, 5]];
+    #[rustfmt::skip]
+    pub const SEG_T5_LEN2_5_GAP3_5: [[i32; 4]; 21] = [[8, 47, 17, 2], [34, 6, 40, 8], [50, 44, 50, 3], [23, 17, 33, 7], [4, 9, 9, 13], [13, 8, 17, 8], [33, 8, 36, 8], [28, 5, 29, 8], [35, 28, 38, 13], [4, 8, 9, 8], [6, 28, 8, 18], [19, 21, 22, 18], [39, 37, 46, 2], [20, 45, 27, 10], [57, 34, 61, 14], [26, 44, 34, 4], [14, 46, 18, 26], [21, 11, 27, 8], [13, 27, 15, 25], [23, 8, 25, 8], [46, 31, 49, 16]];
+    #[rustfmt::skip]
+    pub const SEG_T5_LEN3_5_GAP2_5: [[i32; 4]; 8] = [[50, 19, 50, 3], [12, 27, 24, 16], [23, 8, 38, 8], [50, 35, 50, 44], [50, 31, 50, 23], [4, 8, 9, 8], [28, 12, 35, 5], [52, 30, 57, 30]];
+    #[rustfmt::skip]
+    pub const SEG_T8_LEN3_GAP2: [[i32; 4]; 7] = [[4, 8, 19, 8], [50, 19, 50, 3], [10, 30, 24, 16], [31, 9, 36, 8], [49, 45, 50, 25], [52, 30, 58, 30], [27, 10, 33, 9]];
+    #[rustfmt::skip]
+    pub const DENSE_T15_LEN10_GAP4: [[i32; 4]; 31] = [[100, 95, 100, 0], [37, 91, 82, 1], [1, 5, 126, 89], [24, 95, 71, 1], [91, 60, 121, 0], [18, 63, 49, 1], [79, 95, 115, 23], [33, 44, 55, 0], [39, 76, 77, 0], [46, 95, 88, 11], [16, 56, 44, 0], [19, 94, 63, 6], [41, 94, 79, 18], [0, 77, 28, 21], [90, 95, 116, 43], [101, 62, 127, 10], [52, 94, 95, 8], [63, 94, 110, 0], [13, 95, 52, 17], [86, 59, 115, 1], [0, 66, 33, 0], [98, 90, 127, 32], [101, 95, 127, 43], [57, 95, 93, 23], [1, 53, 27, 1], [0, 44, 22, 0], [8, 94, 32, 46], [107, 94, 127, 54], [2, 95, 15, 69], [0, 33, 16, 1], [3, 82, 15, 58]];
+    #[rustfmt::skip]
+    pub const DENSE_RHO2_THETA_PI90_T12_LEN8_GAP2: [[i32; 4]; 45] = [[100, 95, 100, 0], [19, 17, 127, 89], [61, 76, 99, 0], [42, 81, 82, 1], [2, 95, 42, 15], [53, 37, 71, 1], [51, 85, 91, 5], [101, 40, 121, 0], [9, 59, 38, 1], [8, 50, 22, 22], [101, 18, 110, 0], [28, 65, 60, 1], [31, 48, 45, 20], [20, 81, 26, 69], [45, 64, 77, 0], [29, 30, 41, 6], [73, 63, 87, 35], [43, 90, 83, 10], [0, 44, 14, 16], [62, 8, 66, 0], [79, 95, 93, 67], [0, 55, 18, 19], [101, 51, 126, 1], [101, 62, 127, 10], [20, 92, 47, 38], [0, 33, 4, 25], [101, 29, 115, 1], [103, 91, 127, 43], [112, 62, 123, 40], [73, 85, 84, 63], [0, 88, 8, 72], [14, 82, 22, 66], [65, 90, 80, 60], [27, 89, 35, 73], [107, 94, 127, 54], [0, 5, 16, 15], [101, 73, 108, 59], [90, 84, 94, 76], [112, 95, 117, 85], [10, 68, 15, 58], [109, 57, 123, 29], [24, 62, 30, 50], [0, 22, 11, 0], [55, 88, 60, 78], [83, 54, 87, 46]];
+}
+
+/// OpenCV's HoughCircles outputs (`imgproc_feature.py`, "hough_circles"), on the generic path;
+/// the dispatched path and one thread give the same ("dispatched_path_differs" and
+/// "single_thread_differs" are empty).
+mod ocv_hough_circles {
+    #[rustfmt::skip]
+    pub const GRADIENT_DP2_MD10_P100_P10_R5_15: [[f32; 3]; 1] = [[21.0, 19.0, 8.2]];
+    #[rustfmt::skip]
+    pub const RING_DP0_5_MD10_P100_P10_R5_15: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RING_DP1_MD10_P100_P10_R5_M1: [[f32; 3]; 1] = [[19.5, 18.5, 0.0]];
+    #[rustfmt::skip]
+    pub const RING_DP1_MD10_P100_P10_R8_5: [[f32; 3]; 1] = [[19.5, 18.5, 9.4]];
+    #[rustfmt::skip]
+    pub const RING_DP1_MD10_P100_5_P10_R5_15: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RING_PARAM1_NAN: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RING_PARAM1_1E10: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RING_PARAM2_NAN: [[f32; 3]; 12] = [[19.5, 18.5, 8.0], [13.5, 35.5, 10.2], [26.5, 35.5, 10.2], [36.5, 12.5, 10.2], [36.5, 25.5, 10.2], [7.5, 17.5, 4.6], [18.5, 6.5, 4.6], [1.5, 39.5, 20.2], [1.5, 2.5, 19.9], [36.5, 37.5, 19.9], [38.5, 2.5, 19.9], [1.5, 27.5, 10.3]];
+    #[rustfmt::skip]
+    pub const RING_PARAM2_3E9: [[f32; 3]; 12] = [[19.5, 18.5, 8.0], [13.5, 35.5, 10.2], [26.5, 35.5, 10.2], [36.5, 12.5, 10.2], [36.5, 25.5, 10.2], [7.5, 17.5, 4.6], [18.5, 6.5, 4.6], [1.5, 39.5, 20.2], [1.5, 2.5, 19.9], [36.5, 37.5, 19.9], [38.5, 2.5, 19.9], [1.5, 27.5, 10.3]];
+    #[rustfmt::skip]
+    pub const RING_MIN_DIST_NAN: [[f32; 3]; 4] = [[19.5, 18.5, 8.0], [17.5, 18.5, 9.6], [19.5, 16.5, 9.6], [21.5, 20.5, 6.9]];
+    #[rustfmt::skip]
+    pub const RING_MIN_DIST_INF: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RING_DP_INF: [[f32; 3]; 0] = [];
+    #[rustfmt::skip]
+    pub const RING_DP1_MD10_P100_P10_R5_1000000: [[f32; 3]; 1] = [[19.5, 18.5, 8.0]];
+    #[rustfmt::skip]
+    pub const RINGS_DP1_MD20_P100_P20_R5_30: [[f32; 3]; 4] = [[97.5, 70.5, 13.0], [85.5, 35.5, 18.0], [38.5, 68.5, 15.2], [28.5, 30.5, 12.1]];
+    #[rustfmt::skip]
+    pub const RINGS_DP1_MD20_P100_P22_5_R5_30: [[f32; 3]; 3] = [[97.5, 70.5, 13.0], [85.5, 35.5, 18.0], [28.5, 30.5, 12.1]];
+    #[rustfmt::skip]
+    pub const RINGS_DP1_MD3_P100_P12_R5_30: [[f32; 3]; 29] = [[97.5, 70.5, 13.0], [85.5, 35.5, 18.0], [38.5, 68.5, 15.2], [82.5, 33.5, 19.4], [85.5, 32.5, 18.8], [83.5, 40.5, 26.3], [87.5, 39.5, 23.4], [28.5, 30.5, 12.1], [95.5, 73.5, 9.4], [89.5, 32.5, 25.8], [96.5, 67.5, 11.0], [41.5, 68.5, 15.4], [42.5, 64.5, 12.2], [93.5, 70.5, 9.1], [79.5, 40.5, 26.1], [80.5, 37.5, 16.6], [36.5, 65.5, 12.2], [100.5, 66.5, 11.1], [82.5, 30.5, 16.9], [42.5, 71.5, 12.2], [103.5, 67.5, 9.6], [101.5, 72.5, 10.5], [31.5, 30.5, 9.6], [37.5, 71.5, 12.2], [32.5, 26.5, 9.6], [26.5, 27.5, 9.1], [95.5, 64.5, 8.0], [102.5, 75.5, 7.8], [92.5, 67.5, 7.3]];
+    #[rustfmt::skip]
+    pub const RINGS_DP1_5_MD20_P100_P15_R0_0: [[f32; 3]; 13] = [[84.75, 35.25, 18.599998], [39.75, 66.75, 15.150001], [60.75, 44.25, 44.699997], [99.75, 69.75, 11.25], [65.25, 66.75, 37.949997], [83.25, 87.75, 34.199997], [30.75, 30.75, 13.799999], [60.75, 89.25, 42.75], [117.75, 30.75, 53.699997], [65.25, 11.25, 50.100002], [102.75, 2.25, 54.449997], [2.25, 33.75, 37.800003], [39.75, 12.75, 29.849998]];
+    #[rustfmt::skip]
+    pub const RINGS_DP2_MD20_P100_P10_R5_M1: [[f32; 3]; 20] = [[99.0, 69.0, 0.0], [85.0, 35.0, 0.0], [31.0, 31.0, 0.0], [41.0, 69.0, 0.0], [61.0, 89.0, 0.0], [117.0, 31.0, 0.0], [69.0, 9.0, 0.0], [57.0, 31.0, 0.0], [83.0, 83.0, 0.0], [119.0, 73.0, 0.0], [41.0, 11.0, 0.0], [67.0, 53.0, 0.0], [97.0, 9.0, 0.0], [11.0, 71.0, 0.0], [31.0, 89.0, 0.0], [5.0, 31.0, 0.0], [7.0, 5.0, 0.0], [117.0, 51.0, 0.0], [19.0, 49.0, 0.0], [103.0, 89.0, 0.0]];
+    #[rustfmt::skip]
+    pub const RINGS_DP1_3_MD15_P80_P8_R4_40: [[f32; 3]; 17] = [[86.45, 34.449997, 19.99], [38.35, 68.25, 14.4], [98.149994, 70.85, 13.49], [73.45, 50.05, 37.8], [30.55, 30.55, 13.62], [65.649994, 65.649994, 39.23], [74.75, 82.549995, 30.519999], [39.649998, 12.349999, 30.26], [82.549995, 69.549995, 17.130001], [50.05, 50.05, 21.55], [104.649994, 56.55, 11.28], [25.349998, 50.05, 10.24], [117.649994, 30.55, 39.23], [52.649998, 30.55, 12.19], [87.75, 90.35, 12.709999], [90.35, 51.35, 6.47], [69.549995, 34.449997, 6.47]];
+    #[rustfmt::skip]
+    pub const DISC_DP1_MD10_P100_P10_R0_0: [[f32; 3]; 1] = [[32.5, 30.5, 14.7]];
+    #[rustfmt::skip]
+    pub const DISC_DP1_MD10_P100_P10_R5_30: [[f32; 3]; 1] = [[32.5, 30.5, 14.7]];
+    #[rustfmt::skip]
+    pub const NOISY_DP1_MD20_P100_P10_5_R5_30: [[f32; 3]; 11] = [[49.5, 32.5, 17.2], [27.5, 28.5, 21.6], [71.5, 37.5, 23.6], [19.5, 47.5, 19.1], [51.5, 64.5, 14.7], [69.5, 15.5, 9.6], [15.5, 12.5, 7.4], [94.5, 29.5, 16.0], [4.5, 32.5, 14.1], [46.5, 7.5, 9.1], [74.5, 58.5, 7.1]];
+    #[rustfmt::skip]
+    pub const NOISY_DP1_MD20_P100_P11_5_R5_30: [[f32; 3]; 8] = [[49.5, 32.5, 17.2], [19.5, 16.5, 24.4], [71.5, 37.5, 23.6], [22.5, 45.5, 20.2], [56.5, 53.5, 18.3], [67.5, 16.5, 7.4], [87.5, 22.5, 9.4], [43.5, 9.5, 7.0]];
+    #[rustfmt::skip]
+    pub const NOISY_DP2_MD20_P100_P8_R5_30: [[f32; 3]; 13] = [[49.0, 33.0, 17.8], [31.0, 45.0, 20.0], [27.0, 25.0, 20.0], [69.0, 31.0, 26.6], [57.0, 55.0, 20.0], [25.0, 67.0, 24.4], [91.0, 25.0, 19.6], [81.0, 57.0, 15.2], [21.0, 5.0, 15.2], [5.0, 47.0, 15.2], [51.0, 3.0, 13.2], [73.0, 7.0, 6.2], [3.0, 23.0, 11.0]];
+    #[rustfmt::skip]
+    pub const NOISY_DP1_MD5_P60_P5_R0_0: [[f32; 3]; 151] = [[18.5, 15.5, 12.2], [64.5, 30.5, 11.8], [60.5, 26.5, 12.2], [30.5, 56.5, 12.7], [29.5, 26.5, 12.5], [61.5, 56.5, 11.8], [48.5, 16.5, 11.5], [81.5, 45.5, 11.5], [16.5, 31.5, 9.6], [47.5, 31.5, 9.6], [78.5, 9.5, 9.6], [15.5, 48.5, 9.6], [52.5, 46.5, 9.6], [26.5, 49.5, 6.9], [87.5, 43.5, 7.4], [15.5, 43.5, 6.0], [42.5, 33.5, 7.1], [10.5, 5.5, 4.6], [52.5, 69.5, 8.7], [36.5, 8.5, 7.1], [45.5, 45.5, 4.6], [9.5, 37.5, 3.8], [14.5, 61.5, 3.8], [64.5, 11.5, 3.8], [71.5, 6.5, 3.8], [76.5, 61.5, 3.8], [80.5, 15.5, 6.5], [10.5, 43.5, 4.6], [37.5, 27.5, 4.6], [15.5, 10.5, 4.6], [75.5, 43.5, 4.6], [90.5, 11.5, 5.2], [65.5, 60.5, 4.6], [90.5, 27.5, 4.6], [90.5, 58.5, 4.6], [32.5, 19.5, 4.2], [82.5, 4.5, 4.2], [5.5, 17.5, 3.8], [5.5, 48.5, 3.8], [42.5, 24.5, 3.8], [51.5, 64.5, 3.8], [38.5, 37.5, 3.3], [39.5, 44.5, 3.3], [45.5, 61.5, 3.3], [71.5, 13.5, 3.3], [76.5, 30.5, 3.3], [22.5, 45.5, 4.6], [2.5, 11.5, 3.8], [2.5, 42.5, 3.8], [71.5, 37.5, 3.8], [43.5, 19.5, 3.3], [47.5, 36.5, 3.3], [8.5, 67.5, 4.2], [39.5, 67.5, 4.2], [70.5, 67.5, 4.2], [14.5, 56.5, 3.8], [19.5, 61.5, 3.8], [33.5, 65.5, 3.8], [40.5, 12.5, 3.8], [64.5, 65.5, 3.8], [76.5, 25.5, 3.8], [76.5, 56.5, 3.8], [9.5, 12.5, 3.3], [15.5, 37.5, 3.3], [19.5, 25.5, 3.3], [19.5, 56.5, 3.3], [28.5, 9.5, 3.3], [52.5, 23.5, 3.3], [57.5, 45.5, 3.3], [60.5, 50.5, 3.3], [62.5, 16.5, 3.3], [64.5, 47.5, 3.3], [81.5, 32.5, 3.3], [81.5, 63.5, 3.3], [90.5, 16.5, 3.3], [70.5, 43.5, 2.4], [46.5, 53.5, 3.8], [23.5, 13.5, 3.3], [24.5, 27.5, 3.3], [24.5, 58.5, 3.3], [27.5, 42.5, 3.3], [55.5, 58.5, 3.3], [63.5, 35.5, 3.3], [69.5, 29.5, 3.3], [5.5, 33.5, 2.0], [49.5, 57.5, 2.0], [68.5, 23.5, 3.3], [1.5, 5.5, 2.4], [1.5, 36.5, 2.4], [10.5, 49.5, 2.4], [21.5, 7.5, 2.4], [52.5, 7.5, 2.4], [72.5, 49.5, 2.4], [5.5, 2.5, 2.0], [31.5, 13.5, 2.0], [36.5, 2.5, 2.0], [38.5, 17.5, 2.0], [67.5, 2.5, 2.0], [25.5, 36.5, 2.4], [30.5, 35.5, 2.4], [31.5, 51.5, 2.4], [40.5, 58.5, 2.4], [71.5, 58.5, 2.4], [74.5, 19.5, 2.4], [4.5, 57.5, 2.0], [10.5, 18.5, 2.0], [34.5, 44.5, 2.0], [52.5, 38.5, 2.0], [55.5, 32.5, 2.0], [61.5, 21.5, 2.0], [66.5, 52.5, 2.0], [83.5, 38.5, 2.0], [92.5, 6.5, 2.0], [92.5, 37.5, 2.0], [51.5, 12.5, 3.0], [6.5, 23.5, 2.0], [9.5, 27.5, 2.0], [20.5, 66.5, 2.0], [26.5, 65.5, 2.0], [27.5, 17.5, 2.0], [34.5, 31.5, 2.0], [36.5, 22.5, 2.0], [37.5, 54.5, 2.0], [42.5, 2.5, 2.0], [54.5, 51.5, 2.0], [61.5, 6.5, 2.0], [82.5, 24.5, 2.0], [82.5, 55.5, 2.0], [85.5, 28.5, 2.0], [86.5, 64.5, 2.0], [87.5, 33.5, 2.0], [89.5, 48.5, 2.0], [92.5, 64.5, 2.0], [2.5, 65.5, 2.4], [57.5, 14.5, 2.4], [8.5, 60.5, 2.0], [9.5, 55.5, 2.0], [23.5, 20.5, 2.0], [29.5, 1.5, 2.0], [32.5, 5.5, 2.0], [46.5, 67.5, 2.0], [51.5, 28.5, 2.0], [57.5, 3.5, 2.0], [77.5, 36.5, 2.0], [85.5, 20.5, 2.0], [85.5, 51.5, 2.0], [87.5, 2.5, 2.0], [47.5, 25.5, 1.6], [76.5, 4.5, 1.6], [93.5, 21.5, 2.4], [45.5, 11.5, 1.6]];
+    #[rustfmt::skip]
+    pub const NOISY_DP1_MD5_P60_P5_R0_M1: [[f32; 3]; 178] = [[39.5, 36.5, 0.0], [17.5, 14.5, 0.0], [32.5, 29.5, 0.0], [70.5, 36.5, 0.0], [39.5, 5.5, 0.0], [61.5, 58.5, 0.0], [25.5, 22.5, 0.0], [48.5, 14.5, 0.0], [54.5, 51.5, 0.0], [68.5, 65.5, 0.0], [8.5, 5.5, 0.0], [46.5, 43.5, 0.0], [70.5, 5.5, 0.0], [65.5, 31.5, 0.0], [13.5, 10.5, 0.0], [8.5, 36.5, 0.0], [44.5, 10.5, 0.0], [54.5, 20.5, 0.0], [77.5, 43.5, 0.0], [85.5, 51.5, 0.0], [39.5, 67.5, 0.0], [61.5, 27.5, 0.0], [92.5, 58.5, 0.0], [31.5, 59.5, 0.0], [49.5, 26.5, 0.0], [3.5, 31.5, 0.0], [25.5, 53.5, 0.0], [72.5, 69.5, 0.0], [15.5, 43.5, 0.0], [75.5, 10.5, 0.0], [50.5, 47.5, 0.0], [56.5, 33.5, 0.0], [21.5, 18.5, 0.0], [51.5, 35.5, 0.0], [29.5, 46.5, 0.0], [55.5, 26.5, 0.0], [44.5, 31.5, 0.0], [80.5, 15.5, 0.0], [85.5, 20.5, 0.0], [46.5, 22.5, 0.0], [80.5, 26.5, 0.0], [94.5, 29.5, 0.0], [20.5, 33.5, 0.0], [58.5, 39.5, 0.0], [34.5, 41.5, 0.0], [19.5, 47.5, 0.0], [4.5, 1.5, 0.0], [40.5, 23.5, 0.0], [63.5, 50.5, 0.0], [35.5, 63.5, 0.0], [8.5, 67.5, 0.0], [44.5, 37.5, 0.0], [81.5, 47.5, 0.0], [12.5, 63.5, 0.0], [26.5, 63.5, 0.0], [67.5, 17.5, 0.0], [41.5, 18.5, 0.0], [83.5, 38.5, 0.0], [57.5, 63.5, 0.0], [38.5, 14.5, 0.0], [58.5, 17.5, 0.0], [90.5, 25.5, 0.0], [65.5, 41.5, 0.0], [25.5, 43.5, 0.0], [74.5, 50.5, 0.0], [45.5, 56.5, 0.0], [71.5, 23.5, 0.0], [37.5, 30.5, 0.0], [26.5, 32.5, 0.0], [27.5, 37.5, 0.0], [38.5, 48.5, 0.0], [69.5, 48.5, 0.0], [54.5, 56.5, 0.0], [35.5, 1.5, 0.0], [49.5, 2.5, 0.0], [53.5, 9.5, 0.0], [65.5, 10.5, 0.0], [74.5, 19.5, 0.0], [12.5, 32.5, 0.0], [71.5, 56.5, 0.0], [76.5, 56.5, 0.0], [82.5, 4.5, 0.0], [58.5, 6.5, 0.0], [34.5, 10.5, 0.0], [23.5, 11.5, 0.0], [32.5, 22.5, 0.0], [66.5, 23.5, 0.0], [32.5, 53.5, 0.0], [16.5, 59.5, 0.0], [7.5, 18.5, 0.0], [84.5, 29.5, 0.0], [1.5, 36.5, 0.0], [15.5, 37.5, 0.0], [21.5, 38.5, 0.0], [75.5, 38.5, 0.0], [90.5, 42.5, 0.0], [53.5, 43.5, 0.0], [60.5, 46.5, 0.0], [20.5, 55.5, 0.0], [50.5, 59.5, 0.0], [63.5, 63.5, 0.0], [20.5, 66.5, 0.0], [18.5, 2.5, 0.0], [89.5, 6.5, 0.0], [54.5, 14.5, 0.0], [15.5, 22.5, 0.0], [32.5, 36.5, 0.0], [89.5, 37.5, 0.0], [39.5, 41.5, 0.0], [12.5, 50.5, 0.0], [43.5, 50.5, 0.0], [43.5, 63.5, 0.0], [30.5, 4.5, 0.0], [7.5, 11.5, 0.0], [33.5, 15.5, 0.0], [80.5, 20.5, 0.0], [75.5, 31.5, 0.0], [62.5, 36.5, 0.0], [10.5, 41.5, 0.0], [70.5, 41.5, 0.0], [84.5, 43.5, 0.0], [5.5, 46.5, 0.0], [9.5, 55.5, 0.0], [48.5, 7.5, 0.0], [95.5, 11.5, 0.0], [28.5, 15.5, 0.0], [49.5, 53.5, 0.0], [71.5, 61.5, 0.0], [53.5, 66.5, 0.0], [46.5, 67.5, 0.0], [82.5, 10.5, 0.0], [2.5, 15.5, 0.0], [9.5, 24.5, 0.0], [17.5, 27.5, 0.0], [24.5, 27.5, 0.0], [80.5, 34.5, 0.0], [93.5, 47.5, 0.0], [66.5, 54.5, 0.0], [38.5, 58.5, 0.0], [83.5, 69.5, 0.0], [76.5, 4.5, 0.0], [59.5, 11.5, 0.0], [71.5, 13.5, 0.0], [89.5, 17.5, 0.0], [3.5, 41.5, 0.0], [1.5, 53.5, 0.0], [82.5, 59.5, 0.0], [4.5, 61.5, 0.0], [27.5, 68.5, 0.0], [26.5, 1.5, 0.0], [64.5, 3.5, 0.0], [28.5, 9.5, 0.0], [12.5, 17.5, 0.0], [61.5, 21.5, 0.0], [4.5, 23.5, 0.0], [94.5, 39.5, 0.0], [22.5, 60.5, 0.0], [32.5, 67.5, 0.0], [13.5, 2.5, 0.0], [94.5, 4.5, 0.0], [22.5, 5.5, 0.0], [8.5, 29.5, 0.0], [87.5, 63.5, 0.0], [80.5, 65.5, 0.0], [90.5, 11.5, 0.0], [85.5, 14.5, 0.0], [80.5, 53.5, 0.0], [91.5, 66.5, 0.0], [61.5, 68.5, 0.0], [58.5, 1.5, 0.0], [1.5, 5.5, 0.0], [95.5, 16.5, 0.0], [95.5, 34.5, 0.0], [1.5, 67.5, 0.0], [14.5, 69.5, 0.0], [93.5, 21.5, 0.0], [76.5, 61.5, 0.0], [95.5, 63.5, 0.0]];
+    #[rustfmt::skip]
+    pub const FLAT_DP1_MD10_P100_P10: [[f32; 3]; 0] = [];
+    pub const SRC_RINGS_FNV1A32: u32 = 2689851571;
+    pub const SRC_DISC_FNV1A32: u32 = 2748420259;
+    pub const SRC_NOISY_FNV1A32: u32 = 2305936020;
+    #[rustfmt::skip]
+    pub const NOISY_DP1_MD5_P60_P5_R3_12: [[f32; 3]; 178] = [[33.5, 42.5, 10.3], [27.5, 36.5, 11.4], [44.5, 37.5, 11.4], [51.5, 36.5, 11.4], [82.5, 36.5, 11.4], [12.5, 27.5, 11.4], [17.5, 32.5, 11.4], [48.5, 32.5, 11.4], [66.5, 45.5, 11.4], [79.5, 32.5, 11.4], [17.5, 14.5, 11.4], [17.5, 45.5, 11.4], [21.5, 29.5, 11.4], [39.5, 17.5, 11.4], [65.5, 24.5, 11.4], [79.5, 14.5, 11.4], [79.5, 45.5, 11.4], [72.5, 42.5, 11.1], [39.5, 29.5, 9.1], [24.5, 18.5, 11.4], [34.5, 24.5, 11.4], [51.5, 17.5, 11.4], [51.5, 48.5, 11.4], [68.5, 30.5, 11.4], [70.5, 48.5, 11.4], [74.5, 27.5, 11.4], [36.5, 33.5, 11.3], [58.5, 32.5, 10.3], [61.5, 49.5, 10.3], [27.5, 9.5, 10.0], [22.5, 42.5, 11.4], [29.5, 57.5, 11.4], [60.5, 57.5, 11.4], [83.5, 21.5, 11.4], [83.5, 41.5, 11.4], [83.5, 52.5, 11.4], [28.5, 28.5, 10.3], [13.5, 18.5, 11.4], [13.5, 49.5, 11.4], [40.5, 45.5, 11.4], [75.5, 17.5, 11.4], [29.5, 52.5, 10.3], [46.5, 19.5, 9.1], [84.5, 16.5, 10.3], [84.5, 47.5, 10.3], [58.5, 9.5, 10.2], [84.5, 9.5, 10.2], [64.5, 33.5, 9.1], [20.5, 24.5, 7.4], [20.5, 55.5, 7.4], [31.5, 13.5, 10.3], [4.5, 24.5, 10.2], [4.5, 55.5, 10.2], [9.5, 58.5, 9.1], [46.5, 50.5, 9.1], [52.5, 41.5, 9.1], [65.5, 54.5, 9.1], [19.5, 19.5, 10.3], [19.5, 50.5, 10.3], [38.5, 50.5, 9.1], [73.5, 56.5, 9.1], [26.5, 23.5, 8.0], [39.5, 12.5, 7.4], [51.5, 55.5, 7.4], [47.5, 59.5, 10.3], [8.5, 31.5, 9.1], [64.5, 10.5, 9.1], [58.5, 17.5, 7.4], [42.5, 56.5, 9.1], [56.5, 60.5, 9.1], [58.5, 45.5, 9.1], [62.5, 28.5, 9.1], [86.5, 30.5, 8.8], [15.5, 5.5, 7.4], [46.5, 5.5, 7.4], [77.5, 5.5, 7.4], [89.5, 17.5, 7.4], [89.5, 48.5, 7.4], [42.5, 8.5, 8.0], [68.5, 14.5, 8.0], [89.5, 61.5, 7.4], [60.5, 38.5, 6.9], [6.5, 9.5, 6.9], [6.5, 40.5, 6.9], [74.5, 32.5, 6.9], [21.5, 69.5, 8.7], [52.5, 69.5, 8.7], [83.5, 69.5, 8.7], [42.5, 25.5, 8.0], [52.5, 12.5, 8.0], [8.5, 18.5, 6.9], [8.5, 49.5, 6.9], [13.5, 37.5, 6.9], [21.5, 36.5, 6.9], [35.5, 9.5, 6.9], [35.5, 59.5, 6.9], [46.5, 43.5, 6.9], [66.5, 59.5, 6.9], [71.5, 10.5, 6.9], [20.5, 9.5, 8.0], [11.5, 8.5, 6.9], [12.5, 13.5, 6.9], [12.5, 44.5, 6.9], [23.5, 13.5, 6.9], [24.5, 59.5, 6.9], [47.5, 13.5, 6.9], [53.5, 22.5, 6.9], [75.5, 37.5, 6.9], [78.5, 51.5, 6.9], [38.5, 39.5, 5.5], [69.5, 19.5, 5.5], [87.5, 37.5, 5.5], [14.5, 69.5, 11.4], [45.5, 69.5, 11.4], [76.5, 69.5, 11.4], [94.5, 29.5, 10.2], [12.5, 63.5, 6.9], [27.5, 42.5, 6.9], [43.5, 63.5, 6.9], [74.5, 63.5, 6.9], [1.5, 29.5, 7.4], [16.5, 59.5, 6.9], [54.5, 27.5, 6.9], [78.5, 59.5, 6.9], [29.5, 62.5, 6.6], [58.5, 24.5, 6.5], [22.5, 4.5, 5.5], [53.5, 4.5, 5.5], [84.5, 4.5, 5.5], [90.5, 25.5, 5.2], [90.5, 56.5, 5.2], [56.5, 53.5, 4.2], [1.5, 36.5, 7.4], [67.5, 40.5, 6.9], [65.5, 5.5, 6.6], [89.5, 5.5, 6.6], [30.5, 19.5, 5.5], [32.5, 48.5, 5.5], [33.5, 37.5, 5.5], [77.5, 22.5, 5.5], [70.5, 5.5, 4.2], [24.5, 47.5, 5.5], [70.5, 36.5, 4.2], [4.5, 14.5, 6.6], [4.5, 45.5, 6.6], [9.5, 2.5, 5.5], [40.5, 2.5, 5.5], [62.5, 63.5, 5.5], [83.5, 62.5, 4.4], [49.5, 25.5, 4.2], [30.5, 4.5, 4.0], [30.5, 69.5, 6.9], [61.5, 69.5, 6.9], [1.5, 60.5, 6.6], [18.5, 65.5, 5.5], [49.5, 65.5, 5.5], [92.5, 34.5, 5.5], [31.5, 32.5, 4.4], [64.5, 19.5, 4.4], [8.5, 67.5, 4.2], [39.5, 67.5, 4.2], [70.5, 67.5, 4.2], [93.5, 13.5, 8.0], [93.5, 44.5, 8.0], [1.5, 7.5, 6.6], [15.5, 23.5, 4.2], [15.5, 54.5, 4.2], [88.5, 12.5, 4.2], [57.5, 65.5, 4.4], [34.5, 65.5, 4.2], [92.5, 39.5, 4.2], [94.5, 60.5, 5.5], [73.5, 1.5, 4.2], [2.5, 19.5, 4.4], [2.5, 50.5, 4.4], [94.5, 18.5, 4.2], [94.5, 49.5, 4.2], [88.5, 67.5, 3.35]];
+    #[rustfmt::skip]
+    pub const TALL_DP1_MD20_P100_P15_R8_20: [[f32; 3]; 7] = [[30.5, 30.5, 13.7], [30.5, 94.5, 13.7], [30.5, 158.5, 13.7], [30.5, 222.5, 13.7], [30.5, 286.5, 13.7], [30.5, 350.5, 13.7], [30.5, 414.5, 13.7]];
+    #[rustfmt::skip]
+    pub const TALL_DP1_MD20_P100_P5_R0_0: [[f32; 3]; 52] = [[30.5, 30.5, 13.7], [30.5, 94.5, 13.7], [30.5, 158.5, 13.7], [30.5, 222.5, 13.7], [30.5, 286.5, 13.7], [30.5, 350.5, 13.7], [30.5, 414.5, 13.7], [53.5, 48.5, 39.4], [53.5, 112.5, 39.4], [53.5, 176.5, 39.4], [53.5, 240.5, 39.4], [53.5, 304.5, 39.4], [53.5, 368.5, 39.4], [54.5, 78.5, 40.1], [54.5, 142.5, 40.1], [54.5, 206.5, 40.1], [54.5, 270.5, 40.1], [54.5, 334.5, 40.1], [54.5, 398.5, 40.1], [2.5, 61.5, 32.8], [2.5, 125.5, 32.8], [2.5, 189.5, 32.8], [2.5, 253.5, 32.8], [2.5, 317.5, 32.8], [2.5, 381.5, 32.8], [57.5, 441.5, 48.5], [63.5, 416.5, 19.9], [1.5, 1.5, 30.8], [1.5, 94.5, 15.9], [1.5, 158.5, 15.9], [1.5, 222.5, 15.9], [1.5, 286.5, 15.9], [1.5, 350.5, 15.9], [1.5, 32.5, 15.6], [2.5, 416.5, 14.7], [1.5, 446.5, 30.8], [62.5, 1.5, 30.8], [16.5, 431.5, 10.6], [18.5, 13.5, 10.6], [18.5, 77.5, 10.6], [18.5, 141.5, 10.6], [18.5, 205.5, 10.6], [18.5, 269.5, 10.6], [18.5, 333.5, 10.6], [18.5, 397.5, 10.6], [45.5, 13.5, 10.6], [20.5, 48.5, 7.4], [20.5, 112.5, 7.4], [20.5, 176.5, 7.4], [20.5, 240.5, 7.4], [20.5, 304.5, 7.4], [20.5, 368.5, 7.4]];
+    #[rustfmt::skip]
+    pub const CORNER_DP2048_MD10_P100_P10_R0_0: [[f32; 3]; 1] = [[3072.0, 3072.0, 614.4]];
+    #[rustfmt::skip]
+    pub const CORNER_DP2048_MD10_P100_P10_R0_M1: [[f32; 3]; 1] = [[3072.0, 3072.0, 0.0]];
+    pub const SRC_TALL_FNV1A32: u32 = 3792993093;
+    pub const SRC_CORNER_FNV1A32: u32 = 3612991322;
 }
 
 // ---------------------------------------------------------------------------------------

@@ -255,12 +255,74 @@ mod imgproc_tests {
         }
         let src = Matrix::from_vec(10, 10, 1, data);
 
-        // Edge should be at x=4 and x=7
+        // One-pixel edges at x = 3 and x = 6, on every row: OpenCV keeps the first of two
+        // equal magnitudes (imgproc_feature.py, "canny": "stripe_t50_t150").
         let edges = canny(&src, 50.0, 150.0, 3, false).unwrap();
 
-        assert_eq!(*edges.at(5, 4, 0).unwrap(), 255);
-        assert_eq!(*edges.at(5, 7, 0).unwrap(), 255);
-        assert_eq!(*edges.at(5, 0, 0).unwrap(), 0);
+        let row = [0, 0, 0, 255, 0, 0, 255, 0, 0, 0];
+        assert_eq!(edges.data, row.repeat(10));
+    }
+
+    /// Canny's CV_16S Sobel on the square of the parity tests (20, with 220 in rows and columns
+    /// 4..12), against `cv2.Sobel(sq, cv2.CV_16S, 1, 0, ksize=3)` (imgproc_feature.py, "canny":
+    /// "sobel_dx_16s_square"); its border, reflect-101, gives the same values as replicate on
+    /// this image. The image is symmetric, so dy is the transpose of dx.
+    #[test]
+    fn test_canny_sobel_16s() {
+        #[rustfmt::skip]
+        const DX: [i16; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 200, 0, 0, 0, 0, 0, 0, -200, -200, 0, 0, 0, 0, 0, 0, 600, 600, 0, 0, 0, 0, 0, 0, -600, -600, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 800, 800, 0, 0, 0, 0, 0, 0, -800, -800, 0, 0, 0, 0, 0, 0, 600, 600, 0, 0, 0, 0, 0, 0, -600, -600, 0, 0, 0, 0, 0, 0, 200, 200, 0, 0, 0, 0, 0, 0, -200, -200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut sq = vec![20u8; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                sq[y * 16 + x] = 220;
+            }
+        }
+        let (dx, dy) = crate::imgproc::edge::canny_sobel_16s(&sq, 16, 16, 3).unwrap();
+        assert_eq!(dx, DX);
+        let dy_t: Vec<i16> = (0..256).map(|i| dy[(i % 16) * 16 + i / 16]).collect();
+        assert_eq!(dy_t, DX);
+    }
+
+    /// Canny from derivatives: dx and dy must both hold rows * cols values.
+    #[test]
+    fn test_canny_16s_rejects_wrong_sizes() {
+        use crate::imgproc::edge::canny_16s;
+        let (a, b) = (vec![0i16; 12], vec![0i16; 11]);
+        assert!(canny_16s(&a, &a, 3, 4, 1.0, 2.0, false).is_ok());
+        for (dx, dy, rows, cols) in [
+            (&a, &b, 3, 4),
+            (&b, &a, 3, 4),
+            (&b, &b, 3, 4),
+            (&a, &a, 4, 4),
+        ] {
+            assert!(
+                matches!(
+                    canny_16s(dx, dy, rows, cols, 1.0, 2.0, false),
+                    Err(PureCvError::InvalidInput(_))
+                ),
+                "{} {} {rows}x{cols}",
+                dx.len(),
+                dy.len()
+            );
+        }
+        assert!(matches!(
+            canny_16s(&a, &a, usize::MAX, 2, 1.0, 2.0, false),
+            Err(PureCvError::InvalidInput(_))
+        ));
+    }
+
+    /// `Canny(dx, dy, ...)` of derivatives without columns or rows is an empty output in
+    /// OpenCV, not an error (`imgproc_feature.py`, "canny", "dx_dy_5x0" and "dx_dy_0x5").
+    #[test]
+    fn test_canny_16s_of_an_empty_size_is_empty() {
+        use crate::imgproc::edge::canny_16s;
+        for (rows, cols) in [(5, 0), (0, 5), (0, 0)] {
+            assert_eq!(
+                canny_16s(&[], &[], rows, cols, 50.0, 150.0, false).unwrap(),
+                Vec::<u8>::new(),
+                "{rows}x{cols}"
+            );
+        }
     }
 
     #[test]
@@ -1493,6 +1555,20 @@ mod imgproc_tests {
     // -------------------------------------------------------------------
 
     #[test]
+    fn test_hough_lines_rejects_a_size_that_overflows() {
+        // The fields are public: 0 rows pass the rows * cols check, but 2 * (w + h) + 1
+        // overflows. No allocation.
+        let src = Matrix::<u8> {
+            rows: 0,
+            cols: usize::MAX,
+            channels: 1,
+            data: Vec::new(),
+        };
+        let got = hough_lines(&src, 1.0, CV_PI / 180.0, 5, 0.0, CV_PI);
+        assert!(matches!(got, Err(PureCvError::InvalidInput(_))), "{got:?}");
+    }
+
+    #[test]
     fn test_hough_lines() {
         let mut data = vec![0u8; 100];
         // Draw a diagonal line
@@ -1531,9 +1607,8 @@ mod imgproc_tests {
         }
         let src = Matrix::from_vec(10, 10, 1, data);
 
-        // With threshold 3 the result depends on the order the points are visited in,
-        // which comes from the thread RNG until #247 seeds it like OpenCV; pin the seed.
-        crate::core::set_rng_seed(42);
+        // The points are visited in OpenCV's order (its RNG seeded with (uint64)-1 on each
+        // call), so the result does not depend on the thread RNG.
         let lines = hough_lines_p(&src, 1.0, CV_PI / 180.0, 3, 5.0, 2.0).unwrap();
 
         assert!(

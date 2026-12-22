@@ -89,9 +89,10 @@ function processImage() {
     const grayF32 = gray.convertTo("f32");
     const blurred = cv.gaussianBlur(grayF32, 3, 3, 0, 0, cv.BORDER_REFLECT_101());
     
-    // 3. Canny (requires f32 input, returns u8)
+    // 3. Canny (requires u8 input, like cv.Canny; returns u8)
+    const blurredU8 = blurred.convertTo("u8");
     const cannyHigh = parseInt(sliders.canny.value);
-    const edges = cv.canny(blurred, cannyHigh / 2, cannyHigh, 3, false);
+    const edges = cv.canny(blurredU8, cannyHigh / 2, cannyHigh, 3, false);
 
     // 4. Hough Params
     const threshold = parseInt(sliders.thresh.value);
@@ -99,21 +100,24 @@ function processImage() {
     const theta = Math.PI / 180;
 
     // 5. Detect and Draw
-    if (mode === 'prob') {
-        const minLineLen = parseInt(sliders.minLen.value);
-        const segments = cv.houghLinesP(edges, rho, theta, threshold, minLineLen, 10);
-        drawLineSegments(ctx, segments, '#84fab0', 2);
-    } else {
-        const lines = cv.houghLines(edges, rho, theta, threshold);
-        drawHoughLines(ctx, lines, width, height, '#84fab0', 2);
+    try {
+        if (mode === 'prob') {
+            const minLineLen = parseInt(sliders.minLen.value);
+            const segments = cv.houghLinesP(edges, rho, theta, threshold, minLineLen, 10);
+            drawLineSegments(ctx, segments, '#84fab0', 2);
+        } else {
+            const lines = cv.houghLines(edges, rho, theta, threshold, 0, Math.PI);
+            drawHoughLines(ctx, lines, width, height, '#84fab0', 2);
+        }
+    } finally {
+        // Cleanup
+        mat.free();
+        gray.free();
+        grayF32.free();
+        blurred.free();
+        blurredU8.free();
+        edges.free();
     }
-
-    // Cleanup
-    mat.free();
-    gray.free();
-    grayF32.free();
-    blurred.free();
-    edges.free();
 }
 
 // Algo switching
