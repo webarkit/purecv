@@ -49,6 +49,21 @@ def pattern_u8(rows, cols, channels=1):
     return img if channels > 1 else img[:, :, 0].copy()
 
 
+def checksum(a) -> int:
+    """sum((i + 1) * v) mod 2^32 of integers, or of f32 values as multiples of 1/1024."""
+    v = a.ravel()
+    if v.dtype == np.float32:
+        v = v.astype(np.float64) * 1024
+        assert (v == np.rint(v)).all()
+    return sum((i + 1) * int(x) for i, x in enumerate(v)) % 2**32
+
+
+def step_map(rows, cols, a, b, n, step):
+    """((x*a + y*b) % n - n // 2) / step: a map with coordinates in multiples of 1/step."""
+    y, x = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
+    return (((x * a + y * b) % n - n // 2) / step).astype(np.float32)
+
+
 def main() -> None:
     results = {}
 
@@ -242,6 +257,56 @@ def main() -> None:
     for flag_name, flag in (("inverse_map", cv2.WARP_INVERSE_MAP), ("fill_outliers", cv2.WARP_FILL_OUTLIERS)):
         for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
             rm[f"{interp_name}_{flag_name}"] = attempt_line(lambda interp=interp, flag=flag: cv2.remap(img8, mapx_frac, mapy_frac, interp | flag))
+    # WARP_RELATIVE_MAP: dst(x, y) = src(x + mapx, y + mapy). The map value is rounded (or
+    # quantised) and saturated to 16 bits first, then the dst position is added.
+    rel = cv2.WARP_RELATIVE_MAP
+    all_borders = (("constant", cv2.BORDER_CONSTANT), ("replicate", cv2.BORDER_REPLICATE), ("reflect", cv2.BORDER_REFLECT), ("wrap", cv2.BORDER_WRAP), ("reflect101", cv2.BORDER_REFLECT_101), ("transparent", cv2.BORDER_TRANSPARENT))
+    both_interps = (("nearest", cv2.INTER_NEAREST), ("linear", cv2.INTER_LINEAR))
+
+    def positions(m):
+        """The absolute maps (x + mapx, y + mapy) of a relative pair."""
+        y, x = np.indices(m[0].shape).astype(np.float32)
+        return x + m[0], y + m[1]
+
+    def remap_zeros(src, maps, interp, border):
+        """Both map formats, which must agree, into a dst of zeros."""
+        shape = maps[0].shape + src.shape[2:]
+        planar = cv2.remap(src, *maps, interp, dst=np.zeros(shape, src.dtype), borderMode=border, borderValue=(9, 8, 7, 6))
+        fc2 = cv2.remap(src, np.dstack(maps), None, interp, dst=np.zeros(shape, src.dtype), borderMode=border, borderValue=(9, 8, 7, 6))
+        assert (planar == fc2).all()
+        return planar
+
+    # a 10x12 dst from an 8x9 source, coordinates in 1/2 pixel: nearest rounds the map value half
+    # to even before the position is added, so it differs from the absolute map at odd positions
+    src8x9 = pattern_u8(8, 9)
+    half_maps = (step_map(10, 12, 3, 5, 17, 2), step_map(10, 12, 5, 3, 13, 2))
+    for interp_name, interp in both_interps:
+        relative = remap_zeros(src8x9, half_maps, interp | rel, cv2.BORDER_REPLICATE)
+        absolute = remap_zeros(src8x9, positions(half_maps), interp, cv2.BORDER_REPLICATE)
+        rm[f"u8_{interp_name}_half_replicate_relative"] = tolist(relative)
+        rm[f"u8_{interp_name}_half_replicate_relative_as_absolute"] = tolist(absolute)
+        rm[f"u8_{interp_name}_half_relative_vs_absolute_differing"] = int((relative != absolute).sum())
+    # a 140x150 dst from a 130x100 source, coordinates in 1/32 pixel: more than one of the 128x128
+    # blocks of RemapInvoker in both directions
+    big_maps = (step_map(140, 150, 37, 11, 257, 32), step_map(140, 150, 101, 5, 263, 32))
+    sums = {}
+    for interp_name, interp in both_interps:
+        for border_name, border in all_borders:
+            for cn in (1, 3):
+                for depth_name, depth in (("u8", np.uint8), ("f32", np.float32)):
+                    src = pattern_u8(130, 100, cn).astype(depth)
+                    relative = remap_zeros(src, big_maps, interp | rel, border)
+                    absolute = remap_zeros(src, positions(big_maps), interp, border)
+                    sums[f"{interp_name}_{border_name}_{depth_name}c{cn}"] = [checksum(relative), int((relative != absolute).sum())]
+    rm["relative_140x150_checksum_and_values_differing_from_absolute"] = sums
+    # far, NaN and infinite values: 40000 saturates to 32767, then the position is added without
+    # saturating (column 32767 + x)
+    far_rows, zero_rows = np.repeat(far16, 2, axis=0), np.zeros((2, 16), np.float32)
+    for interp_name, interp in both_interps:
+        for border_name, border in (("wrap", cv2.BORDER_WRAP), ("reflect101", cv2.BORDER_REFLECT_101)):
+            for axis, maps in (("x", (far_rows, zero_rows)), ("y", (zero_rows, far_rows))):
+                rm[f"u8_{interp_name}_far16_{axis}_{border_name}_relative"] = tolist(remap_zeros(distinct, maps, interp | rel, border))
+        rm[f"{interp_name}_relative_inverse_map"] = attempt_line(lambda interp=interp: cv2.remap(img8, mapx_frac, mapy_frac, interp | rel | cv2.WARP_INVERSE_MAP))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -337,6 +402,16 @@ def main() -> None:
             )
             assert (plain == flagged).all()
             wp[f"u8_persp_{interp_name}_fill_outliers_{border_name}"] = tolist(flagged)
+    # so is WARP_RELATIVE_MAP, with or without WARP_INVERSE_MAP
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("transparent_dst_zeros", cv2.BORDER_TRANSPARENT)):
+            for direction, base in (("", 0), ("_inverse_map", cv2.WARP_INVERSE_MAP)):
+                plain, flagged = (
+                    cv2.warpPerspective(img8, persp, (8, 8), dst=np.zeros((8, 8), np.uint8), flags=interp | base | flag, borderMode=border, borderValue=9)
+                    for flag in (0, cv2.WARP_RELATIVE_MAP)
+                )
+                assert (plain == flagged).all()
+                wp[f"u8_persp_{interp_name}{direction}_relative_map_{border_name}"] = tolist(flagged)
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

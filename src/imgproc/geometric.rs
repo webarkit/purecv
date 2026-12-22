@@ -742,7 +742,8 @@ fn check_data_len<T>(name: &str, what: &str, m: &Matrix<T>) -> Result<()> {
 //  remap
 // ---------------------------------------------------------------------------
 
-/// The maps of [`remap_with`]: the source point of each dst pixel, absolute.
+/// The maps of [`remap_with`]: the source point of each dst pixel, absolute, or its offset from
+/// the dst position with [`WarpFlags::with_relative_map`].
 ///
 /// The enum is `#[non_exhaustive]`: OpenCV's fixed-point `CV_16SC2` maps (with or without their
 /// `CV_16UC1` fractions) are not supported yet.
@@ -830,6 +831,16 @@ where
 /// `dst(x, y) = src(map_x(x, y), map_y(x, y))`, with the coordinates in two single-channel maps or
 /// in one two-channel map ([`RemapMaps`]). The output has the size of the maps.
 ///
+/// With `flags.relative_map()` (`WARP_RELATIVE_MAP`) the maps are offsets from the dst position:
+/// `dst(x, y) = src(x + map_x(x, y), y + map_y(x, y))`. As in OpenCV
+/// ([L354-L361](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L354-L361),
+/// [L708-L713](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L708-L713)),
+/// the map value is rounded and clamped to 16 bits on its own, and the integer position is added
+/// afterwards, without a second clamp. `Linear` gives the pixels of the absolute map
+/// `x + map_x` as long as that sum is exact, and it and `map_x` are in the 16-bit range;
+/// `Nearest` differs from it where a coordinate is halfway between two pixels, because an offset
+/// of 0.5 rounds to 0 in every column, while `x + 0.5` rounds to the even neighbour.
+///
 /// `Linear` follows OpenCV's fixed-point path: each map coordinate is quantised to 1/32 pixel
 /// (`cvRound(x * 32)`), `u8` blends with 15-bit fixed-point weights and rounds with
 /// `(v + (1 << 14)) >> 15`, `u16` and `i16` blend in `f32` and round half to even, `f32` blends
@@ -838,10 +849,9 @@ where
 /// fit an `i32` (NaN, an infinity, 1e10) counts as far before the first pixel, whatever its
 /// sign, as in OpenCV on x86.
 ///
-/// OpenCV's fixed-point `CV_16SC2` maps (with or without their `CV_16UC1` fractions) and the
-/// `WARP_RELATIVE_MAP` flag are not supported yet. `flags.inverse_map()` is an error, as in
-/// OpenCV: `cv::remap` leaves `WARP_INVERSE_MAP` in the interpolation and stops at "Unknown
-/// interpolation method"
+/// OpenCV's fixed-point `CV_16SC2` maps (with or without their `CV_16UC1` fractions) are not
+/// supported yet. `flags.inverse_map()` is an error, as in OpenCV: `cv::remap` leaves
+/// `WARP_INVERSE_MAP` in the interpolation and stops at "Unknown interpolation method"
 /// ([L1896](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1896)).
 ///
 /// # Border modes
@@ -857,7 +867,8 @@ where
 /// * `src` - Source image, any channel count.
 /// * `maps` - The source coordinates of each dst pixel.
 /// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
-/// * `flags` - [`WarpFlags::default`]; `WARP_INVERSE_MAP` is rejected.
+/// * `flags` - [`WarpFlags::default`], or with `WARP_RELATIVE_MAP`; `WARP_INVERSE_MAP` is
+///   rejected.
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 /// * `border_value` - Value used with a constant border (channel `k` takes `v[k % 4]`).
 ///
@@ -894,6 +905,19 @@ where
 /// )
 /// .unwrap();
 /// assert_eq!(result.data, vec![100, 25]);
+///
+/// // WARP_RELATIVE_MAP: offsets from the dst position, here one pixel to the right.
+/// let right = Matrix::<f32>::from_vec(1, 2, 2, vec![1.0, 0.0, 1.0, 0.0]);
+/// let shifted = remap_with(
+///     &src,
+///     RemapMaps::Interleaved(&right),
+///     InterpolationFlags::Nearest,
+///     WarpFlags::default().with_relative_map(true),
+///     BorderTypes::Constant,
+///     Scalar::all(7),
+/// )
+/// .unwrap();
+/// assert_eq!(shifted.data, vec![100, 7]);
 /// ```
 pub fn remap_with<T>(
     src: &Matrix<T>,
@@ -913,6 +937,7 @@ where
         &mut dst,
         maps,
         interpolation,
+        flags.relative_map(),
         border_mode,
         &border_value,
     )?;
@@ -971,13 +996,15 @@ fn check_remap_args<T: 'static>(
     Ok((rows, cols))
 }
 
-/// Remaps `src` into `dst`, which has the size of the maps and the channels of `src`. The
-/// arguments have passed [`check_remap_args`].
+/// Remaps `src` into `dst`, which has the size of the maps and the channels of `src`. With
+/// `relative`, the maps are offsets from the dst position. The arguments have passed
+/// [`check_remap_args`].
 fn remap_core<T>(
     src: &Matrix<T>,
     dst: &mut Matrix<T>,
     maps: RemapMaps<'_>,
     interpolation: InterpolationFlags,
+    relative: bool,
     border_mode: BorderTypes,
     border_value: &Scalar<T>,
 ) -> Result<()>
@@ -992,24 +1019,47 @@ where
                 let ys = map2.data[row.clone()].iter();
                 map1.data[row].iter().zip(ys).map(|(&x, &y)| (x, y))
             };
-            remap_coords(src, dst, coords, interpolation, border_mode, border_value)
+            remap_coords(
+                src,
+                dst,
+                coords,
+                interpolation,
+                relative,
+                border_mode,
+                border_value,
+            )
         }
         RemapMaps::Interleaved(map) => {
             let coords = |r: usize| {
                 let (row, _) = map.data[r * cols * 2..(r + 1) * cols * 2].as_chunks::<2>();
                 row.iter().map(|&[x, y]| (x, y))
             };
-            remap_coords(src, dst, coords, interpolation, border_mode, border_value)
+            remap_coords(
+                src,
+                dst,
+                coords,
+                interpolation,
+                relative,
+                border_mode,
+                border_value,
+            )
         }
     }
 }
 
 /// [`remap_core`] for one map format: `coords(r)` yields the `(x, y)` map entries of row `r`.
+///
+/// A relative map adds the position in the whole dst to the point that is already rounded and
+/// saturated to 16 bits
+/// ([`remapNearest` L354-L361](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L354-L361),
+/// [`remapBilinear` L708-L713](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L708-L713)).
+/// The sum stays below 2^16: [`check_remap_args`] limits both sides of dst to 16 bits.
 fn remap_coords<T, I, P>(
     src: &Matrix<T>,
     dst: &mut Matrix<T>,
     coords: P,
     interpolation: InterpolationFlags,
+    relative: bool,
     border_mode: BorderTypes,
     border_value: &Scalar<T>,
 ) -> Result<()>
@@ -1026,6 +1076,12 @@ where
         InterpolationFlags::Linear => {
             let points = |r: usize, out: &mut Vec<FixedPoint>| {
                 out.extend(coords(r).map(|(x, y)| linear_map_point(x, y)));
+                if relative {
+                    for (x, p) in (0..).zip(out.iter_mut()) {
+                        p.sx += x;
+                        p.sy += r as i32;
+                    }
+                }
             };
             linear_rows(
                 "remap",
@@ -1040,7 +1096,14 @@ where
         _ => {
             for_each_row(&mut dst.data, row_len, |r, row| {
                 let points = coords(r).map(|(x, y)| nearest_map_point(x, y));
-                remap_nearest_row(row, src, points, border_mode, border_value);
+                if relative {
+                    let points = (0..)
+                        .zip(points)
+                        .map(|(x, (sx, sy))| (sx + x, sy + r as i32));
+                    remap_nearest_row(row, src, points, border_mode, border_value);
+                } else {
+                    remap_nearest_row(row, src, points, border_mode, border_value);
+                }
             });
         }
     }
@@ -1054,8 +1117,9 @@ where
 /// Flags of [`warp_perspective_with`] and [`remap_with`] besides the interpolation (OpenCV packs
 /// both into one `int`).
 ///
-/// `WARP_INVERSE_MAP` applies to [`warp_perspective_with`] only. `WARP_RELATIVE_MAP` is not
-/// supported yet.
+/// `WARP_INVERSE_MAP` applies to [`warp_perspective_with`] only; [`remap_with`] rejects it.
+/// `WARP_RELATIVE_MAP` applies to [`remap_with`] only; [`warp_perspective_with`] ignores it. Both
+/// as in OpenCV.
 ///
 /// There is no member for `WARP_FILL_OUTLIERS`, because neither function acts on it in OpenCV:
 /// `cv::warpPerspective` masks it out
@@ -1082,6 +1146,7 @@ where
 #[non_exhaustive]
 pub struct WarpFlags {
     inverse_map: bool,
+    relative_map: bool,
 }
 
 impl WarpFlags {
@@ -1095,6 +1160,18 @@ impl WarpFlags {
     /// Whether `WARP_INVERSE_MAP` is set.
     pub const fn inverse_map(&self) -> bool {
         self.inverse_map
+    }
+
+    /// Sets `WARP_RELATIVE_MAP`: the maps of [`remap_with`] are offsets from the dst position,
+    /// `dst(x, y) = src(x + map_x(x, y), y + map_y(x, y))`. [`warp_perspective_with`] ignores it.
+    pub const fn with_relative_map(mut self, relative_map: bool) -> Self {
+        self.relative_map = relative_map;
+        self
+    }
+
+    /// Whether `WARP_RELATIVE_MAP` is set.
+    pub const fn relative_map(&self) -> bool {
+        self.relative_map
     }
 }
 
@@ -1187,8 +1264,10 @@ where
 /// ([L3388](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388),
 /// [`Size_::empty`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/include/opencv2/core/types.hpp#L1717-L1721)).
 ///
-/// [`WarpFlags`] supports `WARP_INVERSE_MAP` only: OpenCV's `warpPerspective` ignores
-/// `WARP_FILL_OUTLIERS`, and `WARP_RELATIVE_MAP` is not supported yet.
+/// Of the [`WarpFlags`] only `WARP_INVERSE_MAP` has an effect: OpenCV's `warpPerspective` masks
+/// out `WARP_RELATIVE_MAP` and `WARP_FILL_OUTLIERS`
+/// ([L3396](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3396)),
+/// so `flags.relative_map()` is ignored here too.
 ///
 /// # Errors
 ///

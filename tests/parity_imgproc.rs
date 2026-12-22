@@ -2882,14 +2882,185 @@ fn remap_with_rejects_inverse_map() {
     let xy = interleave(&fx, &fy);
     let c = BorderTypes::Constant;
     // imgproc_geom.py: "remap", {linear,nearest}_inverse_map ("cv2.error: -5 Unknown interpolation
-    // method (L1896)")
+    // method (L1896)"), and the same with {linear,nearest}_relative_inverse_map
     let inverse = WarpFlags::default().with_inverse_map(true);
-    for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
-        for maps in [RemapMaps::Planar(&fx, &fy), RemapMaps::Interleaved(&xy)] {
-            let dst = remap_with(&src, maps, interp, inverse, c, Scalar::all(0));
-            assert!(is_invalid_input(dst), "{interp:?} {maps:?}");
+    for flags in [inverse, inverse.with_relative_map(true)] {
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            for maps in [RemapMaps::Planar(&fx, &fy), RemapMaps::Interleaved(&xy)] {
+                let dst = remap_with(&src, maps, interp, flags, c, Scalar::all(0));
+                assert!(is_invalid_input(dst), "{flags:?} {interp:?} {maps:?}");
+            }
         }
     }
+}
+
+/// `((x * a + y * b) % n - n / 2) / step`, the `step_map` of imgproc_geom.py: coordinates in
+/// multiples of `1 / step`.
+fn step_map(rows: usize, cols: usize, a: usize, b: usize, n: usize, step: f32) -> Matrix<f32> {
+    let v = |i: usize| (((i % cols) * a + (i / cols) * b) % n) as f32 - (n / 2) as f32;
+    let data = (0..rows * cols).map(|i| v(i) / step).collect();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// The absolute maps `(x + mx, y + my)` of a relative pair.
+fn add_positions(mx: &Matrix<f32>, my: &Matrix<f32>) -> (Matrix<f32>, Matrix<f32>) {
+    let (mut ax, mut ay) = (mx.clone(), my.clone());
+    for (i, (x, y)) in ax.data.iter_mut().zip(&mut ay.data).enumerate() {
+        *x += (i % mx.cols) as f32;
+        *y += (i / mx.cols) as f32;
+    }
+    (ax, ay)
+}
+
+/// The output of `run`, a `remap_with` call, for `WARP_RELATIVE_MAP` with two planar maps and with
+/// one two-channel map, which must agree.
+fn remap_relative<T: PartialEq + std::fmt::Debug>(
+    (mx, my): (&Matrix<f32>, &Matrix<f32>),
+    run: impl Fn(RemapMaps, WarpFlags) -> Result<Matrix<T>, PureCvError>,
+) -> Vec<T> {
+    let flags = WarpFlags::default().with_relative_map(true);
+    let planar = run(RemapMaps::Planar(mx, my), flags).unwrap();
+    let pairs = run(RemapMaps::Interleaved(&interleave(mx, my)), flags).unwrap();
+    assert_eq!(planar.data, pairs.data, "map formats");
+    planar.data
+}
+
+/// `WARP_RELATIVE_MAP` on half-pixel maps, 10x12 from 8x9. Nearest rounds the map value half to
+/// even before it adds the dst position, so 33 of 120 pixels differ from the same coordinates in
+/// an absolute map (at odd positions); linear quantises to 1/32 pixel and gives the same pixels.
+#[test]
+fn remap_relative_half_pixels_match_opencv() {
+    let src = pattern_u8(8, 9, 1);
+    let mx = step_map(10, 12, 3, 5, 17, 2.0);
+    let my = step_map(10, 12, 5, 3, 13, 2.0);
+    let (ax, ay) = add_positions(&mx, &my);
+    let border = BorderTypes::Replicate;
+    let bv = Scalar::all(9u8);
+    // imgproc_geom.py: "remap", u8_{nearest,linear}_half_replicate_relative{,_as_absolute},
+    // u8_{nearest,linear}_half_relative_vs_absolute_differing
+    let cases: [(InterpolationFlags, &[u8], &[u8], usize); 2] = [
+        (
+            InterpolationFlags::Nearest,
+            &OCV_REMAP_U8_NEAREST_HALF_REPLICATE_RELATIVE,
+            &OCV_REMAP_U8_NEAREST_HALF_REPLICATE_RELATIVE_AS_ABSOLUTE,
+            33,
+        ),
+        (
+            InterpolationFlags::Linear,
+            &OCV_REMAP_U8_LINEAR_HALF_REPLICATE_RELATIVE,
+            &OCV_REMAP_U8_LINEAR_HALF_REPLICATE_RELATIVE,
+            0,
+        ),
+    ];
+    for (interp, relative, absolute, differing) in cases {
+        let rel = remap_relative((&mx, &my), |maps, flags| {
+            remap_with(&src, maps, interp, flags, border, bv)
+        });
+        assert_eq!(rel, relative.to_vec(), "{interp:?} relative");
+        let abs = remap(&src, &ax, &ay, interp, border, bv).unwrap().data;
+        assert_eq!(abs, absolute.to_vec(), "{interp:?} absolute");
+        let n = rel.iter().zip(&abs).filter(|(r, a)| r != a).count();
+        assert_eq!(n, differing, "{interp:?} differing pixels");
+    }
+}
+
+/// `WARP_RELATIVE_MAP` for every border, u8 and f32, one and three channels: a 140x150 dst from a
+/// 130x100 source, coordinates in 1/32 pixel. OpenCV works in blocks of 128x128 here, so the
+/// position has to be the one in the whole dst.
+#[test]
+fn remap_relative_borders_depths_and_channels_match_opencv() {
+    let mx = step_map(140, 150, 37, 11, 257, 32.0);
+    let my = step_map(140, 150, 101, 5, 263, 32.0);
+    let (ax, ay) = add_positions(&mx, &my);
+    // imgproc_geom.py: "remap", relative_140x150_checksum_and_values_differing_from_absolute:
+    // the checksums of u8c1, f32c1 (in multiples of 1/1024), u8c3, f32c3, and the number of
+    // pixels that differ from the absolute map
+    #[rustfmt::skip]
+    let cases: [(InterpolationFlags, BorderTypes, [u32; 4], usize); 12] = [
+        (InterpolationFlags::Nearest, BorderTypes::Constant, [3952480460, 1480798208, 390979782, 931338240], 400),
+        (InterpolationFlags::Nearest, BorderTypes::Replicate, [1529842792, 3190923264, 796176742, 3536164864], 508),
+        (InterpolationFlags::Nearest, BorderTypes::Reflect, [2346885925, 2324468736, 4270036346, 240510976], 641),
+        (InterpolationFlags::Nearest, BorderTypes::Wrap, [2341707211, 1316432896, 4035931522, 1035339776], 648),
+        (InterpolationFlags::Nearest, BorderTypes::Reflect101, [2383478505, 1140564992, 4095309376, 1708720128], 648),
+        (InterpolationFlags::Nearest, BorderTypes::Transparent, [3095272607, 4168252416, 2123465582, 1175304192], 400),
+        (InterpolationFlags::Linear, BorderTypes::Constant, [3963019254, 1571137141, 310525564, 2674458040], 0),
+        (InterpolationFlags::Linear, BorderTypes::Replicate, [1541031017, 2520411392, 726577497, 3505899744], 0),
+        (InterpolationFlags::Linear, BorderTypes::Reflect, [2383568570, 2159755616, 4212786815, 1477857312], 0),
+        (InterpolationFlags::Linear, BorderTypes::Wrap, [2353001243, 940686144, 4008708734, 2463857504], 0),
+        (InterpolationFlags::Linear, BorderTypes::Reflect101, [2396733009, 2703024768, 4120242506, 657564448], 0),
+        (InterpolationFlags::Linear, BorderTypes::Transparent, [3264530015, 3540387008, 3475415985, 429770656], 0),
+    ];
+    let (bv, bvf) = (
+        Scalar::new(9u8, 8, 7, 6),
+        Scalar::new(9.0f32, 8.0, 7.0, 6.0),
+    );
+    let sources = [1, 3].map(|cn| pattern_u8(130, 100, cn));
+    let mut wrong = Vec::new();
+    for (interp, border, expected, differing) in cases {
+        let mut sums = Vec::new();
+        for src in &sources {
+            let rel = remap_relative((&mx, &my), |maps, flags| {
+                remap_with(src, maps, interp, flags, border, bv)
+            });
+            sums.push(weighted_checksum(&rel));
+            let abs = remap(src, &ax, &ay, interp, border, bv).unwrap().data;
+            let n = rel.iter().zip(&abs).filter(|(r, a)| r != a).count();
+            assert_eq!(n, differing * src.channels, "{interp:?} {border:?}");
+            let srcf = to_f32(src);
+            let rel = remap_relative((&mx, &my), |maps, flags| {
+                remap_with(&srcf, maps, interp, flags, border, bvf)
+            });
+            let scaled: Vec<i64> = rel.iter().map(|v| (v * 1024.0) as i64).collect();
+            sums.push(signed_checksum(&scaled));
+        }
+        if sums != expected {
+            wrong.push(format!(
+                "{interp:?} {border:?}: {sums:?} vs OpenCV {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Relative far, NaN and infinite values: the map value is saturated to 16 bits, then the dst
+/// position is added without saturating, so 40000 in column 5 reads column 32767 + 5.
+#[test]
+fn remap_relative_saturates_before_adding_the_position_like_opencv() {
+    let src = Matrix::from_vec(4, 5, 1, (10u8..30).collect());
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    #[rustfmt::skip]
+    let far = [nan, inf, -inf, 1e10, -1e10, 40000.0, -40000.0, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5, 2.25, 0.75, 1e30];
+    let far = Matrix::from_vec(2, 16, 1, far.repeat(2));
+    let zeros = Matrix::<f32>::new(2, 16, 1);
+    // imgproc_geom.py: "remap", u8_{nearest,linear}_far16_{x,y}_{wrap,reflect101}_relative
+    #[rustfmt::skip]
+    let cases: [(InterpolationFlags, char, BorderTypes, [u8; 32]); 8] = [
+        (InterpolationFlags::Nearest, 'x', BorderTypes::Wrap, [12, 13, 14, 10, 11, 12, 13, 12, 10, 11, 14, 11, 10, 10, 10, 12, 17, 18, 19, 15, 16, 17, 18, 17, 15, 16, 19, 16, 15, 15, 15, 17]),
+        (InterpolationFlags::Nearest, 'y', BorderTypes::Wrap, [10, 11, 12, 13, 14, 25, 11, 12, 23, 24, 10, 11, 22, 23, 19, 10, 15, 16, 17, 18, 19, 10, 16, 17, 28, 29, 15, 16, 27, 28, 24, 15]),
+        (InterpolationFlags::Nearest, 'x', BorderTypes::Reflect101, [10, 11, 12, 13, 14, 14, 12, 11, 12, 13, 12, 13, 12, 11, 11, 11, 15, 16, 17, 18, 19, 19, 17, 16, 17, 18, 17, 18, 17, 16, 16, 16]),
+        (InterpolationFlags::Nearest, 'y', BorderTypes::Reflect101, [20, 21, 22, 23, 24, 18, 22, 11, 20, 21, 22, 13, 24, 23, 17, 21, 15, 16, 17, 18, 19, 23, 17, 16, 25, 26, 17, 18, 19, 28, 22, 16]),
+        (InterpolationFlags::Linear, 'x', BorderTypes::Wrap, [12, 13, 14, 10, 11, 12, 13, 13, 12, 12, 14, 11, 11, 10, 11, 12, 17, 18, 19, 15, 16, 17, 18, 18, 17, 17, 19, 16, 16, 15, 16, 17]),
+        (InterpolationFlags::Linear, 'y', BorderTypes::Wrap, [10, 11, 12, 13, 14, 25, 11, 15, 21, 27, 18, 19, 25, 24, 18, 10, 15, 16, 17, 18, 19, 10, 16, 20, 26, 22, 13, 14, 20, 24, 23, 15]),
+        (InterpolationFlags::Linear, 'x', BorderTypes::Reflect101, [10, 11, 12, 13, 14, 14, 12, 11, 12, 14, 13, 13, 13, 11, 11, 11, 15, 16, 17, 18, 19, 19, 17, 16, 17, 19, 18, 18, 18, 16, 16, 16]),
+        (InterpolationFlags::Linear, 'y', BorderTypes::Reflect101, [20, 21, 22, 23, 24, 18, 22, 14, 18, 24, 25, 16, 22, 24, 16, 21, 15, 16, 17, 18, 19, 23, 17, 19, 23, 24, 20, 16, 17, 27, 21, 16]),
+    ];
+    let mut wrong = Vec::new();
+    for (interp, axis, border, expected) in cases {
+        let maps = if axis == 'x' {
+            (&far, &zeros)
+        } else {
+            (&zeros, &far)
+        };
+        let dst = remap_relative(maps, |maps, flags| {
+            remap_with(&src, maps, interp, flags, border, Scalar::all(99))
+        });
+        if dst != expected {
+            wrong.push(format!(
+                "{interp:?} {axis} {border:?}: {dst:?} vs OpenCV {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// More INTER_LINEAR warps: a sub-pixel shift, a perspective with replicate, a smaller dsize,
@@ -3255,6 +3426,42 @@ fn warp_perspective_equals_opencv_with_fill_outliers() {
     for (interp, border, expected) in cases {
         let dst = warp_perspective(&src, &persp, sz, interp, border, Scalar::all(9)).unwrap();
         assert_eq!(dst.data, expected.to_vec(), "{interp:?} {border:?}");
+    }
+}
+
+/// OpenCV's warpPerspective ignores `WARP_RELATIVE_MAP`: same pixels as without the flag, with and
+/// without `WARP_INVERSE_MAP`.
+#[test]
+fn warp_perspective_with_ignores_relative_map_like_opencv() {
+    let relative = WarpFlags::default().with_relative_map(true);
+    assert!(relative.relative_map() && !relative.inverse_map());
+    assert!(!WarpFlags::default().relative_map());
+    let inverse = relative.with_inverse_map(true);
+    let src = pattern_u8(8, 8, 1);
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let sz = Size2i::new(8, 8);
+    let (lin, near) = (InterpolationFlags::Linear, InterpolationFlags::Nearest);
+    let (c, t) = (BorderTypes::Constant, BorderTypes::Transparent);
+    // imgproc_geom.py: "warp_perspective",
+    // u8_persp_{linear,nearest}{,_inverse_map}_relative_map_{constant,transparent_dst_zeros}; the
+    // values without WARP_INVERSE_MAP are those measured with WARP_FILL_OUTLIERS
+    #[rustfmt::skip]
+    let cases: [(InterpolationFlags, WarpFlags, BorderTypes, &[u8]); 6] = [
+        (lin, relative, c, &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_CONSTANT),
+        (near, relative, c, &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_CONSTANT),
+        (lin, relative, t, &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS),
+        (near, relative, t, &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS),
+        (lin, inverse, c, &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_INVERSE_MAP),
+        (near, inverse, c, &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_INVERSE_MAP_RELATIVE_MAP_CONSTANT),
+    ];
+    for (interp, flags, border, expected) in cases {
+        let bv = Scalar::all(9);
+        let dst = warp_perspective_with(&src, &persp, sz, interp, flags, border, bv).unwrap();
+        assert_eq!(
+            dst.data,
+            expected.to_vec(),
+            "{interp:?} {flags:?} {border:?}"
+        );
     }
 }
 
@@ -7470,6 +7677,12 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_REMAP_U8_NEAREST_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 163, 132, 70, 39, 0, 0, 3, 228, 166, 135, 73, 42, 0, 0, 9, 234, 172, 141, 79, 48, 0, 0, 12, 237, 175, 144, 82, 51, 0, 0, 18, 243, 181, 150, 88, 57, 0, 0, 21, 246, 184, 153, 91, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
+    pub const OCV_REMAP_U8_LINEAR_HALF_REPLICATE_RELATIVE: [u8; 120] = [0, 0, 231, 148, 72, 17, 179, 106, 24, 8, 16, 8, 0, 231, 148, 72, 9, 179, 106, 36, 8, 16, 55, 11, 231, 161, 72, 9, 179, 106, 36, 8, 140, 70, 11, 19, 161, 2, 9, 195, 106, 36, 8, 140, 70, 11, 19, 26, 21, 9, 195, 106, 36, 229, 140, 70, 11, 19, 26, 14, 9, 195, 122, 12, 229, 140, 70, 29, 19, 104, 14, 22, 195, 122, 12, 229, 153, 70, 29, 174, 104, 29, 22, 29, 21, 12, 229, 153, 70, 29, 184, 104, 29, 22, 29, 60, 21, 229, 153, 70, 134, 184, 104, 29, 29, 29, 60, 25, 229, 153, 21, 134, 184, 104, 29, 29, 138, 60, 29, 29];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_NEAREST_HALF_REPLICATE_RELATIVE: [u8; 120] = [0, 0, 231, 163, 70, 17, 194, 107, 8, 8, 14, 8, 0, 231, 132, 73, 9, 163, 104, 51, 8, 17, 70, 11, 231, 175, 70, 9, 194, 107, 20, 8, 138, 54, 11, 20, 147, 3, 9, 178, 104, 51, 8, 141, 85, 11, 17, 26, 21, 9, 212, 107, 20, 243, 138, 54, 11, 20, 26, 14, 9, 178, 122, 12, 215, 141, 85, 29, 17, 119, 14, 23, 212, 122, 12, 243, 153, 54, 29, 175, 88, 29, 20, 29, 21, 12, 215, 153, 85, 29, 184, 119, 29, 23, 29, 60, 21, 243, 153, 54, 21, 184, 88, 29, 29, 29, 60, 26, 215, 153, 21, 246, 184, 119, 29, 29, 153, 60, 29, 29];
+    #[rustfmt::skip]
+    pub const OCV_REMAP_U8_NEAREST_HALF_REPLICATE_RELATIVE_AS_ABSOLUTE: [u8; 120] = [0, 0, 231, 132, 70, 17, 194, 107, 8, 8, 14, 8, 0, 231, 132, 70, 9, 194, 107, 20, 8, 14, 70, 11, 231, 144, 70, 9, 194, 107, 20, 8, 138, 85, 11, 20, 144, 0, 9, 212, 107, 20, 8, 138, 85, 11, 20, 26, 21, 9, 212, 107, 20, 212, 138, 85, 11, 20, 26, 14, 9, 212, 122, 12, 212, 138, 85, 29, 20, 88, 14, 20, 212, 122, 12, 212, 153, 85, 29, 175, 88, 29, 20, 29, 21, 12, 212, 153, 85, 29, 184, 88, 29, 20, 29, 60, 21, 212, 153, 85, 21, 184, 88, 29, 29, 29, 60, 26, 212, 153, 21, 21, 184, 88, 29, 29, 153, 60, 29, 29];
+    #[rustfmt::skip]
     pub const OCV_RESIZE_F32C4_DIV7_6X10_TO_5X3_IS_AREA: [f32; 60] = [16.285713, 5.0, 12.0, 19.0, 25.714285, 32.714287, 3.142857, 10.142858, 16.857143, 23.857143, 30.857143, 19.571428, 8.0, 15.0, 22.0, 29.0, 17.428572, 6.142857, 13.142858, 20.142857, 17.142857, 5.8571424, 12.857142, 19.857143, 26.571428, 33.571426, 4.0, 11.0, 17.714287, 24.714285, 31.714285, 11.285714, 8.857142, 15.857143, 22.857143, 29.857143, 18.285713, 7.0, 14.0, 21.0, 18.0, 6.714286, 13.714286, 20.714285, 27.428572, 25.285713, 4.8571424, 11.857142, 18.571428, 25.571428, 32.571426, 3.0, 9.714286, 16.714287, 23.714285, 30.714285, 19.142857, 7.8571424, 14.857143, 21.857143];
     #[rustfmt::skip]
     pub const OCV_RESIZE_F32_5X5_TO_7X7_LINEAR: [f32; 49] = [0.0, 128.57144, 216.14287, 194.0, 171.85715, 149.7143, 132.0, 1.7142859, 130.28574, 217.85715, 195.7143, 173.57144, 151.42857, 133.7143, 3.8571427, 132.42859, 220.0, 197.85715, 175.7143, 153.57144, 135.85715, 6.0, 134.57143, 222.14285, 200.0, 177.85715, 155.7143, 138.0, 8.142857, 136.7143, 224.28572, 202.14285, 180.0, 157.85715, 140.14285, 10.285714, 138.85715, 226.42857, 204.2857, 182.14285, 160.0, 142.28572, 12.0, 140.57143, 228.14285, 206.0, 183.85715, 161.71428, 144.0];
@@ -7589,6 +7802,8 @@ mod ocv {
     pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_CONSTANT: [u8; 64] = [0, 225, 194, 9, 9, 9, 9, 9, 3, 228, 197, 166, 135, 104, 42, 9, 6, 231, 200, 169, 138, 107, 45, 9, 9, 234, 203, 172, 141, 110, 48, 9, 12, 237, 206, 175, 144, 113, 85, 9, 18, 243, 212, 181, 150, 119, 88, 9, 21, 246, 215, 184, 153, 122, 91, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 225, 194, 0, 0, 0, 0, 0, 3, 228, 197, 166, 135, 104, 42, 0, 6, 231, 200, 169, 138, 107, 45, 0, 9, 234, 203, 172, 141, 110, 48, 0, 12, 237, 206, 175, 144, 113, 85, 0, 18, 243, 212, 181, 150, 119, 88, 0, 21, 246, 215, 184, 153, 122, 91, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_INVERSE_MAP_RELATIVE_MAP_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 104, 73, 3, 228, 197, 166, 135, 104, 104, 73, 6, 231, 200, 169, 138, 107, 76, 76, 9, 234, 203, 172, 141, 110, 79, 79, 12, 237, 206, 175, 144, 113, 82, 82, 15, 240, 206, 175, 144, 113, 82, 82, 15, 240, 209, 178, 147, 116, 85, 85, 18, 243, 212, 181, 150, 119, 88, 57];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_LINEAR_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
