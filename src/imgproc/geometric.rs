@@ -915,7 +915,7 @@ impl WarpFlags {
 ///
 /// * `src` - Source image.
 /// * `m` - 3x3 perspective transformation matrix (`f64`).
-/// * `dsize` - Size of the destination image.
+/// * `dsize` - Size of the destination image; the size of `src` if a side is zero or negative.
 /// * `flags` - Interpolation method to use (e.g., `InterpolationFlags::Linear`).
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 ///   [`BorderTypes::Transparent`] leaves the pixels whose source point is outside the image
@@ -982,16 +982,18 @@ where
 /// (`saturate_cast<int>(x * 32 / W)`, a point with `W = 0` maps to (0, 0)) and blends like
 /// [`remap`]: `u8` with 15-bit fixed-point weights, `u16` and `i16` in `f32` rounded half to
 /// even, `f32` in `f32` and `f64` in `f64`, unrounded. `Nearest` computes `x * (1 / W)` in `f64`
-/// and rounds it half to even, as OpenCV; unlike OpenCV, a point with `|W| <= 1e-10` is out of
-/// the image (OpenCV maps `W = 0` to (0, 0), #293).
+/// and rounds it half to even, as OpenCV; here too a point with `W = 0` maps to (0, 0), and any
+/// other `W` is divided by, however small.
 ///
 /// [`BorderTypes::Transparent`] leaves a dst pixel untouched when its source point is outside
 /// the image (for `Linear`, outside `[0, w-1] x [0, h-1]`; a point on the last row or column is
 /// blended from the pixels it has, as in [`remap`]). Since the output is a new matrix, an
 /// untouched pixel is `T::default()` (0), whatever `border_value` is.
 ///
-/// A `dsize` with a zero side gives an empty output of that size (OpenCV would take the
-/// source size instead).
+/// A `dsize` with a zero or a negative side is empty, and the output then takes the size of
+/// `src`, as in OpenCV
+/// ([L3388](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388),
+/// [`Size_::empty`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/include/opencv2/core/types.hpp#L1717-L1721)).
 ///
 /// [`WarpFlags`] supports `WARP_INVERSE_MAP` only: `WARP_FILL_OUTLIERS` and
 /// `WARP_RELATIVE_MAP` are not supported (#293).
@@ -1000,8 +1002,8 @@ where
 ///
 /// Returns [`PureCvError::InvalidDimensions`] if `m` is not a 3x3 single-channel matrix, and
 /// [`PureCvError::InvalidInput`] if:
-/// * `src` is empty, or a side of it is `32767` or more (OpenCV's `SHRT_MAX` limit);
-/// * `dsize` has a negative side;
+/// * `src` is empty, a side of it is `32767` or more (OpenCV's `SHRT_MAX` limit), or its data is
+///   shorter than `rows * cols * channels`;
 /// * `T` is `u32`, `i64` or `u64` (no OpenCV depth);
 /// * `interpolation` is `Linear` and `T` is `i8` or `i32` (OpenCV has no such kernel);
 /// * `interpolation` is a mode `warp_perspective_with` does not support.
@@ -1052,14 +1054,21 @@ where
         ));
     }
     check_short_side("warp_perspective", "the source", src.cols, src.rows)?;
-    if dsize.width < 0 || dsize.height < 0 {
-        return Err(PureCvError::InvalidInput(format!(
-            "warp_perspective: dsize must not be negative (got {}x{})",
-            dsize.width, dsize.height
-        )));
+    // Both sides are below SHRT_MAX here, so only the channel count can overflow.
+    if src.data.len() < (src.rows * src.cols).saturating_mul(src.channels) {
+        return Err(PureCvError::InvalidInput(
+            "warp_perspective: the source data is shorter than rows * cols * channels".to_string(),
+        ));
     }
 
-    let (width, height, cn) = (dsize.width as usize, dsize.height as usize, src.channels);
+    // `dsize.empty() ? src.size() : dsize`
+    // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3388
+    let (width, height) = if dsize.width <= 0 || dsize.height <= 0 {
+        (src.cols, src.rows)
+    } else {
+        (dsize.width as usize, dsize.height as usize)
+    };
+    let cn = src.channels;
     let mut dst = Matrix::<T>::new(height, width, cn);
     let row_len = width * cn;
     if row_len == 0 || height == 0 {
@@ -1103,10 +1112,8 @@ where
 /// The source pixels of dst row `y` for `Nearest`, as `WarpPerspectiveInvoker`
 /// ([`imgwarp.cpp` L3220-L3245](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3220-L3245)):
 /// the coordinates stay in `f64` until they are rounded, with the blocks of [`warp_row_points`],
-/// `W = 1 / W` and `saturate_cast<short>(saturate_cast<int>((X0 + M0 * x1) * W))`.
-///
-/// A point with `|W| <= 1e-10` is (-1, -1), out of the image; OpenCV maps `W = 0` to (0, 0) and
-/// divides by any other `W` (#293).
+/// `W = W ? 1 / W : 0` and `saturate_cast<short>(saturate_cast<int>((X0 + M0 * x1) * W))`, so a
+/// point with `W = 0` maps to (0, 0).
 fn nearest_warp_points(m: &[f64; 9], y: usize, width: usize, bw0: usize) -> Vec<(i32, i32)> {
     let yf = y as f64;
     let mut out = Vec::with_capacity(width);
@@ -1118,10 +1125,7 @@ fn nearest_warp_points(m: &[f64; 9], y: usize, width: usize, bw0: usize) -> Vec<
         out.extend((0..bw0.min(width - xb)).map(|x1| {
             let x1f = x1 as f64;
             let w = w0 + m[6] * x1f;
-            if w.abs() <= 1e-10 {
-                return (-1, -1);
-            }
-            let w = 1.0 / w;
+            let w = if w != 0.0 { 1.0 / w } else { 0.0 };
             (
                 saturate_short(cv_round_f64_clamped((x0 + m[0] * x1f) * w)),
                 saturate_short(cv_round_f64_clamped((y0 + m[3] * x1f) * w)),

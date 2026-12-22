@@ -254,6 +254,23 @@ def main() -> None:
     wide_out = cv2.warpPerspective(ramp, wide, (190, 20), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=255)
     assert (wide_out[2:] == 255).all()  # y / W = 10 * y: only the first two rows are inside
     wp["u8_wide_nearest_constant_rows_0_1"] = tolist(wide_out[:2])
+    # nearest with W = 0: `W ? 1./W : 0`, so the point maps to (0, 0). Column 0 (persp_inv_w0) of an
+    # 8-column dst, and column 3 of a 20-column dst (wide enough for the 16-column SIMD loop) where W
+    # is negative on one side. With border value 9 or BORDER_REFLECT_101, (0, 0) and a point
+    # outside the image give different pixels.
+    w0_col3 = np.array([[1, 0, 0], [0, 1, 0], [1, 0, -3]], np.float64)
+    img5x20 = pattern_u8(5, 20)[::-1, ::-1].copy()
+    for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("reflect101", cv2.BORDER_REFLECT_101)):
+        wp[f"u8_w0_nearest_{border_name}"] = tolist(cv2.warpPerspective(img8, persp_inv_w0, (8, 8), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=border, borderValue=9))
+        wp[f"u8_5x20_w0_col3_nearest_{border_name}"] = tolist(cv2.warpPerspective(img5x20, w0_col3, (20, 5), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=border, borderValue=9))
+    # nearest with a tiny W: only W == 0 is special, any other W is divided by, so w * I is the identity
+    for w_name, w in (("1e-11", 1e-11), ("-1e-11", -1e-11), ("1e-300", 1e-300)):
+        wp[f"u8_5x5_w_{w_name}_nearest_constant"] = tolist(cv2.warpPerspective(img5_rot, np.eye(3) * w, (5, 5), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # dsize.empty() is `width <= 0 || height <= 0`: dst takes the size of the source (7 x 6 here)
+    img6x7 = pattern_u8(6, 7)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        for w, h in ((7, 6), (0, 0), (0, 5), (5, 0), (-1, 5), (5, -1), (-3, -3)):
+            wp[f"u8_6x7_persp_{interp_name}_dsize_{w}x{h}"] = tolist(cv2.warpPerspective(img6x7, persp, (w, h), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

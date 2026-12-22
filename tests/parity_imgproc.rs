@@ -2784,9 +2784,7 @@ fn warp_perspective_singular_m_maps_to_origin() {
 /// `warp_perspective` of the 5x5 pattern rotated by 180 degrees (so that `src(0, 0)`, 144, is
 /// neither 0 nor the border value) with `M = s * I`, a constant border and border value 9.
 fn warp_scaled_identity_5x5(s: f64, interpolation: InterpolationFlags) -> Vec<u8> {
-    let mut data = pattern_u8(5, 5, 1).data;
-    data.reverse();
-    let src = Matrix::from_vec(5, 5, 1, data);
+    let src = pattern_u8_rot180(5, 5);
     let m = m3([s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s]);
     warp_perspective(
         &src,
@@ -2807,7 +2805,7 @@ fn warp_scaled_identity_5x5(s: f64, interpolation: InterpolationFlags) -> Vec<u8
 ///   NaN, so every pixel takes the border value, for linear and nearest;
 /// * `s = 1e-200`: the determinant underflows to 0, the inverse is all zeros
 ///   (`scaled_identity_1e-200_invert_lu`) and every point maps to (0, 0), as for a singular M;
-///   linear takes `src(0, 0)` everywhere. Nearest is the ignored test below (#293).
+///   linear takes `src(0, 0)` everywhere. Nearest is the test below.
 #[test]
 fn warp_perspective_extreme_scaled_identity_matches_opencv() {
     let (lin, nn) = (InterpolationFlags::Linear, InterpolationFlags::Nearest);
@@ -2830,17 +2828,153 @@ fn warp_perspective_extreme_scaled_identity_matches_opencv() {
     );
 }
 
-/// Nearest with `M = 1e-200 * I`: the inverse is all zeros, so `W = 0` everywhere. OpenCV
-/// maps such points to (0, 0) and takes `src(0, 0)` (144); purecv's nearest path treats
-/// `|W| <= 1e-10` as outside the image and gives the border value (9).
+/// Nearest with `M = 1e-200 * I`: the inverse is all zeros, so `W = 0` everywhere and every
+/// point maps to (0, 0): `src(0, 0)` (144), not the border value (9).
 #[test]
-#[ignore = "diverges from OpenCV 4.10.0, see #293"]
 fn warp_perspective_nearest_tiny_scaled_identity_maps_to_origin() {
     // imgproc_geom.py: "warp_perspective", u8_5x5_scaled_identity_1e-200_nearest_constant
     assert_eq!(
         warp_scaled_identity_5x5(1e-200, InterpolationFlags::Nearest),
         OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_NEAREST_CONSTANT
     );
+}
+
+/// The pattern rotated by 180 degrees, so that `src(0, 0)` is neither 0 nor the border value.
+fn pattern_u8_rot180(rows: usize, cols: usize) -> Matrix<u8> {
+    let mut data = pattern_u8(rows, cols, 1).data;
+    data.reverse();
+    Matrix::from_vec(rows, cols, 1, data)
+}
+
+/// Name, source, dst -> src matrix, border and expected dst of a warp with `W = 0` points.
+type W0Case<'a> = (
+    &'a str,
+    &'a Matrix<u8>,
+    &'a Matrix<f64>,
+    BorderTypes,
+    &'a [u8],
+);
+
+/// Nearest maps a point with `W = 0` to (0, 0) (`W = W ? 1./W : 0`), also inside the image and
+/// next to columns with a negative W. Border value 9 and `Reflect101` tell (0, 0) apart from a
+/// point outside the image.
+#[test]
+fn warp_perspective_nearest_w0_maps_to_origin() {
+    let nn = InterpolationFlags::Nearest;
+    let inv = WarpFlags::default().with_inverse_map(true);
+    let bv = Scalar::all(9u8);
+    // W = 0.5 * x: 0 on column 0
+    let col0 = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0]);
+    // W = x - 3: 0 on column 3
+    let col3 = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -3.0]);
+    let src8 = pattern_u8(8, 8, 1);
+    let src20 = pattern_u8_rot180(5, 20);
+    // imgproc_geom.py: "warp_perspective", u8_w0_nearest_{constant,reflect101},
+    // u8_5x20_w0_col3_nearest_{constant,reflect101}
+    let cases: [W0Case; 4] = [
+        (
+            "column 0 constant",
+            &src8,
+            &col0,
+            BorderTypes::Constant,
+            &OCV_WARP_PERSPECTIVE_U8_W0_NEAREST_CONSTANT,
+        ),
+        (
+            "column 0 reflect101",
+            &src8,
+            &col0,
+            BorderTypes::Reflect101,
+            &OCV_WARP_PERSPECTIVE_U8_W0_NEAREST_REFLECT101,
+        ),
+        (
+            "column 3 constant",
+            &src20,
+            &col3,
+            BorderTypes::Constant,
+            &OCV_WARP_PERSPECTIVE_U8_5X20_W0_COL3_NEAREST_CONSTANT,
+        ),
+        (
+            "column 3 reflect101",
+            &src20,
+            &col3,
+            BorderTypes::Reflect101,
+            &OCV_WARP_PERSPECTIVE_U8_5X20_W0_COL3_NEAREST_REFLECT101,
+        ),
+    ];
+    for (what, src, m, border, expected) in cases {
+        let sz = Size2i::new(src.cols as i32, src.rows as i32);
+        let dst = warp_perspective_with(src, m, sz, nn, inv, border, bv).unwrap();
+        assert_eq!(dst.data, expected.to_vec(), "{what}");
+    }
+}
+
+/// Only `W = 0` is special: nearest divides by any other W, however small, so `w * I` is the
+/// identity.
+#[test]
+fn warp_perspective_nearest_divides_by_tiny_w() {
+    let src = pattern_u8_rot180(5, 5);
+    let inv = WarpFlags::default().with_inverse_map(true);
+    // imgproc_geom.py: "warp_perspective", u8_5x5_w_{1e-11,-1e-11,1e-300}_nearest_constant
+    let cases = [
+        (1e-11, OCV_WARP_PERSPECTIVE_U8_5X5_W_1E_M11_NEAREST_CONSTANT),
+        (
+            -1e-11,
+            OCV_WARP_PERSPECTIVE_U8_5X5_W_M1E_M11_NEAREST_CONSTANT,
+        ),
+        (
+            1e-300,
+            OCV_WARP_PERSPECTIVE_U8_5X5_W_1E_M300_NEAREST_CONSTANT,
+        ),
+    ];
+    for (w, expected) in cases {
+        let m = m3([w, 0.0, 0.0, 0.0, w, 0.0, 0.0, 0.0, w]);
+        let dst = warp_perspective_with(
+            &src,
+            &m,
+            Size2i::new(5, 5),
+            InterpolationFlags::Nearest,
+            inv,
+            BorderTypes::Constant,
+            Scalar::all(9),
+        )
+        .unwrap();
+        assert_eq!(dst.data, expected.to_vec(), "W = {w:e}");
+    }
+}
+
+/// A `dsize` with a zero or a negative side is empty (`Size::empty()`), and dst takes the size
+/// of the source.
+#[test]
+fn warp_perspective_empty_dsize_takes_the_source_size() {
+    let src = pattern_u8(6, 7, 1);
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    // imgproc_geom.py: "warp_perspective", u8_6x7_persp_{linear,nearest}_dsize_{w}x{h}; the script
+    // gives the same 6x7 output for the six sizes
+    let cases: [(InterpolationFlags, &[u8]); 2] = [
+        (
+            InterpolationFlags::Linear,
+            &OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_LINEAR_EMPTY_DSIZE,
+        ),
+        (
+            InterpolationFlags::Nearest,
+            &OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_NEAREST_EMPTY_DSIZE,
+        ),
+    ];
+    for (interp, expected) in cases {
+        for (w, h) in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, -1), (-3, -3)] {
+            let dst = warp_perspective(
+                &src,
+                &persp,
+                Size2i::new(w, h),
+                interp,
+                BorderTypes::Constant,
+                Scalar::all(9),
+            )
+            .unwrap_or_else(|e| panic!("{interp:?} {w}x{h}: {e}"));
+            assert_eq!((dst.rows, dst.cols), (6, 7), "{interp:?} {w}x{h}");
+            assert_eq!(dst.data, expected.to_vec(), "{interp:?} {w}x{h}");
+        }
+    }
 }
 
 /// `WARP_INVERSE_MAP`: M is the dst -> src map and is not inverted. `WarpFlags` is
@@ -7192,6 +7326,20 @@ mod ocv {
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_5X5_SCALED_IDENTITY_1E_M200_NEAREST_CONSTANT: [u8; 25] = [144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144];
     #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X20_W0_COL3_NEAREST_CONSTANT: [u8; 100] = [191, 191, 9, 191, 59, 253, 253, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 191, 191, 9, 191, 56, 253, 253, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 9, 9, 9, 191, 53, 250, 250, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 9, 9, 9, 191, 50, 247, 250, 250, 250, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 9, 9, 9, 191, 47, 247, 250, 250, 250, 250, 219, 222, 222, 222, 222, 222, 222, 222, 222, 222];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X20_W0_COL3_NEAREST_REFLECT101: [u8; 100] = [191, 191, 253, 191, 59, 253, 253, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 191, 191, 250, 191, 56, 253, 253, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 188, 188, 247, 191, 53, 250, 250, 253, 253, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 188, 185, 244, 191, 50, 247, 250, 250, 250, 253, 222, 222, 222, 222, 222, 222, 222, 222, 222, 222, 188, 185, 241, 191, 47, 247, 250, 250, 250, 250, 219, 222, 222, 222, 222, 222, 222, 222, 222, 222];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_W_1E_M11_NEAREST_CONSTANT: [u8; 25] = [144, 175, 206, 237, 12, 141, 172, 203, 234, 9, 138, 169, 200, 231, 6, 135, 166, 197, 228, 3, 132, 163, 194, 225, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_W_M1E_M11_NEAREST_CONSTANT: [u8; 25] = [144, 175, 206, 237, 12, 141, 172, 203, 234, 9, 138, 169, 200, 231, 6, 135, 166, 197, 228, 3, 132, 163, 194, 225, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_5X5_W_1E_M300_NEAREST_CONSTANT: [u8; 25] = [144, 175, 206, 237, 12, 141, 172, 203, 234, 9, 138, 169, 200, 231, 6, 135, 166, 197, 228, 3, 132, 163, 194, 225, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_LINEAR_EMPTY_DSIZE: [u8; 42] = [74, 129, 101, 75, 53, 35, 15, 87, 218, 186, 155, 122, 88, 33, 69, 224, 193, 161, 128, 94, 38, 51, 231, 200, 168, 135, 100, 44, 27, 237, 206, 174, 140, 106, 51, 12, 97, 78, 57, 39, 25, 13];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_NEAREST_EMPTY_DSIZE: [u8; 42] = [0, 225, 194, 9, 9, 9, 9, 3, 228, 197, 166, 135, 104, 9, 6, 231, 200, 169, 138, 107, 9, 9, 234, 203, 172, 141, 110, 9, 12, 237, 206, 175, 144, 113, 85, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_LINEAR_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_NEAREST_REPLICATE: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
@@ -7227,6 +7375,10 @@ mod ocv {
     pub const OCV_WARP_PERSPECTIVE_U8_SINGULAR_M_REPLICATE: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_W0_LINEAR_CONSTANT: [u8; 64] = [0, 194, 194, 194, 194, 194, 194, 194, 0, 200, 197, 196, 196, 195, 195, 195, 0, 206, 200, 198, 197, 196, 196, 196, 0, 212, 203, 200, 199, 198, 197, 197, 0, 9, 206, 202, 200, 199, 198, 197, 0, 9, 209, 204, 202, 200, 199, 198, 0, 9, 212, 206, 203, 201, 200, 199, 0, 9, 215, 208, 205, 202, 201, 200];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_W0_NEAREST_CONSTANT: [u8; 64] = [0, 194, 194, 194, 194, 194, 194, 194, 0, 200, 197, 197, 194, 194, 194, 194, 0, 206, 200, 197, 197, 197, 197, 197, 0, 212, 203, 200, 200, 197, 197, 197, 0, 9, 206, 203, 200, 200, 197, 197, 0, 9, 209, 203, 200, 200, 200, 197, 0, 9, 212, 206, 203, 200, 200, 200, 0, 9, 215, 209, 206, 203, 200, 200];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_W0_NEAREST_REFLECT101: [u8; 64] = [0, 194, 194, 194, 194, 194, 194, 194, 0, 200, 197, 197, 194, 194, 194, 194, 0, 206, 200, 197, 197, 197, 197, 197, 0, 212, 203, 200, 200, 197, 197, 197, 0, 212, 206, 203, 200, 200, 197, 197, 0, 206, 209, 203, 200, 200, 200, 197, 0, 200, 212, 206, 203, 200, 200, 200, 0, 194, 215, 209, 206, 203, 200, 200];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_ZOOM_LINEAR_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 143, 200, 161, 122, 84, 45, 0, 0, 146, 204, 165, 126, 87, 49, 0, 0, 150, 207, 169, 130, 91, 52, 0, 0, 154, 211, 172, 134, 95, 56, 0, 0, 158, 215, 176, 137, 99, 60, 0, 0, 161, 219, 180, 141, 102, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]

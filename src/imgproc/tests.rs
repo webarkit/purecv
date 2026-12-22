@@ -1813,12 +1813,13 @@ mod imgproc_tests {
         assert_eq!(res.data, vec![0.0, 10.0, 0.0, 30.0]);
     }
 
+    /// A `dsize` with a zero or a negative side means the source size.
     #[test]
-    fn test_warp_perspective_zero_and_negative_dsize() {
-        let src = Matrix::from_vec(2, 2, 1, vec![10u8, 20, 30, 40]);
+    fn test_warp_perspective_empty_dsize_is_source_size() {
+        let src = Matrix::from_vec(2, 3, 1, vec![10u8, 20, 30, 40, 50, 60]);
         let m = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
-            for (w, h) in [(0, 3), (3, 0), (0, 0)] {
+            for (w, h) in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, i32::MIN)] {
                 let dst = warp_perspective(
                     &src,
                     &m,
@@ -1828,18 +1829,29 @@ mod imgproc_tests {
                     Scalar::all(0u8),
                 )
                 .unwrap();
-                assert_eq!((dst.cols, dst.rows), (w as usize, h as usize));
-                assert!(dst.data.is_empty());
+                assert_eq!((dst.rows, dst.cols), (2, 3), "{interp:?} {w}x{h}");
+                assert_eq!(dst.data, src.data, "{interp:?} {w}x{h}");
             }
-            let neg = warp_perspective(
+        }
+    }
+
+    /// A source whose data is shorter than its size is an error, not a panic, also where only
+    /// `src(0, 0)` is read (a zero `m`, so `W = 0`).
+    #[test]
+    fn test_warp_perspective_short_source_data() {
+        let mut src = Matrix::<u8>::new(3, 3, 1);
+        src.data.clear();
+        let m = Matrix::<f64>::new(3, 3, 1);
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            let dst = warp_perspective(
                 &src,
                 &m,
-                Size2i::new(-1, 2),
+                Size2i::new(0, 0),
                 interp,
                 BorderTypes::Constant,
                 Scalar::all(0u8),
             );
-            assert!(matches!(neg, Err(PureCvError::InvalidInput(_))));
+            assert!(matches!(dst, Err(PureCvError::InvalidInput(_))));
         }
     }
 
