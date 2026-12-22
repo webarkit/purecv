@@ -33,6 +33,14 @@ def attempt(fn):
         return f"cv2.error: {e.code} {e.err}".strip()
 
 
+def attempt_line(fn):
+    """`attempt`, with the source line that raises the error."""
+    try:
+        return tolist(fn())
+    except cv2.error as e:  # noqa: PERF203
+        return f"cv2.error: {e.code} {e.err} (L{e.line})"
+
+
 def pattern_u8(rows, cols, channels=1):
     """Deterministic test image: ((7*y + 13*x + 29*c) * 37) % 256."""
     y, x, c = np.meshgrid(np.arange(rows), np.arange(cols), np.arange(channels), indexing="ij")
@@ -186,6 +194,54 @@ def main() -> None:
     for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("replicate", cv2.BORDER_REPLICATE), ("wrap", cv2.BORDER_WRAP)):
         rm[f"u8_nearest_far_x_{border_name}"] = tolist(cv2.remap(distinct, far_map, ones, cv2.INTER_NEAREST, borderMode=border, borderValue=99))
         rm[f"u8_nearest_far_y_{border_name}"] = tolist(cv2.remap(distinct, ones, far_map, cv2.INTER_NEAREST, borderMode=border, borderValue=99))
+    # CV_32FC2 map without a second map. Linear: the far map has 16 columns, so every value goes
+    # through OpenCV's 8-lane loop; as a column (one point per row) every value takes the scalar
+    # tail, and both give the same pixels. Nearest converts the map with convertTo(CV_16S), which
+    # sees the continuous column as one row: there the column only checks the other map shape.
+    rm["u8_nearest_half_constant_map_32fc2"] = tolist(cv2.remap(img8, np.dstack([mapx_half, mapy_half]), None, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    rm["u8_linear_half_constant_map_32fc2"] = tolist(cv2.remap(img8, np.dstack([mapx_half, mapy_half]), None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    rm["f32_linear_frac_constant_map_32fc2"] = tolist(cv2.remap(img32, np.dstack([mapx_frac, mapy_frac]), None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    far16 = np.array([far + [2.25, 0.75, 1e30]], np.float32)
+    ones16 = np.ones_like(far16)
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        for border_name, border in (("constant", cv2.BORDER_CONSTANT), ("replicate", cv2.BORDER_REPLICATE), ("wrap", cv2.BORDER_WRAP)):
+            for axis, (mx, my) in (("x", (far16, ones16)), ("y", (ones16, far16))):
+                fc2 = np.dstack([mx, my])
+                out = cv2.remap(distinct, fc2, None, interp, borderMode=border, borderValue=99)
+                rm[f"u8_{interp_name}_far16_{axis}_{border_name}_map_32fc2"] = tolist(out)
+                column = cv2.remap(distinct, fc2.reshape(16, 1, 2), None, interp, borderMode=border, borderValue=99)
+                assert (column.ravel() == out.ravel()).all()
+    # a CV_32FC2 map gives the pixels of the two planar maps for every depth, border and channel
+    # count: random and half-pixel maps, then every pair of far, NaN and infinite coordinates as
+    # 16 rows of 16 points and as one column (the scalar tails of both planar loops)
+    rng = np.random.default_rng(293)
+    rx, ry = (rng.uniform(-6, 14, (20, 23)).astype(np.float32) for _ in range(2))
+    ties = rng.integers(-12, 28, (2, 20, 23)).astype(np.float32) / 2
+    far_x, far_y = np.meshgrid(far16[0], far16[0])
+    differing = 0
+    for mx, my in ((rx, ry), (ties[0], ties[1]), (far_x, far_y), (far_x.reshape(256, 1), far_y.reshape(256, 1))):
+        for cn in (1, 3):
+            for depth in (np.uint8, np.uint16, np.int16, np.float32, np.float64):
+                src = pattern_u8(8, 9, cn).astype(depth)
+                for interp in (cv2.INTER_NEAREST, cv2.INTER_LINEAR):
+                    for border in (cv2.BORDER_CONSTANT, cv2.BORDER_REPLICATE, cv2.BORDER_REFLECT, cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101, cv2.BORDER_TRANSPARENT):
+                        outs = []
+                        for maps in ((mx, my), (np.dstack([mx, my]), None)):
+                            dst0 = np.full((*mx.shape, cn)[: src.ndim], 77, depth)
+                            outs.append(cv2.remap(src, *maps, interp, dst=dst0, borderMode=border, borderValue=(9, 8, 7, 6)))
+                        differing += int((outs[0] != outs[1]).sum())
+    rm["map_32fc2_vs_planar_differing_values"] = differing
+    # map formats that remap rejects
+    fc2 = np.dstack([mapx_frac, mapy_frac])
+    rm["map_32fc1_alone"] = attempt_line(lambda: cv2.remap(img8, mapx_frac, None, cv2.INTER_LINEAR))
+    rm["map_32fc3_alone"] = attempt_line(lambda: cv2.remap(img8, np.dstack([mapx_frac, mapy_frac, mapy_frac]), None, cv2.INTER_LINEAR))
+    rm["map_32fc2_and_32fc1"] = attempt_line(lambda: cv2.remap(img8, fc2, mapy_frac, cv2.INTER_LINEAR))
+    rm["map_32fc2_twice"] = attempt_line(lambda: cv2.remap(img8, fc2, fc2, cv2.INTER_LINEAR))
+    rm["map_32fc1_sizes_differ"] = attempt_line(lambda: cv2.remap(img8, mapx_frac, mapy_frac[:7], cv2.INTER_LINEAR))
+    # WARP_INVERSE_MAP and WARP_FILL_OUTLIERS stay in remap's `interpolation`, which is then unknown
+    for flag_name, flag in (("inverse_map", cv2.WARP_INVERSE_MAP), ("fill_outliers", cv2.WARP_FILL_OUTLIERS)):
+        for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+            rm[f"{interp_name}_{flag_name}"] = attempt_line(lambda interp=interp, flag=flag: cv2.remap(img8, mapx_frac, mapy_frac, interp | flag))
     results["remap"] = rm
 
     # --- warpPerspective
@@ -271,6 +327,16 @@ def main() -> None:
     for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
         for w, h in ((7, 6), (0, 0), (0, 5), (5, 0), (-1, 5), (5, -1), (-3, -3)):
             wp[f"u8_6x7_persp_{interp_name}_dsize_{w}x{h}"] = tolist(cv2.warpPerspective(img6x7, persp, (w, h), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=9))
+    # WARP_FILL_OUTLIERS is masked out (`flags & INTER_MAX`) and never read again: same pixels with
+    # and without it, also where a transparent border keeps the prefilled dst
+    for interp_name, interp in (("linear", cv2.INTER_LINEAR), ("nearest", cv2.INTER_NEAREST)):
+        for border_name, border, fill in (("constant", cv2.BORDER_CONSTANT, 0), ("transparent_dst_zeros", cv2.BORDER_TRANSPARENT, 0), ("transparent_dst_77", cv2.BORDER_TRANSPARENT, 77)):
+            plain, flagged = (
+                cv2.warpPerspective(img8, persp, (8, 8), dst=np.full((8, 8), fill, np.uint8), flags=interp | flag, borderMode=border, borderValue=9)
+                for flag in (0, cv2.WARP_FILL_OUTLIERS)
+            )
+            assert (plain == flagged).all()
+            wp[f"u8_persp_{interp_name}_fill_outliers_{border_name}"] = tolist(flagged)
     results["warp_perspective"] = wp
 
     # --- warpAffine / getRotationMatrix2D / getAffineTransform / invertAffineTransform (missing rows)

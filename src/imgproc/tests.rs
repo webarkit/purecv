@@ -1855,6 +1855,46 @@ mod imgproc_tests {
         }
     }
 
+    /// A source or a map whose data is shorter than its size is an error, not a panic, also where
+    /// no missing value would be read.
+    #[test]
+    fn test_remap_short_data() {
+        let src = Matrix::from_vec(2, 2, 1, vec![10u8, 20, 30, 40]);
+        let map = Matrix::<f32>::new(2, 2, 1);
+        let map2 = Matrix::<f32>::new(2, 2, 2);
+        let outside = Matrix::from_vec(2, 2, 1, vec![-9.0f32; 4]);
+        let mut short_src = src.clone();
+        short_src.data.pop();
+        let mut short_map = map.clone();
+        short_map.data.pop();
+        let mut short_map2 = map2.clone();
+        short_map2.data.pop();
+        let cases = [
+            (&short_src, RemapMaps::Planar(&map, &map)),
+            (&short_src, RemapMaps::Planar(&outside, &outside)),
+            (&short_src, RemapMaps::Interleaved(&map2)),
+            (&src, RemapMaps::Planar(&short_map, &map)),
+            (&src, RemapMaps::Planar(&map, &short_map)),
+            (&src, RemapMaps::Interleaved(&short_map2)),
+        ];
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            for (i, (src, maps)) in cases.into_iter().enumerate() {
+                let dst = remap_with(
+                    src,
+                    maps,
+                    interp,
+                    WarpFlags::default(),
+                    BorderTypes::Constant,
+                    Scalar::all(0u8),
+                );
+                assert!(
+                    matches!(dst, Err(PureCvError::InvalidInput(_))),
+                    "{interp:?} case {i}"
+                );
+            }
+        }
+    }
+
     /// The border value of channel `k` is `v[k % 4]`, as OpenCV's `borderValue[k & 3]`.
     #[test]
     fn test_remap_more_than_four_channels_constant_border() {

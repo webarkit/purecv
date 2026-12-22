@@ -46,7 +46,7 @@
 //! - [`morph`] — morphological operations (erode, dilate, `morphology_ex`).
 //! - [`geometric`] — geometric transforms ([`resize`](resize::resize),
 //!   [`resize_with`](resize::resize_with), [`warp_perspective`],
-//!   [`warp_perspective_with`], `remap`).
+//!   [`warp_perspective_with`], `remap`, [`remap_with`]).
 //! - [`pyramid`] — image pyramids (`pyr_down`, `pyr_up`).
 //! - [`hough`] and [`feature`] — shape/feature detection.
 //!
@@ -82,7 +82,8 @@ pub use edge::*;
 pub use feature::*;
 pub use filter::*;
 pub use geometric::{
-    remap, warp_perspective, warp_perspective_with, InterpolationFlags, WarpFlags,
+    remap, remap_with, warp_perspective, warp_perspective_with, InterpolationFlags, RemapMaps,
+    WarpFlags,
 };
 pub use histogram::{
     calc_back_project, calc_hist, compare_hist, create_clahe, equalize_hist, Clahe,

@@ -2689,6 +2689,209 @@ fn remap_rejects_what_opencv_rejects() {
     )));
 }
 
+/// The two planar maps as one two-channel map (`np.dstack([mx, my])`).
+fn interleave(mx: &Matrix<f32>, my: &Matrix<f32>) -> Matrix<f32> {
+    let xy = mx.data.iter().zip(&my.data);
+    let data = xy.flat_map(|(&x, &y)| [x, y]).collect();
+    Matrix::from_vec(mx.rows, mx.cols, 2, data)
+}
+
+/// A two-channel (`CV_32FC2`) map: half-pixel maps round half to even for nearest, fractional
+/// ones are quantised to 1/32 pixel for linear.
+#[test]
+fn remap_with_interleaved_maps_matches_opencv() {
+    let src = pattern_u8(8, 8, 1);
+    let (fx, fy) = frac_maps();
+    let frac = interleave(&fx, &fy);
+    let half = interleave(&map8(|x, _| x + 0.5), &map8(|_, y| y + 0.5));
+    let c = BorderTypes::Constant;
+    let none = WarpFlags::default();
+    // imgproc_geom.py: "remap", u8_nearest_half_constant_map_32fc2,
+    // u8_linear_half_constant_map_32fc2, u8_linear_frac_map_32fc2 (the values of the planar maps)
+    let cases: [(&str, &Matrix<f32>, InterpolationFlags, &[u8]); 3] = [
+        (
+            "nearest half",
+            &half,
+            InterpolationFlags::Nearest,
+            &OCV_REMAP_U8_NEAREST_HALF_CONSTANT,
+        ),
+        (
+            "linear half",
+            &half,
+            InterpolationFlags::Linear,
+            &OCV_REMAP_U8_LINEAR_HALF_CONSTANT,
+        ),
+        (
+            "linear frac",
+            &frac,
+            InterpolationFlags::Linear,
+            &OCV_REMAP_U8_LINEAR_FRAC_CONSTANT,
+        ),
+    ];
+    for (what, map, interp, expected) in cases {
+        let maps = RemapMaps::Interleaved(map);
+        let dst = remap_with(&src, maps, interp, none, c, Scalar::all(9u8))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((dst.rows, dst.cols, dst.channels), (8, 8, 1), "{what}");
+        assert_eq!(dst.data, expected.to_vec(), "{what}");
+    }
+    // imgproc_geom.py: "remap", f32_linear_frac_constant_map_32fc2
+    let lin = InterpolationFlags::Linear;
+    let maps = RemapMaps::Interleaved(&frac);
+    let f = remap_with(&to_f32(&src), maps, lin, none, c, Scalar::all(9.0)).unwrap();
+    assert_eq!(f.data, OCV_REMAP_F32_LINEAR_FRAC_CONSTANT.to_vec(), "f32");
+}
+
+/// Far, NaN and infinite coordinates of a two-channel map, linear and nearest. For linear the
+/// script has the same values from OpenCV's vector loop and from its scalar tail; nearest goes
+/// through `convertTo(CV_16S)`. The script also has the same pixels from two planar maps.
+#[test]
+fn remap_with_interleaved_far_and_nan_coordinates_match_opencv() {
+    let src = Matrix::from_vec(4, 5, 1, (10u8..30).collect());
+    let far = vec![
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e10,
+        -1e10,
+        40000.0,
+        -40000.0,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        -0.5,
+        -1.5,
+        2.25,
+        0.75,
+        1e30,
+    ];
+    let far = Matrix::from_vec(1, 16, 1, far);
+    let ones = Matrix::from_vec(1, 16, 1, vec![1.0f32; 16]);
+    let far_x = interleave(&far, &ones);
+    let far_y = interleave(&ones, &far);
+    // imgproc_geom.py: "remap",
+    // u8_{linear,nearest}_far16_{x,y}_{constant,replicate,wrap}_map_32fc2
+    #[rustfmt::skip]
+    let cases: [(InterpolationFlags, char, BorderTypes, [u8; 16]); 12] = [
+        (InterpolationFlags::Linear, 'x', BorderTypes::Constant, [99, 99, 99, 99, 99, 99, 99, 16, 17, 18, 19, 57, 99, 17, 16, 99]),
+        (InterpolationFlags::Nearest, 'x', BorderTypes::Constant, [99, 99, 99, 99, 99, 99, 99, 15, 17, 17, 19, 15, 99, 17, 16, 99]),
+        (InterpolationFlags::Linear, 'x', BorderTypes::Replicate, [15, 15, 15, 15, 15, 19, 15, 16, 17, 18, 19, 15, 15, 17, 16, 15]),
+        (InterpolationFlags::Nearest, 'x', BorderTypes::Replicate, [15, 15, 15, 15, 15, 19, 15, 15, 17, 17, 19, 15, 15, 17, 16, 15]),
+        (InterpolationFlags::Linear, 'x', BorderTypes::Wrap, [17, 17, 17, 17, 17, 17, 17, 16, 17, 18, 19, 17, 19, 17, 16, 17]),
+        (InterpolationFlags::Nearest, 'x', BorderTypes::Wrap, [17, 17, 17, 17, 17, 17, 17, 15, 17, 17, 19, 15, 18, 17, 16, 17]),
+        (InterpolationFlags::Linear, 'y', BorderTypes::Constant, [99, 99, 99, 99, 99, 99, 99, 14, 19, 24, 63, 55, 99, 22, 15, 99]),
+        (InterpolationFlags::Nearest, 'y', BorderTypes::Constant, [99, 99, 99, 99, 99, 99, 99, 11, 21, 21, 99, 11, 99, 21, 16, 99]),
+        (InterpolationFlags::Linear, 'y', BorderTypes::Replicate, [11, 11, 11, 11, 11, 26, 11, 14, 19, 24, 26, 11, 11, 22, 15, 11]),
+        (InterpolationFlags::Nearest, 'y', BorderTypes::Replicate, [11, 11, 11, 11, 11, 26, 11, 11, 21, 21, 26, 11, 11, 21, 16, 11]),
+        (InterpolationFlags::Linear, 'y', BorderTypes::Wrap, [11, 11, 11, 11, 11, 26, 11, 14, 19, 24, 19, 19, 24, 22, 15, 11]),
+        (InterpolationFlags::Nearest, 'y', BorderTypes::Wrap, [11, 11, 11, 11, 11, 26, 11, 11, 21, 21, 11, 11, 21, 21, 16, 11]),
+    ];
+    let mut wrong = Vec::new();
+    for (interp, axis, border, expected) in cases {
+        let map = if axis == 'x' { &far_x } else { &far_y };
+        let maps = RemapMaps::Interleaved(map);
+        let none = WarpFlags::default();
+        let dst = remap_with(&src, maps, interp, none, border, Scalar::all(99)).unwrap();
+        if dst.data != expected {
+            wrong.push(format!(
+                "{interp:?} {axis} {border:?}: {:?} vs OpenCV {expected:?}",
+                dst.data
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A two-channel map gives the pixels of the same coordinates in two planar maps, for one and
+/// three channels, u8 and f32, and every border (imgproc_geom.py: "remap",
+/// map_32fc2_vs_planar_differing_values is 0 over five depths).
+#[test]
+fn remap_with_interleaved_equals_planar() {
+    let (rows, cols) = (20, 23);
+    let coords = |a: usize, b: usize| {
+        let v = (0..rows * cols).map(|i| ((i * a + i / cols * b) % 641) as f32 / 32.0 - 6.0);
+        Matrix::from_vec(rows, cols, 1, v.collect())
+    };
+    let (mx, my) = (coords(37, 11), coords(101, 5));
+    let xy = interleave(&mx, &my);
+    let none = WarpFlags::default();
+    for cn in [1, 3] {
+        let src = pattern_u8(8, 9, cn);
+        let srcf = to_f32(&src);
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            for border in [
+                BorderTypes::Constant,
+                BorderTypes::Replicate,
+                BorderTypes::Reflect,
+                BorderTypes::Wrap,
+                BorderTypes::Reflect101,
+                BorderTypes::Transparent,
+            ] {
+                let what = format!("{cn} channel(s) {interp:?} {border:?}");
+                let xy = RemapMaps::Interleaved(&xy);
+                let bv = Scalar::new(9u8, 8, 7, 6);
+                let a = remap(&src, &mx, &my, interp, border, bv).unwrap();
+                let b = remap_with(&src, xy, interp, none, border, bv).unwrap();
+                assert_eq!(a.data, b.data, "u8 {what}");
+                let bv = Scalar::new(9.0f32, 8.0, 7.0, 6.0);
+                let a = remap(&srcf, &mx, &my, interp, border, bv).unwrap();
+                let b = remap_with(&srcf, xy, interp, none, border, bv).unwrap();
+                assert_eq!(a.data, b.data, "f32 {what}");
+            }
+        }
+    }
+}
+
+/// The map formats OpenCV asserts on: a one-channel map alone, a three-channel map, two-channel
+/// maps in a planar pair, planar maps of different sizes, an empty map.
+#[test]
+fn remap_with_rejects_the_map_formats_opencv_rejects() {
+    let src = pattern_u8(8, 8, 1);
+    let (fx, fy) = frac_maps();
+    let xy = interleave(&fx, &fy);
+    let c3 = Matrix::<f32>::new(8, 8, 3);
+    let short = corner(&fy, 7, 8);
+    let empty = Matrix::<f32>::new(0, 0, 2);
+    // imgproc_geom.py: "remap", map_32fc1_alone, map_32fc3_alone, map_32fc2_twice,
+    // map_32fc2_and_32fc1 (-215, L1912), map_32fc1_sizes_differ (-215, L1793), u8_empty_map
+    let cases = [
+        ("one channel alone", RemapMaps::Interleaved(&fx)),
+        ("three channels alone", RemapMaps::Interleaved(&c3)),
+        ("two channels twice", RemapMaps::Planar(&xy, &xy)),
+        ("two channels and one", RemapMaps::Planar(&xy, &fy)),
+        ("one channel and two", RemapMaps::Planar(&fx, &xy)),
+        ("sizes differ", RemapMaps::Planar(&fx, &short)),
+        ("empty", RemapMaps::Interleaved(&empty)),
+    ];
+    for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+        for (what, maps) in cases {
+            let none = WarpFlags::default();
+            let c = BorderTypes::Constant;
+            let dst = remap_with(&src, maps, interp, none, c, Scalar::all(0));
+            assert!(is_invalid_input(dst), "{interp:?} {what}");
+        }
+    }
+}
+
+/// `WARP_INVERSE_MAP` is an unknown interpolation for OpenCV's remap.
+#[test]
+fn remap_with_rejects_inverse_map() {
+    let src = pattern_u8(8, 8, 1);
+    let (fx, fy) = frac_maps();
+    let xy = interleave(&fx, &fy);
+    let c = BorderTypes::Constant;
+    // imgproc_geom.py: "remap", {linear,nearest}_inverse_map ("cv2.error: -5 Unknown interpolation
+    // method (L1896)")
+    let inverse = WarpFlags::default().with_inverse_map(true);
+    for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+        for maps in [RemapMaps::Planar(&fx, &fy), RemapMaps::Interleaved(&xy)] {
+            let dst = remap_with(&src, maps, interp, inverse, c, Scalar::all(0));
+            assert!(is_invalid_input(dst), "{interp:?} {maps:?}");
+        }
+    }
+}
+
 /// More INTER_LINEAR warps: a sub-pixel shift, a perspective with replicate, a smaller dsize,
 /// f32 (unrounded) and i16 (float blend, `saturate_cast`).
 #[test]
@@ -3014,6 +3217,45 @@ fn warp_perspective_with_inverse_map_matches_opencv() {
         OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_CONSTANT.to_vec(),
         "default flags"
     );
+}
+
+/// OpenCV's warpPerspective gives the same pixels with and without `WARP_FILL_OUTLIERS`, so
+/// [`WarpFlags`] has no such member: the output here equals the one measured with the flag.
+#[test]
+fn warp_perspective_equals_opencv_with_fill_outliers() {
+    let src = pattern_u8(8, 8, 1);
+    let persp = m3([1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0]);
+    let sz = Size2i::new(8, 8);
+    let c = BorderTypes::Constant;
+    let t = BorderTypes::Transparent;
+    // imgproc_geom.py: "warp_perspective",
+    // u8_persp_{linear,nearest}_fill_outliers_{constant,transparent_dst_zeros}
+    let cases: [(InterpolationFlags, BorderTypes, &[u8]); 4] = [
+        (
+            InterpolationFlags::Linear,
+            c,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_CONSTANT,
+        ),
+        (
+            InterpolationFlags::Nearest,
+            c,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_CONSTANT,
+        ),
+        (
+            InterpolationFlags::Linear,
+            t,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS,
+        ),
+        (
+            InterpolationFlags::Nearest,
+            t,
+            &OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS,
+        ),
+    ];
+    for (interp, border, expected) in cases {
+        let dst = warp_perspective(&src, &persp, sz, interp, border, Scalar::all(9)).unwrap();
+        assert_eq!(dst.data, expected.to_vec(), "{interp:?} {border:?}");
+    }
 }
 
 /// `BORDER_TRANSPARENT` in warp_perspective: the same skip rule as remap, for linear and
@@ -7339,6 +7581,14 @@ mod ocv {
     pub const OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_LINEAR_EMPTY_DSIZE: [u8; 42] = [74, 129, 101, 75, 53, 35, 15, 87, 218, 186, 155, 122, 88, 33, 69, 224, 193, 161, 128, 94, 38, 51, 231, 200, 168, 135, 100, 44, 27, 237, 206, 174, 140, 106, 51, 12, 97, 78, 57, 39, 25, 13];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_6X7_PERSP_NEAREST_EMPTY_DSIZE: [u8; 42] = [0, 225, 194, 9, 9, 9, 9, 3, 228, 197, 166, 135, 104, 9, 6, 231, 200, 169, 138, 107, 9, 9, 234, 203, 172, 141, 110, 9, 12, 237, 206, 175, 144, 113, 85, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_CONSTANT: [u8; 64] = [74, 129, 101, 75, 53, 35, 20, 10, 87, 218, 186, 155, 122, 88, 52, 16, 69, 224, 193, 161, 128, 94, 58, 18, 51, 231, 200, 168, 135, 100, 64, 20, 27, 237, 206, 174, 140, 106, 70, 24, 16, 228, 213, 181, 147, 112, 75, 27, 19, 203, 220, 181, 135, 94, 58, 21, 9, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_LINEAR_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 87, 218, 186, 155, 122, 88, 52, 41, 69, 224, 193, 161, 128, 94, 58, 45, 51, 231, 200, 168, 135, 100, 64, 49, 27, 237, 206, 174, 140, 106, 70, 53, 0, 228, 213, 181, 147, 112, 75, 57, 0, 203, 220, 187, 153, 118, 80, 60, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_CONSTANT: [u8; 64] = [0, 225, 194, 9, 9, 9, 9, 9, 3, 228, 197, 166, 135, 104, 42, 9, 6, 231, 200, 169, 138, 107, 45, 9, 9, 234, 203, 172, 141, 110, 48, 9, 12, 237, 206, 175, 144, 113, 85, 9, 18, 243, 212, 181, 150, 119, 88, 9, 21, 246, 215, 184, 153, 122, 91, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    #[rustfmt::skip]
+    pub const OCV_WARP_PERSPECTIVE_U8_PERSP_NEAREST_FILL_OUTLIERS_TRANSPARENT_DST_ZEROS: [u8; 64] = [0, 225, 194, 0, 0, 0, 0, 0, 3, 228, 197, 166, 135, 104, 42, 0, 6, 231, 200, 169, 138, 107, 45, 0, 9, 234, 203, 172, 141, 110, 48, 0, 12, 237, 206, 175, 144, 113, 85, 0, 18, 243, 212, 181, 150, 119, 88, 0, 21, 246, 215, 184, 153, 122, 91, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     #[rustfmt::skip]
     pub const OCV_WARP_PERSPECTIVE_U8_IDENTITY_LINEAR_CONSTANT: [u8; 64] = [0, 225, 194, 163, 132, 101, 70, 39, 3, 228, 197, 166, 135, 104, 73, 42, 6, 231, 200, 169, 138, 107, 76, 45, 9, 234, 203, 172, 141, 110, 79, 48, 12, 237, 206, 175, 144, 113, 82, 51, 15, 240, 209, 178, 147, 116, 85, 54, 18, 243, 212, 181, 150, 119, 88, 57, 21, 246, 215, 184, 153, 122, 91, 60];
     #[rustfmt::skip]
