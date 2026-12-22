@@ -589,7 +589,8 @@ pub fn hough_lines_p(
 /// [`PureCvError::InvalidInput`] where OpenCV raises an error: an empty or multi-channel image
 /// (`StsAssert`); `dp`, `min_dist`, `param1` or `param2` not positive (`StsOutOfRange`); a NaN
 /// `dp`, which gives the accumulator a negative size (`StsAssert`); a number of radius bins
-/// outside `i32`, which OpenCV fails to allocate (`std::bad_array_new_length`). Also an image
+/// outside `i32`, which OpenCV fails to allocate (`std::bad_array_new_length`); a voting
+/// accumulator that cannot be allocated (one per thread at most, as in OpenCV). Also an image
 /// whose data is shorter than `rows * cols`.
 pub fn hough_circles(
     image: &Matrix<u8>,
@@ -680,16 +681,17 @@ pub fn hough_circles(
         max_radius,
     };
     let bands = row_bands(rows);
-    let merge = |(mut accum, mut points): (Vec<i32>, Vec<(usize, usize)>),
-                 (a, p): (Vec<i32>, Vec<(usize, usize)>)| {
+    type Votes = Result<(Vec<i32>, Vec<(usize, usize)>)>;
+    let merge = |left: Votes, right: Votes| -> Votes {
+        let ((mut accum, mut points), (a, p)) = (left?, right?);
         for (s, v) in accum.iter_mut().zip(&a) {
             *s = s.wrapping_add(*v);
         }
         points.extend(p);
-        (accum, points)
+        Ok((accum, points))
     };
     let voted = map_reduce_ordered(&bands, merge, |&(y0, y1)| {
-        let mut accum = vec![0i32; accum_len];
+        let mut accum = zeroed_vec::<i32>(Some(accum_len), "hough_circles")?;
         let mut points = Vec::new();
         for y in y0..y1 {
             let row = y * cols..(y + 1) * cols;
@@ -704,9 +706,9 @@ pub fn hough_circles(
                 }
             }
         }
-        (accum, points)
+        Ok((accum, points))
     });
-    let Some((accum, points)) = voted else {
+    let Some((accum, points)) = voted.transpose()? else {
         return Ok(Vec::new());
     };
     // L1658-L1660
