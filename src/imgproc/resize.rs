@@ -497,6 +497,28 @@ pub(crate) fn for_each_row<W: Send>(
         .for_each(|(i, row)| f(i, row));
 }
 
+/// [`for_each_row`] with work buffers: `f(&mut state, row_index, row)`, where `init` makes a `state`
+/// that many rows share. With `parallel` rayon makes one for each job it splits the rows into, else
+/// there is only one. `f` finds in it what an earlier row left, and must not depend on that.
+fn for_each_row_init<W: Send, S>(
+    buf: &mut [W],
+    row_len: usize,
+    init: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, usize, &mut [W]) + Sync + Send,
+) {
+    #[cfg(feature = "parallel")]
+    buf.par_chunks_exact_mut(row_len)
+        .enumerate()
+        .for_each_init(init, |state, (i, row)| f(state, i, row));
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut state = init();
+        buf.chunks_exact_mut(row_len)
+            .enumerate()
+            .for_each(|(i, row)| f(&mut state, i, row));
+    }
+}
+
 // ---------------------------------------------------------------------------
 //  INTER_NEAREST and INTER_NEAREST_EXACT
 // ---------------------------------------------------------------------------
@@ -1605,29 +1627,32 @@ where
         .map(|dy| ytab.partition_point(|cell| cell.di < dy))
         .collect();
     let mut data = vec![T::default(); len];
-    for_each_row(&mut data, dw * cn, |dy, row| {
-        let mut buf = vec![W::default(); dw * cn];
-        let mut sum = vec![W::default(); dw * cn];
-        for (j, cell) in ytab[tabofs[dy]..tabofs[dy + 1]].iter().enumerate() {
+    let work_rows = || (vec![W::default(); dw * cn], vec![W::default(); dw * cn]);
+    for_each_row_init(&mut data, dw * cn, work_rows, |(buf, sum), dy, row| {
+        let cells = &ytab[tabofs[dy]..tabofs[dy + 1]];
+        if cells.is_empty() {
+            return; // `sum` may hold an earlier row.
+        }
+        for (j, cell) in cells.iter().enumerate() {
             let s = &src.data[cell.si * src_row_len..(cell.si + 1) * src_row_len];
             match cn {
-                1 => reduce_row::<T, W, 1>(s, xtab, &mut buf, &load),
-                2 => reduce_row::<T, W, 2>(s, xtab, &mut buf, &load),
-                3 => reduce_row::<T, W, 3>(s, xtab, &mut buf, &load),
-                _ => reduce_row::<T, W, 4>(s, xtab, &mut buf, &load),
+                1 => reduce_row::<T, W, 1>(s, xtab, buf, &load),
+                2 => reduce_row::<T, W, 2>(s, xtab, buf, &load),
+                3 => reduce_row::<T, W, 3>(s, xtab, buf, &load),
+                _ => reduce_row::<T, W, 4>(s, xtab, buf, &load),
             }
             let beta = cell.alpha;
             if j == 0 {
-                for (o, &b) in sum.iter_mut().zip(&buf) {
+                for (o, &b) in sum.iter_mut().zip(&*buf) {
                     *o = beta * b;
                 }
             } else {
-                for (o, &b) in sum.iter_mut().zip(&buf) {
+                for (o, &b) in sum.iter_mut().zip(&*buf) {
                     *o = *o + beta * b;
                 }
             }
         }
-        for (d, &v) in row.iter_mut().zip(&sum) {
+        for (d, &v) in row.iter_mut().zip(&*sum) {
             *d = store(v);
         }
     });
