@@ -2915,4 +2915,24 @@ mod resize_internals {
         assert!(check_area_ofs_bytes(usize::MAX, usize::MAX).is_err());
         assert!(check_area_ofs_bytes(8192, LIMIT_32).is_ok());
     }
+
+    /// The message names the sizes: the output and its channels, or the window of INTER_AREA.
+    #[test]
+    fn resize_buffer_errors_name_the_sizes() {
+        let message = |r: crate::core::error::Result<()>| r.unwrap_err().to_string();
+        let wide = 300_000_000;
+        let output = "resize: a 300000000x2 output with 3 channels needs a buffer larger than \
+                      2147483647 bytes";
+        for got in [
+            message(check_buffer_bytes(wide, 2, 3, 1, true, LIMIT_32)),
+            message(check_area_table_bytes((9, 9), (wide, 2), 3, 1, LIMIT_32)),
+            message(check_taps_bytes((wide, 2), 3, 1, 4, LIMIT_32)),
+        ] {
+            assert!(got.ends_with(output), "{got}");
+        }
+        let got = message(check_area_ofs_bytes(wide, LIMIT_32));
+        let window = "resize: an INTER_AREA window 300000000 pixels wide needs a buffer larger \
+                      than 2147483647 bytes";
+        assert!(got.ends_with(window), "{got}");
+    }
 }

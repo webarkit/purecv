@@ -36,7 +36,12 @@
 
 //! Image resizing operations: [`resize`] and [`resize_with`], ports of OpenCV's `cv::resize`.
 
-use alloc::{format, string::ToString, vec, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use core::ops::{Add, Mul};
 #[allow(unused_imports)]
 use num_traits::Float;
@@ -392,7 +397,7 @@ pub(crate) fn check_buffer_bytes(
             (row, work),
         ]);
     }
-    check_fits(&buffers, limit)
+    check_fits(&buffers, limit, || output_needs(dw, dh, cn, limit))
 }
 
 /// [`check_buffer_bytes`] for what `area_tables` allocates beyond the output: the cells of both
@@ -415,13 +420,19 @@ pub(crate) fn check_area_table_bytes(
             (dw.checked_mul(cn), elem.max(4)),
         ],
         limit,
+        || output_needs(dw, dh, cn, limit),
     )
 }
 
 /// [`check_buffer_bytes`] for what `area_fast` allocates beyond the output: the offsets of 4 rows
 /// of a window `kx` pixels wide.
 pub(crate) fn check_area_ofs_bytes(kx: usize, limit: usize) -> Result<()> {
-    check_fits(&[(kx.checked_mul(4), core::mem::size_of::<usize>())], limit)
+    let buffers = [(kx.checked_mul(4), core::mem::size_of::<usize>())];
+    check_fits(&buffers, limit, || {
+        format!(
+            "resize: an INTER_AREA window {kx} pixels wide needs a buffer larger than {limit} bytes"
+        )
+    })
 }
 
 /// [`check_buffer_bytes`] for what `resize_taps` allocates beyond the output, for `taps` weights
@@ -438,11 +449,24 @@ pub(crate) fn check_taps_bytes(
     // `Taps`: `first`, then the weights in the work type.
     let cell = core::mem::size_of::<i64>() + taps * work;
     let rows = dw.checked_mul(cn).and_then(|n| n.checked_mul(taps));
-    check_fits(&[(Some(dw), cell), (Some(dh), cell), (rows, work)], limit)
+    let buffers = [(Some(dw), cell), (Some(dh), cell), (rows, work)];
+    check_fits(&buffers, limit, || output_needs(dw, dh, cn, limit))
 }
 
-/// Each `(count, element size)` takes at most `limit` bytes; a count of `None` overflowed.
-fn check_fits(buffers: &[(Option<usize>, usize)], limit: usize) -> Result<()> {
+/// The message of [`check_fits`] for the buffers of a `dw` x `dh` output with `cn` channels.
+fn output_needs(dw: usize, dh: usize, cn: usize, limit: usize) -> String {
+    format!(
+        "resize: a {dw}x{dh} output with {cn} channels needs a buffer larger than {limit} bytes"
+    )
+}
+
+/// Each `(count, element size)` takes at most `limit` bytes, or the error has the text of
+/// `message`; a count of `None` overflowed.
+fn check_fits(
+    buffers: &[(Option<usize>, usize)],
+    limit: usize,
+    message: impl FnOnce() -> String,
+) -> Result<()> {
     let fits = |&(count, size): &(Option<usize>, usize)| {
         count
             .and_then(|n| n.checked_mul(size))
@@ -451,9 +475,7 @@ fn check_fits(buffers: &[(Option<usize>, usize)], limit: usize) -> Result<()> {
     if buffers.iter().all(fits) {
         Ok(())
     } else {
-        Err(PureCvError::InvalidInput(format!(
-            "resize: these sizes need a buffer larger than {limit} bytes"
-        )))
+        Err(PureCvError::InvalidInput(message()))
     }
 }
 
