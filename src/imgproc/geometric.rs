@@ -66,9 +66,10 @@ use num_traits::{FromPrimitive, ToPrimitive};
 /// The modes OpenCV has and purecv does not are left to the follow-up issue "imgproc: remap and
 /// warp_perspective lack INTER_CUBIC and INTER_LANCZOS4".
 ///
-/// The enum is `#[non_exhaustive]`: OpenCV has more modes (`INTER_LANCZOS4`, ...) that may be
-/// added later, so a `match` outside purecv needs a wildcard arm. A function given a mode it does
-/// not support returns [`PureCvError::InvalidInput`].
+/// The enum is `#[non_exhaustive]`: OpenCV has one more mode, `INTER_LINEAR_EXACT`, that may be
+/// added later ([#193](https://github.com/webarkit/purecv/issues/193)), so a `match` outside purecv
+/// needs a wildcard arm. A function given a mode it does not support returns
+/// [`PureCvError::InvalidInput`].
 ///
 /// An exhaustive `match` without a wildcard does not compile outside purecv:
 ///
@@ -81,6 +82,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///         InterpolationFlags::Linear => "linear",
 ///         InterpolationFlags::Cubic => "cubic",
 ///         InterpolationFlags::Area => "area",
+///         InterpolationFlags::Lanczos4 => "lanczos4",
 ///         InterpolationFlags::NearestExact => "nearest exact",
 ///     }
 /// }
@@ -97,6 +99,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///         InterpolationFlags::Linear => "linear",
 ///         InterpolationFlags::Cubic => "cubic",
 ///         InterpolationFlags::Area => "area",
+///         InterpolationFlags::Lanczos4 => "lanczos4",
 ///         InterpolationFlags::NearestExact => "nearest exact",
 ///         _ => "other",
 ///     }
@@ -115,6 +118,8 @@ pub enum InterpolationFlags {
     /// Mean of the source area under each output pixel; bilinear with its own weights if a side
     /// grows (`INTER_AREA`).
     Area = 3,
+    /// Lanczos over 8 x 8 source pixels (`INTER_LANCZOS4`).
+    Lanczos4 = 4,
     /// Nearest neighbour of the pixel centre, in fixed point (`INTER_NEAREST_EXACT`).
     NearestExact = 6,
 }

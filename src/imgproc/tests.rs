@@ -2816,6 +2816,7 @@ mod geometric_internals {
 mod resize_internals {
     use crate::imgproc::resize::{
         check_area_ofs_bytes, check_area_table_bytes, check_buffer_bytes, check_taps_bytes,
+        lanczos4_weights,
     };
 
     /// `i32::MAX`: `isize::MAX` on a 32-bit target such as wasm32.
@@ -2858,6 +2859,38 @@ mod resize_internals {
         // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
         assert!(check((8192, 8192), 4, 8, LIMIT_32).is_ok());
         assert!(check((wide, 1), 1, 1, isize::MAX as usize).is_ok());
+        // 8 taps (INTER_LANCZOS4): 40 bytes per output column or row, and eight work rows.
+        let check = |size, limit| check_taps_bytes(size, 1, 1, 8, limit);
+        assert!(check((6 * wide / 10, 1), LIMIT_32).is_err());
+        assert!(check((1, 6 * wide / 10), LIMIT_32).is_err());
+        assert!(check((wide / 2, 1), LIMIT_32).is_ok());
+    }
+
+    /// The weights of INTER_LANCZOS4 as `f32` bits: phase 0, 4 and 5 steps of 2^-22 on both sides of
+    /// a pixel (OpenCV has a special case below 1e-6), and others. `sin` and `cos` are those of std
+    /// or of libm by feature: the weights must not depend on it.
+    #[test]
+    fn lanczos4_weights_match_opencv() {
+        // imgproc_geom.py: resize_lanczos4.weights
+        #[rustfmt::skip]
+        #[allow(clippy::excessive_precision)]
+        let expected: [(f32, [u32; 8]); 10] = [
+            (0.0, [0x8c255583, 0x0d0385bd, 0x8dba0033, 0x3f800000, 0x0dba0033, 0x8d0385bd, 0x0c255583, 0x00000000]),
+            (9.5367431640625e-07, [0x8c255574, 0x0d0385b5, 0x8dba0025, 0x3f800000, 0x0dba0041, 0x8d0385c5, 0x0c255592, 0x81ce9854]),
+            (1.1920928955078125e-06, [0xb4000b75, 0x34cbb7d4, 0xb5900ce7, 0x3f800000, 0x35900d02, 0xb4cbb7f4, 0x34000b93, 0xa9c80007]),
+            (0.125, [0xbc2501ab, 0x3d0bf2d4, 0xbdc1ecb2, 0x3f78f7f5, 0x3e038acc, 0xbd33c192, 0x3c6d8c67, 0xba84a524]),
+            (0.25, [0xbc76a5c9, 0x3d631e7a, 0xbe1bf58e, 0x3f64b51d, 0x3e90bbf3, 0xbdbbb88a, 0x3d00e454, 0xbb821bf1]),
+            (0.33333325386047363, [0xbc812555, 0x3d7e950d, 0xbe2ec16d, 0x3f50e8a5, 0x3ec9ca51, 0xbdf97d93, 0x3d2ec16b, 0xbbdcfe8a]),
+            (0.5, [0xbc4eeeb1, 0x3d74cb30, 0xbe29fee1, 0x3f1e6ec0, 0x3f1e6ec0, 0xbe29fee1, 0x3d74cb30, 0xbc4eeeb1]),
+            (0.75, [0xbb821bf1, 0x3d00e454, 0xbdbbb88a, 0x3e90bbf3, 0x3f64b51d, 0xbe1bf58e, 0x3d631e7a, 0xbc76a5c9]),
+            (0.9999988079071045, [0xa9c80007, 0x34000b93, 0xb4cbb7f4, 0x35900d02, 0x3f800000, 0xb5900ce7, 0x34cbb7d4, 0xb4000b75]),
+            (0.9999990463256836, [0x81ce9854, 0x0c255592, 0x8d0385c5, 0x0dba0041, 0x3f800000, 0x8dba0025, 0x0d0385b5, 0x8c255574]),
+        ];
+        for (x, bits) in expected {
+            // The script cannot tell a weight of -0.0 from 0.0; `+ 0.0` makes it 0.0 here too.
+            let got = lanczos4_weights(x).map(|w| (w + 0.0).to_bits());
+            assert_eq!(got, bits, "phase {x}");
+        }
     }
 
     /// The same for the tables of INTER_AREA, which grow with the source.

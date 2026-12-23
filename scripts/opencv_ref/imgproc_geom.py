@@ -132,6 +132,9 @@ AREA_CASES = {
 # The other INTER_CUBIC case: an exact 2x downscale.
 CUBIC_CASES = {"130x40_to_65x20": ((130, 40), (65, 20), 0, 0)}
 
+# The other INTER_LANCZOS4 case: a source with both sides shorter than the 8 pixels of the kernel.
+LANCZOS4_CASES = {"7x5_to_31x23": ((7, 5), (31, 23), 0, 0)}
+
 
 def resize_ref(src, dsize, interpolation, fx=0, fy=0):
     """cv2.resize on the generic path; the dispatched path must give the same bits."""
@@ -314,29 +317,49 @@ def area_cases(img8):
     return out
 
 
-def cubic_formulas(src, dsize):
-    """INTER_CUBIC of a 1-channel image with the two vertical formulas of OpenCV: that of its scalar
-    code (rows added first to last, fixed point for u8) and that of its 128-bit SIMD code (rows added
-    last to first, in f32 for u8 too); then the SIMD one with the rows added first to last (for a
-    depth other than u8 that is the scalar formula again). Not a source of expected values:
-    `cubic_order_case` uses it to find an image in which the two differ, and to check which one cv2
-    takes for each element.
-    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L908-L916
-    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1354-L1452
-    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1936-L2006"""
-    f32, fixed = np.float32, src.dtype == np.uint8
-
-    def table(n, d):
-        """The 4 source indices and weights of each output index."""
-        f = ((np.arange(d) + 0.5) * (1 / (d / n)) - 0.5).astype(f32)
-        s = np.floor(f)
-        x, a, one = f - s, f32(-0.75), f32(1)
+def kernel_weights(x, interpolation):
+    """The f32 weights of the source pixels of each phase x (f32): 4 of INTER_CUBIC, 8 of
+    INTER_LANCZOS4.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L908-L947"""
+    f32, one = np.float32, np.float32(1)
+    if interpolation == cv2.INTER_CUBIC:
+        a = f32(-0.75)
         w0 = ((a * (x + one) - 5 * a) * (x + one) + 8 * a) * (x + one) - 4 * a
         w1 = ((a + 2) * x - (a + 3)) * x * x + one
         w2 = ((a + 2) * (one - x) - (a + 3)) * (one - x) * (one - x) + one
         w = np.stack([w0, w1, w2, one - w0 - w1 - w2])
-        assert w.dtype == f32
-        ofs = np.clip(s.astype(int) + np.arange(-1, 3)[:, None], 0, n - 1)
+    else:
+        s45 = 0.70710678118654752440084436210485
+        cs = np.array([[1, 0], [-s45, -s45], [0, 1], [s45, -s45], [-1, 0], [s45, s45], [0, -1], [-s45, s45]])
+        t = x + f32(3)
+        d = t - np.arange(8, dtype=f32)[:, None]
+        y0, near = -t.astype(np.float64) * np.pi * 0.25, np.abs(d) < f32(1e-6)
+        y = -np.where(near, one, d).astype(np.float64) * np.pi * 0.25
+        w = (cs[:, :1] * np.sin(y0) + cs[:, 1:] * np.cos(y0)) / (y * y)
+        w = np.where(near, f32(1e30), w.astype(f32))
+        w = w * (one / sum(w[1:], w[0]))
+    assert w.dtype == f32
+    return w
+
+
+def kernel_formulas(src, dsize, interpolation):
+    """INTER_CUBIC or INTER_LANCZOS4 of a 1-channel image with the two vertical formulas of OpenCV:
+    that of its scalar code (rows added first to last, fixed point for u8) and that of its 128-bit
+    SIMD code (rows added last to first, in f32 for u8 too); then the SIMD one with the rows added
+    first to last (for a depth other than u8 that is the scalar formula again). Not a source of
+    expected values: `order_case` uses it to find an image in which the two differ, and to check
+    which one cv2 takes for each element.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1354-L1565
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1936-L2100"""
+    f32, fixed = np.float32, src.dtype == np.uint8
+
+    def table(n, d):
+        """The source indices and weights of each output index."""
+        f = ((np.arange(d) + 0.5) * (1 / (d / n)) - 0.5).astype(f32)
+        s = np.floor(f)
+        w = kernel_weights(f - s, interpolation)
+        half = len(w) // 2
+        ofs = np.clip(s.astype(int) + np.arange(1 - half, half + 1)[:, None], 0, n - 1)
         return ofs, np.rint(w * f32(2048)).astype(np.int32) if fixed else w
 
     def store(v):
@@ -347,18 +370,16 @@ def cubic_formulas(src, dsize):
 
     (xofs, alpha), (yofs, beta) = table(src.shape[1], dsize[0]), table(src.shape[0], dsize[1])
     s = src.astype(np.int32 if fixed else f32)
-    h = s[:, xofs[0]] * alpha[0]
-    for k in (1, 2, 3):
-        h = h + s[:, xofs[k]] * alpha[k]
+    first_to_last = lambda terms: sum(terms[1:], terms[0])
+    h = first_to_last([s[:, x] * a for x, a in zip(xofs, alpha)])
     r, b = [h[y] for y in yofs], [v[:, None] for v in beta]
-    forward = lambda: r[0] * b[0] + r[1] * b[1] + r[2] * b[2] + r[3] * b[3]
+    products = lambda: [row * w for row, w in zip(r, b)]
     if fixed:
-        scalar = np.clip((forward() + (1 << 21)) >> 22, 0, 255).astype(np.uint8)
+        scalar = np.clip((first_to_last(products()) + (1 << 21)) >> 22, 0, 255).astype(np.uint8)
         r, b = [v.astype(f32) for v in r], [v.astype(f32) * f32(1 / 2048**2) for v in b]
     else:
-        scalar = store(forward())
-    simd = store(r[0] * b[0] + (r[1] * b[1] + (r[2] * b[2] + r[3] * b[3])))
-    return scalar, simd, store(forward())
+        scalar = store(first_to_last(products()))
+    return scalar, store(first_to_last(products()[::-1])), store(first_to_last(products()))
 
 
 def seeded_u8(rows, cols, seed):
@@ -367,31 +388,35 @@ def seeded_u8(rows, cols, seed):
     return (((7 * y + 13 * x) * 37 + seed * x * (x + y) // 101) % 256).astype(np.uint8)
 
 
-def cubic_order_case(depth, cols, rows, sum_order=False):
-    """A cols x rows image into 71 x 3 in which the SIMD and the scalar formula of `cubic_formulas`
+def order_case(interpolation, depth, cols, rows, sum_order=False):
+    """A cols x rows image into 71 x 3 in which the SIMD and the scalar formula of `kernel_formulas`
     differ on both sides of the end of the whole blocks: 8 elements for u8, u16 and i16, 4 for f32.
     The first seed for which they differ
     - in a whole block (for f32 one from element 64 on, which blocks of 8 would leave out),
     - and in the tail (for the others one below element 68, which blocks of 4 would take in).
     With `sum_order`, the first seed for which the order of the SIMD sum counts in a whole block.
-    cv2 must give the SIMD value in the blocks and the scalar one in the tail."""
+    cv2 must give the SIMD value in the blocks and the scalar one in the tail. INTER_LANCZOS4 has no
+    SIMD code for u8, and that for u16 adds the rows first to last: the scalar value everywhere.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3855-L3876
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.sse4_1.cpp#L189-L226"""
     end, block_from, tail_to = (68, 64, 71) if depth == "f32" else (64, 0, 68)
     for seed in range(20000):
         src = DEPTHS[depth](seeded_u8(rows, cols, seed))
-        scalar, simd, simd_forward = cubic_formulas(src, (71, 3))
+        scalar, simd, simd_forward = kernel_formulas(src, (71, 3), interpolation)
         differ = simd != (simd_forward if sum_order else scalar)
         if differ[:, block_from:end].any() and (sum_order or differ[:, end:tail_to].any()):
             break
     else:
         raise AssertionError(f"no seed for {depth}")
-    dst = resize_ref(src, (71, 3), cv2.INTER_CUBIC)
-    assert (dst[:, :end] == simd[:, :end]).all() and (dst[:, end:] == scalar[:, end:]).all()
+    dst = resize_ref(src, (71, 3), interpolation)
+    blocks = scalar if interpolation == cv2.INTER_LANCZOS4 and depth in ("u8", "u16") else simd
+    assert (dst[:, :end] == blocks[:, :end]).all() and (dst[:, end:] == scalar[:, end:]).all()
     where = [[int(y), int(x)] for y, x in np.argwhere(differ)]
     return {"seed": seed, "formulas_differ_at_row_col": where, "dst": tolist(dst)}
 
 
 def cubic_cases(img8):
-    """INTER_CUBIC: small images value by value, the images of `cubic_order_case`, `resize_sums` for
+    """INTER_CUBIC: small images value by value, the images of `order_case`, `resize_sums` for
     every depth it has, and what it rejects.
     https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1936-L2006"""
     cubic = cv2.INTER_CUBIC
@@ -407,9 +432,9 @@ def cubic_cases(img8):
     # u8: at a scale of 2 the weights are exact in 11 bits, so an exact .5 is common; the blocks round
     # it to even, the tail up.
     out["order"] = {
-        "u8_142x6": cubic_order_case("u8", 142, 6),
-        "u8_101x5_sum": cubic_order_case("u8", 101, 5, sum_order=True),
-        **{f"{depth}_101x5": cubic_order_case(depth, 101, 5) for depth in ("u16", "i16", "f32")},
+        "u8_142x6": order_case(cubic, "u8", 142, 6),
+        "u8_101x5_sum": order_case(cubic, "u8", 101, 5, sum_order=True),
+        **{f"{depth}_101x5": order_case(cubic, depth, 101, 5) for depth in ("u16", "i16", "f32")},
     }
 
     # A scale of 3 has the weights 0, 1, 0, 0. The horizontal sum starts at +0.0 only where a tap
@@ -432,6 +457,65 @@ def cubic_cases(img8):
         if name in ("i8", "i32"):
             for d in (4, 5, 11):
                 out[f"{name}_8x8_to_{d}x{d}"] = attempt_line(lambda: cv2.resize(src, (d, d), interpolation=cubic))
+    return out
+
+
+def lanczos4_weights():
+    """The 8 weights of INTER_LANCZOS4 at some phases x, as f32 bits, read from cv2: an image of 8 x 1
+    pixels, all 0 but one, into one pixel at 3 + x, so the output is the weight of that pixel.
+    Along y the phase is 0, whose weights are 1 and some below 1e-29: they change no f32, but make
+    a weight of -0.0 read as 0.0.
+
+    OpenCV gives a pixel closer than 1e-6 the weight 1e30 before it normalises them. x + 3 is a
+    multiple of 2^-22 there, so 4 and 5 of these steps are on the two sides of the limit.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L918-L947"""
+    step, out = 2.0**-22, []
+    for x in (0.0, 4 * step, 5 * step, 0.125, 0.25, 1398101 * step, 0.5, 0.75, 1 - 5 * step, 1 - 4 * step):
+        impulses = np.eye(8, dtype=np.float32)[:, None, :]
+        fx = 1 / (7 + 2 * x)  # the centre of the only output pixel is at 0.5 / fx - 0.5 = 3 + x
+        assert np.float32(0.5 * (1 / fx) - 0.5) == 3 + x
+        w = np.stack([resize_ref(p, None, cv2.INTER_LANCZOS4, fx, 1).ravel() for p in impulses]).ravel()
+        assert w.tobytes() == (kernel_weights(np.float32([x]), cv2.INTER_LANCZOS4).ravel() + np.float32(0)).tobytes()
+        out.append([x, tolist(w.view(np.uint32))])
+    return out
+
+
+def lanczos4_cases(img8):
+    """INTER_LANCZOS4: its weights, small images value by value, the images of `order_case`,
+    `resize_sums` for every depth it has, and what it rejects.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2009-L2100"""
+    lanczos4 = cv2.INTER_LANCZOS4
+    f32 = DEPTHS["f32"]
+    # Every side of these sources is shorter than the 8 pixels of the kernel.
+    small = {
+        "u8_2x3_to_67x3": (pattern_u8(3, 2), (67, 3)),
+        "f32_2x3_to_67x3": (f32(pattern_u8(3, 2)), (67, 3)),
+        "u8_1x1_to_5x3": (pattern_u8(1, 1) + np.uint8(77), (5, 3)),
+        "u8c3_7x5_to_4x3": (pattern_u8(5, 7, 3), (4, 3)),
+    }
+    out = {key: tolist(resize_ref(src, dsize, lanczos4)) for key, (src, dsize) in small.items()}
+    out["weights"] = lanczos4_weights()
+    out["order"] = {
+        "u8_142x9": order_case(lanczos4, "u8", 142, 9),
+        **{f"{depth}_142x6": order_case(lanczos4, depth, 142, 6) for depth in ("u16", "i16", "f32")},
+    }
+    # One NaN and one infinity at a scale of 3, whose weights are 1 for one pixel and below 1e-29 for
+    # the others: 1 where the output is NaN, 2 where it is infinite.
+    odd = f32(pattern_u8(27, 36))
+    odd[4, 7], odd[22, 31] = np.nan, np.inf
+    dst = resize_ref(odd, (12, 9), lanczos4)
+    out["f32_36x27_to_12x9_nan_inf"] = tolist(np.isnan(dst) + np.uint8(2) * np.isinf(dst))
+
+    shared = {name: AREA_CASES[name] for name in ("72x60_to_24x12", "72x60_to_90x41")}
+    cases = {**RESIZE_CASES, **shared, **LANCZOS4_CASES}
+    out["sums"] = resize_sums(lanczos4, cases, [d for d in DEPTHS if d not in ("i8", "i32")])
+    # A size that does not change is a copy, for every depth; i8 and i32 are rejected otherwise.
+    for name, depth in DEPTHS.items():
+        src = depth(img8)
+        assert (resize_ref(src, (8, 8), lanczos4) == src).all()
+        if name in ("i8", "i32"):
+            for d in (4, 5, 11):
+                out[f"{name}_8x8_to_{d}x{d}"] = attempt_line(lambda: cv2.resize(src, (d, d), interpolation=lanczos4))
     return out
 
 
@@ -510,7 +594,7 @@ def main() -> None:
     r["u8_8x8_to_5x5_nearest_exact"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_NEAREST_EXACT))
     r["u8_8x8_to_5x5_area"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_AREA))
     r["u8_8x8_to_5x5_cubic"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_CUBIC))
-    r["u8_8x8_to_5x5_lanczos4"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_LANCZOS4))
+    r["u8_8x8_to_5x5_lanczos4"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_LANCZOS4))
     r["u8_fx0.5_fy0.5"] = tolist(cv2.resize(img8, None, fx=0.5, fy=0.5))
     r["u8_fx0.6_fy0.6_dsize"] = list(cv2.resize(img8, None, fx=0.6, fy=0.6).shape)
     r["u8_8x8_to_8x8_identity"] = tolist(cv2.resize(img8, (8, 8)))
@@ -561,6 +645,7 @@ def main() -> None:
     results["resize_nearest_exact"] = nearest_exact_cases(img8)
     results["resize_area"] = area_cases(img8)
     results["resize_cubic"] = cubic_cases(img8)
+    results["resize_lanczos4"] = lanczos4_cases(img8)
 
     # --- remap
     rm = {"src_u8": tolist(img8)}

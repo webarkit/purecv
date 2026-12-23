@@ -103,15 +103,16 @@ where
 ///   side; the sampling then uses `1 / fx` and `1 / fy` themselves, not the ratio of the
 ///   rounded sizes. Otherwise they are ignored and the scales are `dsize / src size`.
 /// * `interpolation` - [`InterpolationFlags::Linear`], [`InterpolationFlags::Nearest`],
-///   [`InterpolationFlags::NearestExact`], [`InterpolationFlags::Area`] or
-///   [`InterpolationFlags::Cubic`].
+///   [`InterpolationFlags::NearestExact`], [`InterpolationFlags::Area`],
+///   [`InterpolationFlags::Cubic`] or [`InterpolationFlags::Lanczos4`].
 ///
 /// When the output has the size of the source, the result is a copy for every mode.
 ///
 /// `Linear` follows `hal::resize`: `u8` blends with 11-bit fixed-point coefficients, `u16` and
 /// `i16` blend in `f32` and round half to even, `f32` blends in `f32`, `f64` in `f64` with `f32`
 /// coefficients; float outputs are not rounded. A scale of exactly 2 in both directions
-/// averages 2x2 blocks (`INTER_AREA`), as OpenCV does. `Nearest` takes the source pixel at
+/// averages 2x2 blocks (`INTER_AREA`), as OpenCV does; a block of `-0.0` can give another sign of
+/// zero (see `Area`). `Nearest` takes the source pixel at
 /// `floor(x / fx)`, `floor(y / fy)` (OpenCV's `INTER_NEAREST`).
 ///
 /// `NearestExact` is OpenCV's `INTER_NEAREST_EXACT`
@@ -162,16 +163,30 @@ where
 /// are `f32` for `u16`, `i16` and `f32`, and `f64` for `f64`. Integer outputs are rounded and
 /// saturated.
 ///
-/// The values of `Cubic` are, in every build of purecv, those of OpenCV built with its 128-bit SIMD
-/// baseline on x86 (SSE2). That code blends the rows of the first `n / 8 * 8` elements of an output
-/// row of `n = cols * channels` (`n / 4 * 4` for `f32`) from the last to the first, for `u8` in
-/// `f32` with ties to even; the other elements, and all of `f64`, are blended from the first to the
-/// last, for `u8` in fixed point with ties up. Two other builds of OpenCV can differ:
-/// * without that baseline: by at most 1 for `u8` as far as measured (25 of 673410 values, against
-///   the formula of the scalar code), and in the last bits for `u16`, `i16` and `f32`;
+/// `Lanczos4` is OpenCV's `INTER_LANCZOS4`
+/// ([`resize.cpp` L2009-L2100](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2009-L2100)):
+/// the same with 8 x 8 source pixels and the weights of `interpolateLanczos4`
+/// ([L918-L947](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L918-L947)).
+///
+/// The values of `Cubic` and `Lanczos4` are, in every build of purecv, those of OpenCV built with
+/// its 128-bit SIMD baseline on x86 (SSE2). That code blends the rows of the first `n / 8 * 8`
+/// elements of an output row of `n = cols * channels` (`n / 4 * 4` for `f32`) from the last to the
+/// first, for `u8` in `f32` with ties to even; the other elements, and all of `f64`, are blended
+/// from the first to the last, for `u8` in fixed point with ties up. In `Lanczos4` only `i16` and
+/// `f32` have such blocks: `u8` and `u16` are blended like `f64`, from the first row to the last.
+/// The weights of `Lanczos4` take `sin` and `cos` from the platform's `std`, or from `libm` without
+/// it; the two give the same weights where it was measured (Windows). Other builds of OpenCV can
+/// differ:
+/// * without that baseline: `Cubic` by at most 1 for `u8` as far as measured (25 of 673410 values,
+///   against the formula of the scalar code) and in the last bits for `u16`, `i16` and `f32`;
+///   `Lanczos4` in the last bits for `i16` and `f32`;
+/// * with a baseline of wider vectors or with FMA (such as AVX2): the blocks have another size and
+///   the multiply-add is fused, so the last bits can differ;
 /// * on ARM the order is the same, but the multiply-add of NEON is fused on ARMv8
 ///   ([`intrin_neon.hpp` L1180-L1199](https://github.com/opencv/opencv/blob/4.10.0/modules/core/include/opencv2/core/hal/intrin_neon.hpp#L1180-L1199)),
-///   so the last bits can differ.
+///   so the last bits can differ. There, as in an x86 build without SSE4.1 code, `Lanczos4` for
+///   `u16` also adds the rows from the last to the first
+///   ([L1470-L1502](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1470-L1502)).
 ///
 /// The exact 2x downscale (`resizeAreaFast_`) rounds differently from the blend of `Linear`:
 /// * `u8`, `u16` and `i16` with 1, 3 or 4 channels: a whole 2x2 block is
@@ -192,8 +207,8 @@ where
 /// * an empty source, or one whose data does not hold `rows * cols * channels` elements;
 /// * a `dsize` with a zero side and `fx <= 0` or `fy <= 0` (or NaN), or scale factors giving
 ///   an empty size or one that does not fit an `i32`;
-/// * `Linear`, `Area` or `Cubic` on `i8` or `i32` (OpenCV has none of them for `CV_8S` and
-///   `CV_32S`), except when the output size equals the source size (a copy, as in OpenCV);
+/// * `Linear`, `Area`, `Cubic` or `Lanczos4` on `i8` or `i32` (OpenCV has none of them for `CV_8S`
+///   and `CV_32S`), except when the output size equals the source size (a copy, as in OpenCV);
 ///   `Nearest` and `NearestExact` take both;
 /// * `Area` with more than 4 channels when both scales are at least 1 and not both are integers
 ///   ([`resize.cpp` L3989](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3989));
@@ -287,6 +302,26 @@ where
             };
             let inv_scale = (inv_scale_x, inv_scale_y);
             resize_taps(src, depth, (dw, dh, len), inv_scale, cubic_weights, lanes)
+        }
+        InterpolationFlags::Lanczos4 => {
+            // `VResizeLanczos4Vec_32f16s` and `_32f`
+            // (https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1506-L1565).
+            // `u8` has none (L3855-L3876), and the one of `u16` adds the rows in the scalar order
+            // (https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.sse4_1.cpp#L189-L226).
+            let lanes = match depth {
+                Depth::I16 => 8,
+                Depth::F32 => 4,
+                Depth::U8 | Depth::I8 | Depth::U16 | Depth::I32 | Depth::F64 => 0,
+            };
+            let inv_scale = (inv_scale_x, inv_scale_y);
+            resize_taps(
+                src,
+                depth,
+                (dw, dh, len),
+                inv_scale,
+                lanczos4_weights,
+                lanes,
+            )
         }
         InterpolationFlags::Area => {
             resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y, true)
@@ -691,12 +726,14 @@ where
     })
 }
 
-/// `linear_tab`, `cubic_tab`, `areafast_tab` and `area_tab` have no CV_8S and CV_32S entries
+/// `linear_tab`, `cubic_tab`, `lanczos4_tab`, `areafast_tab` and `area_tab` have no CV_8S and
+/// CV_32S entries
 /// ([`resize.cpp` L3793-L3888](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3793-L3888)):
 /// `CV_Assert(func != 0)`.
 fn no_linear_depth() -> PureCvError {
     PureCvError::InvalidInput(
-        "resize: INTER_LINEAR, INTER_CUBIC and INTER_AREA support u8, u16, i16, f32 and f64"
+        "resize: INTER_LINEAR, INTER_CUBIC, INTER_AREA and INTER_LANCZOS4 support u8, u16, i16, \
+         f32 and f64"
             .to_string(),
     )
 }
@@ -840,7 +877,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-//  Kernels with more than two taps: INTER_CUBIC
+//  Kernels with more than two taps: INTER_CUBIC and INTER_LANCZOS4
 // ---------------------------------------------------------------------------
 
 /// `interpolateCubic`
@@ -851,6 +888,40 @@ fn cubic_weights(x: f32) -> [f32; 4] {
     let c1 = ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
     let c2 = ((A + 2.0) * (1.0 - x) - (A + 3.0)) * (1.0 - x) * (1.0 - x) + 1.0;
     [c0, c1, c2, 1.0 - c0 - c1 - c2]
+}
+
+/// `interpolateLanczos4`
+/// ([`resize.cpp` L918-L947](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L918-L947)):
+/// `sin` and `cos` in `f64`, the weights and their sum in `f32`. The weights depend on `x + 3` in
+/// `f32` only.
+pub(crate) fn lanczos4_weights(x: f32) -> [f32; 8] {
+    use core::f64::consts::{FRAC_1_SQRT_2 as S45, PI};
+    const CS: [(f64, f64); 8] = [
+        (1.0, 0.0),
+        (-S45, -S45),
+        (0.0, 1.0),
+        (S45, -S45),
+        (-1.0, 0.0),
+        (S45, S45),
+        (0.0, -1.0),
+        (-S45, S45),
+    ];
+    let x3 = x + 3.0;
+    let y0 = -f64::from(x3) * PI * 0.25;
+    let (s0, c0) = (y0.sin(), y0.cos());
+    let coeffs: [f32; 8] = core::array::from_fn(|i| {
+        let d = x3 - i as f32;
+        if d.abs() >= 1e-6 {
+            let y = -f64::from(d) * PI * 0.25;
+            ((CS[i].0 * s0 + CS[i].1 * c0) / (y * y)) as f32
+        } else {
+            // The formula tends to 0 / 0: this weight outweighs the others, so it ends up as 1.
+            1e30
+        }
+    });
+    // Not `c / sum`: that rounds once, OpenCV twice.
+    let inv_sum = 1.0 / sum_first_to_last::<f32, 8>(|i| coeffs[i]);
+    coeffs.map(|c| c * inv_sum)
 }
 
 /// The `N` source pixels of an output index, from `first` on (it can be outside the source, whose
@@ -882,10 +953,11 @@ fn taps_table<W, const N: usize>(
 /// `hal::resize` for a kernel of `N` taps, whose weights at a phase are `weights`.
 ///
 /// `lanes` is the block of OpenCV's vertical SIMD code for this mode and depth in elements, 0 if it
-/// has none: 8 or 4, the 128 bits of the baseline of every x86 build. That code adds the rows from
-/// the last to the first, the scalar code that finishes each row of the output from the first to
-/// the last, and the last bits of a float sum depend on it. For `u8` the arithmetic differs too. So
-/// the first `n / lanes * lanes` elements of a row must not be computed like the others.
+/// has none or one that gives the scalar result: 8 or 4, the 128 bits of the default x86 baseline.
+/// That code adds the rows from the last to the first, the scalar code that finishes each row of the
+/// output from the first to the last, and the last bits of a float sum depend on it. For `u8` the
+/// arithmetic differs too. So the first `n / lanes * lanes` elements of a row must not be computed
+/// like the others.
 fn resize_taps<T, const N: usize>(
     src: &Matrix<T>,
     depth: Depth,
@@ -903,7 +975,8 @@ where
     // The elements of a row of `n` that are in whole blocks.
     let in_blocks = move |n: usize| n.checked_div(lanes).unwrap_or(0) * lanes;
     Ok(match depth {
-        // 11-bit weights in both directions, `int` rows.
+        // 11-bit weights in both directions, `int` rows. The `i32` sums fit: over all the phases of
+        // the 8 taps they reach 2109474272 with the rounding term.
         Depth::U8 => {
             let fixed = |a: f32| i32::from(i16::saturate_from_f32(a * COEF_SCALE));
             let store = |v: u8| T::from_u8(v).unwrap_or_default();
@@ -965,8 +1038,9 @@ fn sum_first_to_last<W: Add<Output = W>, const N: usize>(term: impl Fn(usize) ->
     (1..N).fold(term(0), |sum, k| sum + term(k))
 }
 
-/// `term(0) + (term(1) + (... + term(N - 1)))`: the nested `v_muladd` of `VResizeCubicVec_*`
-/// ([`resize.cpp` L1354-L1452](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1354-L1452)),
+/// `term(0) + (term(1) + (... + term(N - 1)))`: the nested `v_muladd` of `VResizeCubicVec_*` and
+/// `VResizeLanczos4Vec_*`
+/// ([`resize.cpp` L1354-L1565](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1354-L1565)),
 /// which on x86 without FMA are a product and a sum, each rounded.
 #[inline(always)]
 fn sum_last_to_first<W: Add<Output = W>, const N: usize>(term: impl Fn(usize) -> W) -> W {
@@ -1060,10 +1134,11 @@ where
     Matrix::from_vec(ytab.len(), xtab.len(), cn, data)
 }
 
-/// The horizontal pass, `HResizeCubic`
-/// ([`resize.cpp` L1936-L1985](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1936-L1985)):
+/// The horizontal pass, `HResizeCubic` and `HResizeLanczos4`
+/// ([`resize.cpp` L1936-L1985](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1936-L1985),
+/// [L2009-L2060](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2009-L2060)):
 /// always scalar, the taps added from the first to the last. Where one falls outside the row,
-/// OpenCV starts the sum at 0 (L1950-L1970), which only shows in the sign of a zero.
+/// OpenCV starts the sum at 0 (L1950-L1970, L2027-L2043), which only shows in the sign of a zero.
 ///
 /// `CN` is `cn` when it is known at compile time, else 0.
 fn filter_row<T: Copy, W, const N: usize, const CN: usize>(
@@ -1257,7 +1332,7 @@ where
 //  INTER_AREA: integer scales (resizeAreaFast_) and tables (resizeArea_)
 // ---------------------------------------------------------------------------
 
-/// `saturate_cast<T>(float)` for the depths of `INTER_AREA` and `INTER_CUBIC`.
+/// `saturate_cast<T>(float)` for the depths of `INTER_AREA`, `INTER_CUBIC` and `INTER_LANCZOS4`.
 fn store_f32<T: Default + FromPrimitive>(depth: Depth, v: f32) -> T {
     match depth {
         Depth::U8 => T::from_u8(u8::saturate_from_f32(v)),
