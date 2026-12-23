@@ -101,7 +101,8 @@ where
 /// * `fx`, `fy`      - Scale factors along x and y. They are only used when `dsize` has a zero
 ///   side; the sampling then uses `1 / fx` and `1 / fy` themselves, not the ratio of the
 ///   rounded sizes. Otherwise they are ignored and the scales are `dsize / src size`.
-/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
+/// * `interpolation` - [`InterpolationFlags::Linear`], [`InterpolationFlags::Nearest`] or
+///   [`InterpolationFlags::NearestExact`].
 ///
 /// When the output has the size of the source, the result is a copy for every mode.
 ///
@@ -109,7 +110,22 @@ where
 /// `i16` blend in `f32` and round half to even, `f32` blends in `f32`, `f64` in `f64` with `f32`
 /// coefficients; float outputs are not rounded. A scale of exactly 2 in both directions
 /// averages 2x2 blocks (`INTER_AREA`), as OpenCV does. `Nearest` takes the source pixel at
-/// `floor(x / fx)`, `floor(y / fy)` (OpenCV's `INTER_NEAREST`, not `INTER_NEAREST_EXACT`).
+/// `floor(x / fx)`, `floor(y / fy)` (OpenCV's `INTER_NEAREST`).
+///
+/// `NearestExact` is OpenCV's `INTER_NEAREST_EXACT`
+/// ([`resizeNN_bitexact` L1211-L1232](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1211-L1232)):
+/// it takes the source pixel nearest to the centre of the output pixel, in 16-bit fixed point.
+/// Along a source side `n` and an output side `d`, with integer divisions,
+/// `f = ((n << 16) + d / 2) / d` and the index of `x` is `(f * x + f / 2 - n % 2) >> 16`. Only the
+/// two sizes count: `fx` and `fy` give the output size and nothing else.
+///
+/// It differs from OpenCV where OpenCV's behaviour is undefined: the index is computed in `i64`
+/// and clamped to `0..=n - 1`, while OpenCV computes it in `int` and only clamps the upper side.
+/// * A source side of 32768 or more (or slightly less with a very large output) overflows
+///   OpenCV's `int`; here the formula above holds.
+/// * An odd source side `n` enlarged to more than about `43690 * n` (a source 1 wide into 43691
+///   columns or more) gives negative indices, for the first output pixel or, when `f` is 0, for
+///   all of them, and OpenCV reads before the source; here they are clamped to 0.
 ///
 /// The exact 2x downscale (`resizeAreaFast_`) rounds differently from the blend above:
 /// * `u8`, `u16` and `i16` with 1, 3 or 4 channels: a whole 2x2 block is
@@ -127,13 +143,14 @@ where
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] for:
-/// * an empty source;
+/// * an empty source, or one whose data does not hold `rows * cols * channels` elements;
 /// * a `dsize` with a zero side and `fx <= 0` or `fy <= 0` (or NaN), or scale factors giving
 ///   an empty size or one that does not fit an `i32`;
 /// * `Linear` on `i8` or `i32` (OpenCV has no `INTER_LINEAR` for `CV_8S` and `CV_32S`), except
-///   when the output size equals the source size (a copy, as in OpenCV);
+///   when the output size equals the source size (a copy, as in OpenCV); `Nearest` and
+///   `NearestExact` take both;
 /// * `u32`, `i64` and `u64` in every mode (OpenCV has no such depth);
-/// * any other interpolation mode.
+/// * an output with a side that does not fit an `i32`, or too large for one allocation.
 ///
 /// # Example
 /// ```
@@ -195,19 +212,6 @@ where
             PureCvError::InvalidInput(format!("resize: a {dw}x{dh} output does not fit memory"))
         })?;
 
-    // `InterpolationFlags` is `#[non_exhaustive]`: a mode added later is rejected here until
-    // `resize_with` supports it, even when the size does not change.
-    let linear = match interpolation {
-        InterpolationFlags::Nearest => false,
-        InterpolationFlags::Linear => true,
-        #[allow(unreachable_patterns)]
-        _ => {
-            return Err(PureCvError::InvalidInput(format!(
-                "resize: unsupported interpolation {interpolation:?}"
-            )))
-        }
-    };
-
     // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4182-L4187
     if dw == src.cols && dh == src.rows {
         return Ok(src.clone());
@@ -221,10 +225,12 @@ where
         false,
         ALLOC_LIMIT,
     )?;
-    if linear {
-        resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y)
-    } else {
-        Ok(resize_nn(src, dw, dh, len, inv_scale_x, inv_scale_y))
+    match interpolation {
+        InterpolationFlags::Nearest => Ok(resize_nn(src, dw, dh, len, inv_scale_x, inv_scale_y)),
+        InterpolationFlags::Linear => {
+            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y)
+        }
+        InterpolationFlags::NearestExact => Ok(resize_nn_exact(src, dw, dh, len)),
     }
 }
 
@@ -257,7 +263,7 @@ const ALLOC_LIMIT: usize = isize::MAX as usize;
 /// wide or tall `dsize` on a 32-bit target (wasm32) returns an error instead of panicking with
 /// "capacity overflow".
 ///
-/// Always checked: the output and a `usize` per output column (`resize_nn`'s `x_ofs`). With
+/// Always checked: the output and a `usize` per output column (`x_ofs` of `copy_nearest`). With
 /// `linear`, also the tables and rows of the `INTER_LINEAR` blend (`LinearCoeffs` and
 /// `linear_kernel`): `xofs` (`usize`) and `alpha` (`[f32; 2]`) per column, `yofs`
 /// (`[usize; 2]`) and `beta` (`[f32; 2]`) per row, the coefficients converted to the work
@@ -350,7 +356,7 @@ pub(crate) fn for_each_row<W: Send>(
 }
 
 // ---------------------------------------------------------------------------
-//  INTER_NEAREST
+//  INTER_NEAREST and INTER_NEAREST_EXACT
 // ---------------------------------------------------------------------------
 
 /// `resizeNN`
@@ -367,15 +373,64 @@ fn resize_nn<T>(
 where
     T: Default + Copy + Send + Sync,
 {
-    let cn = src.channels;
     let (ifx, ify) = (1.0 / inv_scale_x, 1.0 / inv_scale_y);
-    let x_ofs: Vec<usize> = (0..dw)
-        .map(|x| floor_index(x as f64 * ifx, src.cols) * cn)
-        .collect();
+    copy_nearest(
+        src,
+        dw,
+        dh,
+        len,
+        |x| floor_index(x as f64 * ifx, src.cols),
+        |y| floor_index(y as f64 * ify, src.rows),
+    )
+}
+
+/// `resizeNN_bitexact`
+/// ([`resize.cpp` L1118-L1232](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1118-L1232)).
+fn resize_nn_exact<T>(src: &Matrix<T>, dw: usize, dh: usize, len: usize) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+{
+    copy_nearest(
+        src,
+        dw,
+        dh,
+        len,
+        exact_index(src.cols, dw),
+        exact_index(src.rows, dh),
+    )
+}
+
+/// The source index of each output index along a side of `n` pixels resized to `d`
+/// ([`resize.cpp` L1214-L1227](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1214-L1227)).
+///
+/// OpenCV computes it in `int` and only takes `min(sx, n - 1)`. Here it is `i64`, which `n << 16`
+/// needs from `n = 32768` on, and clamped at 0 too: an odd `n` with `f <= 1` starts at -1. Both
+/// sides fit an `i32` (`check_int`), so nothing overflows.
+fn exact_index(n: usize, d: usize) -> impl Fn(usize) -> usize + Sync + Send {
+    let (n, d) = (n as i64, d as i64);
+    let f = ((n << 16) + d / 2) / d;
+    let f0 = f / 2 - n % 2;
+    move |x| ((f * x as i64 + f0) >> 16).clamp(0, n - 1) as usize
+}
+
+/// Copies the source pixel `(sx_of(x), sy_of(y))` to each output pixel `(x, y)`.
+fn copy_nearest<T>(
+    src: &Matrix<T>,
+    dw: usize,
+    dh: usize,
+    len: usize,
+    sx_of: impl Fn(usize) -> usize,
+    sy_of: impl Fn(usize) -> usize + Sync + Send,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+{
+    let cn = src.channels;
+    let x_ofs: Vec<usize> = (0..dw).map(|x| sx_of(x) * cn).collect();
     let mut data = vec![T::default(); len];
     let src_row_len = src.cols * cn;
     for_each_row(&mut data, dw * cn, |y, row| {
-        let sy = floor_index(y as f64 * ify, src.rows);
+        let sy = sy_of(y);
         let s = &src.data[sy * src_row_len..(sy + 1) * src_row_len];
         for (d, &sx) in row.chunks_exact_mut(cn).zip(&x_ofs) {
             d.copy_from_slice(&s[sx..sx + cn]);

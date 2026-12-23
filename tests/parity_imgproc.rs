@@ -2003,6 +2003,266 @@ fn resize_depths_match_opencv() {
     }
 }
 
+/// The bits of an element for [`bits_checksum`], and its value as an `f64` (exact for every
+/// depth of OpenCV).
+trait Element: Copy {
+    fn bits(self) -> u32;
+    fn value(self) -> f64;
+}
+
+macro_rules! int_element {
+    ($($t:ty => $unsigned:ty),*) => {$(
+        impl Element for $t {
+            fn bits(self) -> u32 {
+                u32::from(self as $unsigned)
+            }
+            fn value(self) -> f64 {
+                f64::from(self)
+            }
+        }
+    )*};
+}
+
+int_element!(u8 => u8, i8 => u8, u16 => u16, i16 => u16, i32 => u32);
+
+impl Element for f32 {
+    fn bits(self) -> u32 {
+        self.to_bits()
+    }
+    fn value(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl Element for f64 {
+    fn bits(self) -> u32 {
+        (self.to_bits() ^ (self.to_bits() >> 32)) as u32
+    }
+    fn value(self) -> f64 {
+        self
+    }
+}
+
+/// `sum((i + 1) * bits_i) mod 2^32` over the element bits, `bits_checksum` of `imgproc_geom.py`:
+/// integers as their unsigned value, `f32` as its bits, `f64` as the xor of its two halves.
+fn bits_checksum<T: Element>(data: &[T]) -> u32 {
+    data.iter().enumerate().fold(0u32, |acc, (i, &v)| {
+        acc.wrapping_add((i as u32 + 1).wrapping_mul(v.bits()))
+    })
+}
+
+/// What `resize_sums` of `imgproc_geom.py` records for one output.
+#[derive(Debug, PartialEq)]
+struct ResizeDigest {
+    /// (cols, rows)
+    size: (usize, usize),
+    sum: u32,
+    /// The first, the middle (index `len / 2`) and the last value.
+    values: [f64; 3],
+}
+
+/// The large cases of `imgproc_geom.py` (`RESIZE_CASES`): source (cols, rows), dsize, (fx, fy).
+type ResizeCase = ((usize, usize), (usize, usize), (f64, f64));
+
+#[rustfmt::skip]
+fn resize_case(name: &str) -> ResizeCase {
+    match name {
+        "72x60_to_37x29" => ((72, 60), (37, 29), (0.0, 0.0)),
+        "72x60_to_101x83" => ((72, 60), (101, 83), (0.0, 0.0)),
+        "73x61_to_37x29" => ((73, 61), (37, 29), (0.0, 0.0)),
+        "73x61_to_101x83" => ((73, 61), (101, 83), (0.0, 0.0)),
+        "72x60_fx0.61_fy0.37" => ((72, 60), (0, 0), (0.61, 0.37)),
+        "73x61_fx1.37_fy1.73" => ((73, 61), (0, 0), (1.37, 1.73)),
+        _ => panic!("no resize case {name}"),
+    }
+}
+
+/// Resizes `pattern_u8` converted to `depth` as `DEPTHS` of `imgproc_geom.py` does.
+fn resize_digest(
+    ((cols, rows), (dw, dh), (fx, fy)): ResizeCase,
+    depth: &str,
+    channels: usize,
+    mode: InterpolationFlags,
+) -> Result<ResizeDigest, PureCvError> {
+    let p = pattern_u8(rows, cols, channels);
+    let dsize = Size::new(dw, dh);
+    macro_rules! digest {
+        ($src:expr) => {{
+            let dst = resize_with(&$src, dsize, fx, fy, mode)?;
+            assert_eq!(dst.data.len(), dst.rows * dst.cols * channels);
+            let len = dst.data.len();
+            Ok(ResizeDigest {
+                size: (dst.cols, dst.rows),
+                sum: bits_checksum(&dst.data),
+                values: [0, len / 2, len - 1].map(|i| dst.data[i].value()),
+            })
+        }};
+    }
+    match depth {
+        "u8" => digest!(p),
+        "i8" => digest!(map_u8(&p, |v| (v as i16 - 128) as i8)),
+        "u16" => digest!(map_u8(&p, |v| v as u16 * 257)),
+        "i16" => digest!(map_u8(&p, |v| (v as i32 * 257 - 32768) as i16)),
+        "i32" => digest!(map_u8(&p, |v| (v as i32 - 128) * 1_000_003)),
+        "f32" => digest!(map_u8(&p, |v| v as f32 / 7.0f32)),
+        "f64" => digest!(map_u8(&p, |v| v as f64 / 7.0)),
+        _ => panic!("no depth {depth}"),
+    }
+}
+
+/// Compares every row of a `resize_sums` table, for 1 to 5 channels.
+fn assert_resize_sums(mode: InterpolationFlags, rows: &[ocv_resize_modes::Sums]) {
+    for &(case, depth, size, sums, values_c3) in rows {
+        for (sum, channels) in sums.into_iter().zip(1..) {
+            let ctx = format!("{mode:?} {case} {depth} {channels} channels");
+            let got = resize_digest(resize_case(case), depth, channels, mode).expect(&ctx);
+            assert_eq!((got.size, got.sum), (size, sum), "{ctx}");
+            if channels == 3 {
+                assert_eq!(got.values, values_c3, "{ctx}");
+            }
+        }
+    }
+}
+
+/// INTER_NEAREST_EXACT is `resizeNN_bitexact`: small images value by value, two of them 67
+/// columns wide, one enlarged and one shrunk.
+#[test]
+fn resize_with_nearest_exact_matches_opencv() {
+    use ocv_resize_modes::*;
+    let nnx = InterpolationFlags::NearestExact;
+    let img8 = pattern_u8(8, 8, 1);
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_nearest_exact
+    let dst = resize_with(&img8, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_NEAREST_EXACT);
+    // imgproc_geom.py: resize_nearest_exact.u8_2x3_to_67x3, u8_101x4_to_67x3, u8_1x1_to_5x3,
+    // u8c3_5x4_to_7x3 (cols x rows)
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    type Case<'a> = (&'a str, Matrix<u8>, (usize, usize), &'a [u8]);
+    let cases: [Case; 4] = [
+        ("2x3", pattern_u8(3, 2, 1), (67, 3), &NNX_U8_2X3_TO_67X3),
+        (
+            "101x4",
+            pattern_u8(4, 101, 1),
+            (67, 3),
+            &NNX_U8_101X4_TO_67X3,
+        ),
+        ("1x1", one, (5, 3), &NNX_U8_1X1_TO_5X3),
+        ("5x4 c3", pattern_u8(4, 5, 3), (7, 3), &NNX_U8C3_5X4_TO_7X3),
+    ];
+    for (what, src, (w, h), expected) in cases {
+        let dst = resize_with(&src, Size::new(w, h), 0.0, 0.0, nnx).unwrap();
+        assert_eq!((dst.cols, dst.rows, dst.channels), (w, h, src.channels));
+        assert_eq!(dst.data, expected, "{what}");
+    }
+    // imgproc_geom.py: resize_nearest_exact.i8_8x8_to_5x5, i32_8x8_to_5x5: the two depths the
+    // interpolating modes do not have
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    let dst = resize_with(&i8src, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, NNX_I8_8X8_TO_5X5);
+    let i32src = map_u8(&img8, |v| (v as i32 - 128) * 1_000_003);
+    let dst = resize_with(&i32src, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, NNX_I32_8X8_TO_5X5);
+}
+
+/// INTER_NEAREST_EXACT on every depth and 1 to 5 channels, even and odd source sides, shrunk and
+/// enlarged, with a dsize and with scale factors.
+#[test]
+fn resize_nearest_exact_depths_and_channels_match_opencv() {
+    // imgproc_geom.py: resize_nearest_exact.sums
+    assert_resize_sums(InterpolationFlags::NearestExact, ocv_resize_modes::NNX_SUMS);
+}
+
+/// The scale factors only give INTER_NEAREST_EXACT its size, a size that does not change is a copy,
+/// and `u32`, `i64` and `u64` have no OpenCV depth (`nearest_exact_cases` of `imgproc_geom.py`
+/// asserts the first two on cv2).
+#[test]
+fn resize_nearest_exact_size_copy_and_rejected_depths() {
+    let nnx = InterpolationFlags::NearestExact;
+    let zero = Size::new(0, 0);
+    let src = pattern_u8(61, 73, 1);
+    let by_factor = resize_with(&src, zero, 1.37, 1.73, nnx).unwrap();
+    let by_size = resize_with(&src, Size::new(100, 106), 0.0, 0.0, nnx).unwrap();
+    assert_eq!((by_factor.cols, by_factor.rows), (100, 106));
+    assert_eq!(by_factor.data, by_size.data);
+
+    let img8 = pattern_u8(8, 8, 1);
+    let same = resize_with(&img8, Size::new(8, 8), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(same.data, img8.data);
+
+    let invalid = |r: Option<PureCvError>| matches!(r, Some(PureCvError::InvalidInput(_)));
+    let s5 = Size::new(5, 5);
+    assert!(invalid(
+        resize_with(&map_u8(&img8, u32::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(
+        resize_with(&map_u8(&img8, i64::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(
+        resize_with(&map_u8(&img8, u64::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(resize_with(&img8, zero, 0.0, 0.5, nnx).err()));
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    assert!(invalid(resize_with(&empty, s5, 0.0, 0.0, nnx).err()));
+}
+
+/// A purecv property, not OpenCV values: the index of INTER_NEAREST_EXACT is computed in `i64` and
+/// clamped to the source. OpenCV computes it in `int` and only clamps the upper side, which is
+/// undefined behaviour in both cases below (`nearest_exact_undefined` of `imgproc_geom.py`).
+#[test]
+fn resize_nearest_exact_index_is_64_bit_and_clamped() {
+    let nnx = InterpolationFlags::NearestExact;
+    // One column into 43691: OpenCV's index of column 0 is -1.
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    for (w, h) in [(43691, 1), (1, 43691)] {
+        let dst = resize_with(&one, Size::new(w, h), 0.0, 0.0, nnx).unwrap();
+        assert_eq!(dst.data, vec![77u8; 43691], "{w}x{h}");
+    }
+    // A side of 32768: `32768 << 16` does not fit an `int`. Every element holds its index.
+    let n = 32768i64;
+    let d = 1000i64;
+    let f = ((n << 16) + d / 2) / d;
+    let expected: Vec<i32> = (0..d).map(|x| ((f * x + f / 2) >> 16) as i32).collect();
+    let row = Matrix::from_vec(1, 32768, 1, (0..32768).collect::<Vec<i32>>());
+    let dst = resize_with(&row, Size::new(1000, 1), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, expected);
+    let col = Matrix::from_vec(32768, 1, 1, row.data);
+    let dst = resize_with(&col, Size::new(1, 1000), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, expected);
+}
+
+/// `remap` and `warp_perspective` take only `Nearest` and `Linear`: the modes `resize_with` has
+/// beyond them are an error in each of the six functions.
+#[test]
+fn remap_and_warp_perspective_reject_the_other_resize_modes() {
+    let src = pattern_u8(8, 8, 1);
+    let (mx, my) = (map8(|x, _| x), map8(|_, y| y));
+    let maps = RemapMaps::Planar(&mx, &my);
+    let m = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let size = Size2i::new(8, 8);
+    let (flags, border, bv) = (WarpFlags::default(), B101, Scalar::all(9u8));
+    let dst = Matrix::from_vec(8, 8, 1, vec![5u8; 64]);
+    for mode in [InterpolationFlags::NearestExact] {
+        let mut remapped = dst.clone();
+        let mut warped = dst.clone();
+        let results = [
+            remap(&src, &mx, &my, mode, border, bv).err(),
+            remap_with(&src, maps, mode, flags, border, bv).err(),
+            remap_into(&src, &mut remapped, maps, mode, flags, border, bv).err(),
+            warp_perspective(&src, &m, size, mode, border, bv).err(),
+            warp_perspective_with(&src, &m, size, mode, flags, border, bv).err(),
+            warp_perspective_into(&src, &mut warped, &m, mode, flags, border, bv).err(),
+        ];
+        for (i, r) in results.into_iter().enumerate() {
+            assert!(
+                matches!(r, Some(PureCvError::InvalidInput(_))),
+                "{mode:?} function {i}"
+            );
+        }
+        assert_eq!(remapped.data, dst.data, "{mode:?}");
+        assert_eq!(warped.data, dst.data, "{mode:?}");
+    }
+}
+
 /// `InterpolationFlags` is `#[non_exhaustive]`: code outside purecv needs a wildcard arm.
 #[test]
 fn interpolation_flags_match_needs_a_wildcard_arm() {
@@ -2010,11 +2270,17 @@ fn interpolation_flags_match_needs_a_wildcard_arm() {
         match flag {
             InterpolationFlags::Nearest => "nearest",
             InterpolationFlags::Linear => "linear",
+            InterpolationFlags::NearestExact => "nearest exact",
             _ => "other",
         }
     }
     assert_eq!(name(InterpolationFlags::Nearest), "nearest");
     assert_eq!(name(InterpolationFlags::Linear), "linear");
+    assert_eq!(name(InterpolationFlags::NearestExact), "nearest exact");
+    // The values of OpenCV's enum.
+    assert_eq!(InterpolationFlags::Nearest as i32, 0);
+    assert_eq!(InterpolationFlags::Linear as i32, 1);
+    assert_eq!(InterpolationFlags::NearestExact as i32, 6);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -9139,4 +9405,79 @@ fn reference_image_warp_perspective_translation_matches_opencv() {
         &w,
         ocv_reference_image::WARP_PERSPECTIVE_LINEAR_T0_5_0_25_REPLICATE,
     );
+}
+
+/// The resize modes beyond `Nearest` and `Linear` (`imgproc_geom.py`, "resize" and
+/// "resize_nearest_exact").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_resize_modes {
+    /// A row of `resize_sums`: case, depth, output (cols, rows), the checksum for 1 to 5 channels,
+    /// and the first, the middle and the last value of the 3-channel output.
+    pub type Sums = (
+        &'static str,
+        &'static str,
+        (usize, usize),
+        [u32; 5],
+        [f64; 3],
+    );
+
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_NEAREST_EXACT: [u8; 25] = [0, 194, 132, 101, 39, 6, 200, 138, 107, 45, 12, 206, 144, 113, 51, 15, 209, 147, 116, 54, 21, 215, 153, 122, 60];
+    #[rustfmt::skip]
+    pub const NNX_U8_2X3_TO_67X3: [u8; 201] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231];
+    #[rustfmt::skip]
+    pub const NNX_U8_101X4_TO_67X3: [u8; 201] = [0, 194, 163, 101, 70, 8, 233, 171, 140, 78, 47, 241, 210, 148, 117, 55, 24, 218, 187, 125, 94, 32, 1, 195, 164, 102, 71, 9, 234, 172, 141, 79, 48, 242, 180, 149, 87, 56, 250, 219, 157, 126, 64, 33, 227, 196, 134, 103, 41, 10, 204, 173, 111, 80, 18, 243, 181, 150, 88, 57, 251, 220, 158, 127, 65, 34, 228, 3, 197, 166, 104, 73, 11, 236, 174, 143, 81, 50, 244, 213, 151, 120, 58, 27, 221, 190, 128, 97, 35, 4, 198, 167, 105, 74, 12, 237, 175, 144, 82, 51, 245, 183, 152, 90, 59, 253, 222, 160, 129, 67, 36, 230, 199, 137, 106, 44, 13, 207, 176, 114, 83, 21, 246, 184, 153, 91, 60, 254, 223, 161, 130, 68, 37, 231, 9, 203, 172, 110, 79, 17, 242, 180, 149, 87, 56, 250, 219, 157, 126, 64, 33, 227, 196, 134, 103, 41, 10, 204, 173, 111, 80, 18, 243, 181, 150, 88, 57, 251, 189, 158, 96, 65, 3, 228, 166, 135, 73, 42, 236, 205, 143, 112, 50, 19, 213, 182, 120, 89, 27, 252, 190, 159, 97, 66, 4, 229, 167, 136, 74, 43, 237];
+    #[rustfmt::skip]
+    pub const NNX_U8_1X1_TO_5X3: [u8; 15] = [77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77];
+    #[rustfmt::skip]
+    pub const NNX_U8C3_5X4_TO_7X3: [u8; 63] = [0, 49, 98, 225, 18, 67, 225, 18, 67, 194, 243, 36, 163, 212, 5, 163, 212, 5, 132, 181, 230, 3, 52, 101, 228, 21, 70, 228, 21, 70, 197, 246, 39, 166, 215, 8, 166, 215, 8, 135, 184, 233, 9, 58, 107, 234, 27, 76, 234, 27, 76, 203, 252, 45, 172, 221, 14, 172, 221, 14, 141, 190, 239];
+    #[rustfmt::skip]
+    pub const NNX_I8_8X8_TO_5X5: [i8; 25] = [-128, 66, 4, -27, -89, -122, 72, 10, -21, -83, -116, 78, 16, -15, -77, -113, 81, 19, -12, -74, -107, 87, 25, -6, -68];
+    #[rustfmt::skip]
+    pub const NNX_I32_8X8_TO_5X5: [i32; 25] = [-128000384, 66000198, 4000012, -27000081, -89000267, -122000366, 72000216, 10000030, -21000063, -83000249, -116000348, 78000234, 16000048, -15000045, -77000231, -113000339, 81000243, 19000057, -12000036, -74000222, -107000321, 87000261, 25000075, -6000018, -68000204];
+    #[rustfmt::skip]
+    pub const NNX_SUMS: &[Sums] = &[
+        ("72x60_to_37x29", "u8", (37, 29), [73474702, 293159016, 658447256, 1172215848, 1837343010], [3.0, 47.0, 119.0]),
+        ("72x60_to_37x29", "i8", (37, 29), [74266638, 298452968, 666999704, 1176270120, 1837480866], [-125.0, -81.0, -9.0]),
+        ("72x60_to_37x29", "u16", (37, 29), [1703129230, 2327423080, 1717220248, 611762216, 4045718306], [771.0, 12079.0, 30583.0]),
+        ("72x60_to_37x29", "i16", (37, 29), [1905864846, 3682674792, 3906646936, 1649655848, 4081009442], [-31997.0, -20689.0, -2185.0]),
+        ("72x60_to_37x29", "i32", (37, 29), [146037162, 3724730040, 2048715720, 2514469752, 1425571174], [-125000375.0, -81000243.0, -9000027.0]),
+        ("72x60_to_37x29", "f32", (37, 29), [123881743, 4191123468, 4090023570, 2403999598, 3485099524], [0.4285714328289032, 6.714285850524902, 17.0]),
+        ("72x60_to_37x29", "f64", (37, 29), [1301150614, 481716485, 3647897923, 2018104554, 2761797981], [0.42857142857142855, 6.714285714285714, 17.0]),
+        ("72x60_to_101x83", "u8", (101, 83), [148428632, 580225610, 1427540519, 2843603776, 351792614], [0.0, 44.0, 122.0]),
+        ("72x60_to_101x83", "i8", (101, 83), [214151000, 882390986, 1895919783, 3010498624, 298179814], [-128.0, -84.0, -6.0]),
+        ("72x60_to_101x83", "u16", (101, 83), [3786420056, 3089093706, 1805693223, 661730112, 216388582], [0.0, 11308.0, 31354.0]),
+        ("72x60_to_101x83", "i16", (101, 83), [3431477080, 3134018634, 1451700519, 437138240, 3671380966], [-32768.0, -21460.0, -1414.0]),
+        ("72x60_to_101x83", "i32", (101, 83), [1334156296, 1860862942, 4007805365, 2808488128, 2183696434], [-128000384.0, -84000252.0, -6000018.0]),
+        ("72x60_to_101x83", "f32", (101, 83), [165304642, 3229884057, 2227902256, 598823115, 943578164], [0.0, 6.285714149475098, 17.428571701049805]),
+        ("72x60_to_101x83", "f64", (101, 83), [2310529540, 1028680240, 2025507008, 2158403733, 2594858692], [0.0, 6.285714285714286, 17.428571428571427]),
+        ("73x61_to_37x29", "u8", (37, 29), [73809968, 293616660, 660554678, 1173860128, 1835441756], [3.0, 47.0, 91.0]),
+        ("73x61_to_37x29", "i8", (37, 29), [73620656, 293751700, 660511414, 1173862176, 1836306140], [-125.0, -81.0, -37.0]),
+        ("73x61_to_37x29", "u16", (37, 29), [1789292592, 2445037588, 2258827702, 1034342176, 3557096028], [771.0, 12079.0, 23387.0]),
+        ("73x61_to_37x29", "i16", (37, 29), [1740828720, 2479607828, 2247752118, 1034866464, 3778378332], [-31997.0, -20689.0, -9381.0]),
+        ("73x61_to_37x29", "i32", (37, 29), [405593872, 1808602300, 648095650, 1826928224, 2836379540], [-125000375.0, -81000243.0, -37000111.0]),
+        ("73x61_to_37x29", "f32", (37, 29), [130697988, 2656542147, 2837834037, 2111969501, 4130671400], [0.4285714328289032, 6.714285850524902, 13.0]),
+        ("73x61_to_37x29", "f64", (37, 29), [3215586459, 2011887796, 1644740099, 1054322626, 524281479], [0.42857142857142855, 6.714285714285714, 13.0]),
+        ("73x61_to_101x83", "u8", (101, 83), [159083158, 619938070, 1485850577, 2905875480, 367355964], [0.0, 47.0, 94.0]),
+        ("73x61_to_101x83", "i8", (101, 83), [211877270, 892503958, 1859139921, 3080012056, 367210812], [-128.0, -81.0, -34.0]),
+        ("73x61_to_101x83", "u16", (101, 83), [2229665942, 410294038, 3906476241, 3780656152, 4216169532], [0.0, 12079.0, 24158.0]),
+        ("73x61_to_101x83", "i16", (101, 83), [2860056726, 1467684630, 684300497, 1114979352, 4179010620], [-32768.0, -20689.0, -8610.0]),
+        ("73x61_to_101x83", "i32", (101, 83), [78258498, 3172381506, 1469757747, 1968478536, 618905780], [-128000384.0, -81000243.0, -34000102.0]),
+        ("73x61_to_101x83", "f32", (101, 83), [2589452644, 3561603151, 221460868, 4099499136, 3259274801], [0.0, 6.714285850524902, 13.428571701049805]),
+        ("73x61_to_101x83", "f64", (101, 83), [1428575860, 4275524415, 3193004205, 3698358369, 2535901125], [0.0, 6.714285714285714, 13.428571428571429]),
+        ("72x60_fx0.61_fy0.37", "u8", (44, 22), [59017804, 236415784, 533243032, 949304224, 1488941636], [3.0, 93.0, 119.0]),
+        ("72x60_fx0.61_fy0.37", "i8", (44, 22), [59878988, 240050728, 541475992, 959845536, 1496027460], [-125.0, -35.0, -9.0]),
+        ("72x60_fx0.61_fy0.37", "u16", (44, 22), [2282673740, 629314344, 3899473048, 3453016992, 405911108], [771.0, 23901.0, 30583.0]),
+        ("72x60_fx0.61_fy0.37", "i16", (44, 22), [2503136844, 1559860008, 1712143512, 1856625568, 2219882052], [-31997.0, -8867.0, -2185.0]),
+        ("72x60_fx0.61_fy0.37", "i32", (44, 22), [4220208100, 22933368, 1416204744, 2053997280, 2013401548], [-125000375.0, -35000105.0, -9000027.0]),
+        ("72x60_fx0.61_fy0.37", "f32", (44, 22), [2046112915, 464032851, 1469776784, 4258144512, 1559139150], [0.4285714328289032, 13.285714149475098, 17.0]),
+        ("72x60_fx0.61_fy0.37", "f64", (44, 22), [1257814715, 205258200, 1611129871, 1840064124, 4057334206], [0.42857142857142855, 13.285714285714286, 17.0]),
+        ("73x61_fx1.37_fy1.73", "u8", (100, 106), [2877954524, 2747801192, 4250459256, 2927315168, 3091639412], [0.0, 90.0, 94.0]),
+        ("73x61_fx1.37_fy1.73", "i8", (100, 106), [2879647708, 2959998824, 185006456, 2849650400, 2872160884], [-128.0, -38.0, -34.0]),
+        ("73x61_fx1.37_fy1.73", "u16", (100, 106), [899937756, 1810269800, 1446335608, 700721376, 4277346420], [0.0, 23130.0, 24158.0]),
+        ("73x61_fx1.37_fy1.73", "i16", (100, 106), [1333392860, 298288744, 72504440, 2293377248, 3925418100], [-32768.0, -9638.0, -8610.0]),
+        ("73x61_fx1.37_fy1.73", "i32", (100, 106), [2435464852, 1526524216, 3536243048, 4270627488, 1821971548], [-128000384.0, -38000114.0, -34000102.0]),
+        ("73x61_fx1.37_fy1.73", "f32", (100, 106), [3809501310, 713286154, 3592536652, 3958265138, 3399568462], [0.0, 12.857142448425293, 13.428571701049805]),
+        ("73x61_fx1.37_fy1.73", "f64", (100, 106), [2877356382, 641528753, 1013340422, 3718642488, 3217032574], [0.0, 12.857142857142858, 13.428571428571429]),
+    ];
 }

@@ -53,7 +53,14 @@ use crate::imgproc::depth::{depth_of, Depth};
 use crate::imgproc::resize::for_each_row;
 use num_traits::{FromPrimitive, ToPrimitive};
 
-/// Interpolation methods (OpenCV's `InterpolationFlags`).
+/// Interpolation methods (OpenCV's `InterpolationFlags`), with OpenCV's values.
+///
+/// [`resize_with`](crate::imgproc::resize_with) takes every mode. [`remap`], [`warp_perspective`]
+/// and their `_with` and `_into` variants take only `Nearest` and `Linear`. OpenCV's `cv::remap`
+/// rejects `INTER_NEAREST_EXACT` too
+/// ([`imgwarp.cpp` L1896](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1896));
+/// the modes it has and purecv does not are left to the follow-up issue "imgproc: remap and
+/// warp_perspective lack INTER_CUBIC and INTER_LANCZOS4".
 ///
 /// The enum is `#[non_exhaustive]`: OpenCV has more modes (`INTER_CUBIC`, `INTER_AREA`,
 /// `INTER_LANCZOS4`, ...) that may be added later, so a `match` outside purecv needs a
@@ -69,6 +76,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///     match flag {
 ///         InterpolationFlags::Nearest => "nearest",
 ///         InterpolationFlags::Linear => "linear",
+///         InterpolationFlags::NearestExact => "nearest exact",
 ///     }
 /// }
 /// ```
@@ -82,6 +90,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///     match flag {
 ///         InterpolationFlags::Nearest => "nearest",
 ///         InterpolationFlags::Linear => "linear",
+///         InterpolationFlags::NearestExact => "nearest exact",
 ///         _ => "other",
 ///     }
 /// }
@@ -94,14 +103,15 @@ pub enum InterpolationFlags {
     Nearest = 0,
     /// Bilinear (`INTER_LINEAR`).
     Linear = 1,
+    /// Nearest neighbour of the pixel centre, in fixed point (`INTER_NEAREST_EXACT`).
+    NearestExact = 6,
 }
 
-/// Rejects the interpolation modes `remap` and `warp_perspective` do not support.
+/// Rejects the interpolation modes `remap` and `warp_perspective` do not support: all but
+/// `Nearest` and `Linear` (see [`InterpolationFlags`]).
 fn check_remap_interpolation(name: &str, interpolation: InterpolationFlags) -> Result<()> {
     match interpolation {
         InterpolationFlags::Nearest | InterpolationFlags::Linear => Ok(()),
-        // A mode added to the `#[non_exhaustive]` enum later is rejected until supported.
-        #[allow(unreachable_patterns)]
         _ => Err(PureCvError::InvalidInput(format!(
             "{name}: unsupported interpolation {interpolation:?}"
         ))),
@@ -829,7 +839,8 @@ pub enum RemapMaps<'a> {
 /// * `src` - Source image, any channel count.
 /// * `map1` - The `x` coordinate of each dst pixel, single-channel `f32`.
 /// * `map2` - The `y` coordinate of each dst pixel, single-channel `f32`, the size of `map1`.
-/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
+/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`]; the
+///   other modes are rejected (see [`InterpolationFlags`]).
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 ///   [`BorderTypes::Transparent`] leaves the pixels whose source point is outside the image
 ///   at `T::default()` (0), whatever `border_value` is; [`remap_into`] keeps those of a dst you
@@ -927,7 +938,8 @@ where
 ///
 /// * `src` - Source image, any channel count.
 /// * `maps` - The source coordinates of each dst pixel.
-/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`].
+/// * `interpolation` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`]; the
+///   other modes are rejected (see [`InterpolationFlags`]).
 /// * `flags` - [`WarpFlags::default`], or with `WARP_RELATIVE_MAP`; `WARP_INVERSE_MAP` is
 ///   rejected.
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
@@ -943,7 +955,7 @@ where
 /// * `T` is `u32`, `i64` or `u64` (no OpenCV depth);
 /// * `interpolation` is `Linear` and `T` is `i8` or `i32` (OpenCV has no such kernel), or
 ///   `src` is empty;
-/// * `interpolation` is a mode `remap_with` does not support;
+/// * `interpolation` is a mode other than `Linear` and `Nearest` (see [`InterpolationFlags`]);
 /// * `flags.inverse_map()` is set.
 ///
 /// # Examples
@@ -1020,7 +1032,8 @@ where
 ///
 /// # Errors
 ///
-/// As [`remap_with`], and [`PureCvError::InvalidInput`] if a new `dst` cannot be allocated. `dst`
+/// As [`remap_with`] (also for an `interpolation` other than `Linear` and `Nearest`), and
+/// [`PureCvError::InvalidInput`] if a new `dst` cannot be allocated. `dst`
 /// is unchanged after an error.
 ///
 /// # Examples
@@ -1313,7 +1326,8 @@ impl WarpFlags {
 /// * `src` - Source image.
 /// * `m` - 3x3 perspective transformation matrix (`f64`).
 /// * `dsize` - Size of the destination image; the size of `src` if a side is zero or negative.
-/// * `flags` - Interpolation method to use (e.g., `InterpolationFlags::Linear`).
+/// * `flags` - [`InterpolationFlags::Linear`] or [`InterpolationFlags::Nearest`]; the other
+///   modes are rejected (see [`InterpolationFlags`]).
 /// * `border_mode` - Pixel extrapolation method (e.g., `BorderTypes::Constant`).
 ///   [`BorderTypes::Transparent`] leaves the pixels whose source point is outside the image
 ///   at `T::default()` (0), whatever `border_value` is; [`warp_perspective_into`] keeps those of
@@ -1407,7 +1421,7 @@ where
 ///   shorter than `rows * cols * channels`;
 /// * `T` is `u32`, `i64` or `u64` (no OpenCV depth);
 /// * `interpolation` is `Linear` and `T` is `i8` or `i32` (OpenCV has no such kernel);
-/// * `interpolation` is a mode `warp_perspective_with` does not support;
+/// * `interpolation` is a mode other than `Linear` and `Nearest` (see [`InterpolationFlags`]);
 /// * an output of `dsize` cannot be allocated.
 ///
 /// # Examples
@@ -1483,7 +1497,8 @@ where
 ///
 /// # Errors
 ///
-/// As [`warp_perspective_with`], and [`PureCvError::InvalidInput`] if a new `dst` cannot be
+/// As [`warp_perspective_with`] (also for an `interpolation` other than `Linear` and `Nearest`),
+/// and [`PureCvError::InvalidInput`] if a new `dst` cannot be
 /// allocated. `dst` is unchanged after an error.
 ///
 /// # Examples

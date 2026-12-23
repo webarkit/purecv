@@ -8,6 +8,9 @@ Every input is defined here by a formula, so tests/parity_imgproc.rs can rebuild
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_geom.py   # Windows
     cpp_ref/.venv/bin/python scripts/opencv_ref/imgproc_geom.py       # Linux/macOS
+
+With the argument --undefined it only runs the cases whose result is undefined in OpenCV
+(`nearest_exact_undefined`), which are not in the normal output.
 """
 
 import os
@@ -41,6 +44,22 @@ def attempt_line(fn):
         return f"cv2.error: {e.code} {e.err} (L{e.line})"
 
 
+def generic(fn):
+    """Runs `fn` on the generic CPU path, the reference of cpp_ref/AGENTS.md rule 6.
+
+    setUseOptimized also sets the IPP and OpenCL flags, so the three are restored:
+    https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/system.cpp#L892-L901
+    """
+    optimized, ipp, opencl = cv2.useOptimized(), cv2.ipp.useIPP(), cv2.ocl.useOpenCL()
+    cv2.setUseOptimized(False)
+    try:
+        return fn()
+    finally:
+        cv2.setUseOptimized(optimized)
+        cv2.ipp.setUseIPP(ipp)
+        cv2.ocl.setUseOpenCL(opencl)
+
+
 def pattern_u8(rows, cols, channels=1):
     """Deterministic test image: ((7*y + 13*x + 29*c) * 37) % 256."""
     y, x, c = np.meshgrid(np.arange(rows), np.arange(cols), np.arange(channels), indexing="ij")
@@ -56,6 +75,135 @@ def checksum(a) -> int:
         v = v.astype(np.float64) * 1024
         assert (v == np.rint(v)).all()
     return sum((i + 1) * int(x) for i, x in enumerate(v)) % 2**32
+
+
+def bits_checksum(a) -> int:
+    """sum((i + 1) * bits_i) mod 2^32 over the element bits of any depth: integers as their
+    unsigned value, f32 as its 32 bits, f64 as the xor of its two 32-bit halves."""
+    a = np.ascontiguousarray(a)
+    bits = a.view(f"u{a.itemsize}").ravel().astype(np.uint64)
+    if a.itemsize == 8:
+        bits = (bits & 0xFFFFFFFF) ^ (bits >> np.uint64(32))
+    return sum((i + 1) * int(b) for i, b in enumerate(bits)) % 2**32
+
+
+# The sources of every depth, from pattern_u8 (p). The float ones are not exact.
+DEPTHS = {
+    "u8": lambda p: p,
+    "i8": lambda p: (p.astype(np.int16) - 128).astype(np.int8),
+    "u16": lambda p: p.astype(np.uint16) * 257,
+    "i16": lambda p: (p.astype(np.int32) * 257 - 32768).astype(np.int16),
+    "i32": lambda p: (p.astype(np.int32) - 128) * 1000003,
+    "f32": lambda p: p.astype(np.float32) / np.float32(7),
+    "f64": lambda p: p.astype(np.float64) / 7.0,
+}
+
+# The large resize cases: source (cols, rows), dsize or None, fx, fy.
+RESIZE_CASES = {
+    "72x60_to_37x29": ((72, 60), (37, 29), 0, 0),
+    "72x60_to_101x83": ((72, 60), (101, 83), 0, 0),
+    "73x61_to_37x29": ((73, 61), (37, 29), 0, 0),
+    "73x61_to_101x83": ((73, 61), (101, 83), 0, 0),
+    "72x60_fx0.61_fy0.37": ((72, 60), None, 0.61, 0.37),
+    "73x61_fx1.37_fy1.73": ((73, 61), None, 1.37, 1.73),
+}
+
+
+def resize_ref(src, dsize, interpolation, fx=0, fy=0):
+    """cv2.resize on the generic path; the dispatched path must give the same bits."""
+
+    def run():
+        return cv2.resize(src, dsize, fx=fx, fy=fy, interpolation=interpolation)
+
+    ref, dispatched = generic(run), run()
+    assert ref.shape == dispatched.shape and ref.tobytes() == dispatched.tobytes()
+    return ref
+
+
+def resize_sums(interpolation, cases, depths, channels=(1, 2, 3, 4, 5)):
+    """Per case and depth: the size of the output (cols, rows), the bits_checksum for each channel
+    count, and the first, the middle (index len // 2) and the last value of the 3-channel output."""
+    out = {}
+    for case in cases:
+        (cols, rows), dsize, fx, fy = RESIZE_CASES[case]
+        for depth in depths:
+            sums = []
+            for cn in channels:
+                dst = resize_ref(DEPTHS[depth](pattern_u8(rows, cols, cn)), dsize, interpolation, fx, fy)
+                sums.append(bits_checksum(dst))
+                if cn == 3:
+                    flat = dst.ravel()
+                    values = tolist(flat[[0, flat.size // 2, flat.size - 1]])
+            out[f"{case}_{depth}"] = {"dsize": [dst.shape[1], dst.shape[0]], "sums": sums, "values_c3": values}
+    return out
+
+
+UNDEFINED_CHILD = r"""
+import sys, numpy as np, cv2
+cv2.ipp.setUseIPP(False)
+cv2.setUseOptimized(False)
+n, d = int(sys.argv[1]), int(sys.argv[2])
+src = ((np.arange(n) * 13 + 77) % 251).astype(np.uint8).reshape(1, n)
+dst = cv2.resize(src, (d, 1), interpolation=cv2.INTER_NEAREST_EXACT).ravel()
+f = ((n << 16) + d // 2) // d
+f0 = f // 2 - n % 2
+want = src.ravel()[np.clip((f * np.arange(d, dtype=np.int64) + f0) >> 16, 0, n - 1)]
+bad = np.flatnonzero(dst != want)
+print(f"{bad.size} of {d} pixels differ from the 64-bit clamped index;",
+      f"the first is column {bad[0]}: {dst[bad[0]]}, not {want[bad[0]]}" if bad.size else "")
+"""
+
+
+def nearest_exact_undefined():
+    """INTER_NEAREST_EXACT where resizeNN_bitexact leaves the range of `int` or of the source, in a
+    fresh process each: undefined behaviour, so nothing is recorded in the normal output. purecv
+    computes the index in i64 and clamps it to 0..n-1 (a documented deviation).
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L1211-L1232
+
+    - A source 1 wide into 43691 columns or more: ifx = 1, so ifx0 = 1 / 2 - 1 % 2 = -1 and the
+      index of column 0 is -1 >> 16 = -1, one pixel before the source.
+    - A source side of 32768 or more: `ssize.width << 16` does not fit an `int`.
+
+    Measured on the Windows wheel in 4 runs (another build may differ or crash):
+        1 -> 43690: 0 of 43690 pixels differ from the 64-bit clamped index
+        1 -> 43691: 1 of 43691 differs, column 0: 143, not 77
+        32767 -> 1000: 0 of 1000 differ
+        32768 -> 1000: 995 or 996 of 1000 differ, depending on the run; column 0: 0, not 34
+    """
+    import subprocess
+
+    for n, d in ((1, 43690), (1, 43691), (32767, 1000), (32768, 1000)):
+        p = subprocess.run(
+            [sys.executable, "-I", "-c", UNDEFINED_CHILD, str(n), str(d)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        print(f"{n} -> {d}: exit code {p.returncode}: {p.stdout.strip()}")
+
+
+def nearest_exact_cases(img8):
+    """INTER_NEAREST_EXACT: small images value by value, and `resize_sums`. The scale factors
+    only give the size: the result is that of the same dsize."""
+    nnx = cv2.INTER_NEAREST_EXACT
+    small = {
+        # 67 columns, one channel: value by value, enlarging and shrinking
+        "u8_2x3_to_67x3": (pattern_u8(3, 2), (67, 3)),
+        "u8_101x4_to_67x3": (pattern_u8(4, 101), (67, 3)),
+        "u8_1x1_to_5x3": (pattern_u8(1, 1) + np.uint8(77), (5, 3)),
+        "u8c3_5x4_to_7x3": (pattern_u8(4, 5, 3), (7, 3)),
+        "i8_8x8_to_5x5": (DEPTHS["i8"](img8), (5, 5)),
+        "i32_8x8_to_5x5": (DEPTHS["i32"](img8), (5, 5)),
+    }
+    out = {key: tolist(resize_ref(src, dsize, nnx)) for key, (src, dsize) in small.items()}
+    out["sums"] = resize_sums(nnx, RESIZE_CASES, DEPTHS)
+    for (cols, rows), dsize, fx, fy in RESIZE_CASES.values():
+        if dsize is None:
+            src = pattern_u8(rows, cols)
+            dst = resize_ref(src, None, nnx, fx, fy)
+            assert (dst == resize_ref(src, dst.shape[::-1], nnx)).all()
+    # A size that does not change is a copy, for every depth.
+    for depth in DEPTHS.values():
+        assert (resize_ref(depth(img8), (8, 8), nnx) == depth(img8)).all()
+    return out
 
 
 def step_map(rows, cols, a, b, n, step):
@@ -130,7 +278,7 @@ def main() -> None:
     r["f32_8x8_to_4x4_linear_is_area"] = tolist(cv2.resize(img32, (4, 4), interpolation=cv2.INTER_LINEAR))
     r["u8_8x8_to_5x5_linear_exact"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_LINEAR_EXACT))
     r["u8_8x8_to_5x5_nearest"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_NEAREST))
-    r["u8_8x8_to_5x5_nearest_exact"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_NEAREST_EXACT))
+    r["u8_8x8_to_5x5_nearest_exact"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_NEAREST_EXACT))
     r["u8_8x8_to_5x5_area"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_AREA))
     r["u8_8x8_to_5x5_cubic"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_CUBIC))
     r["u8_8x8_to_5x5_lanczos4"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_LANCZOS4))
@@ -181,6 +329,7 @@ def main() -> None:
     r["f32_div7_8x18_to_9x4_is_area"] = tolist(cv2.resize(f32_div7_c1, (9, 4), interpolation=cv2.INTER_LINEAR))
     r["f32c4_div7_6x10_to_5x3_is_area"] = tolist(cv2.resize(f32_div7_c4, (5, 3), interpolation=cv2.INTER_LINEAR))
     results["resize"] = r
+    results["resize_nearest_exact"] = nearest_exact_cases(img8)
 
     # --- remap
     rm = {"src_u8": tolist(img8)}
@@ -560,4 +709,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--undefined"]:
+        nearest_exact_undefined()
+    else:
+        main()
