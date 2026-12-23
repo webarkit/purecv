@@ -2815,7 +2815,7 @@ mod geometric_internals {
 
 mod resize_internals {
     use crate::imgproc::resize::{
-        check_area_ofs_bytes, check_area_table_bytes, check_buffer_bytes,
+        check_area_ofs_bytes, check_area_table_bytes, check_buffer_bytes, check_taps_bytes,
     };
 
     /// `i32::MAX`: `isize::MAX` on a 32-bit target such as wasm32.
@@ -2839,6 +2839,25 @@ mod resize_internals {
         // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
         assert!(check_buffer_bytes(4096, 4096, 4, 8, true, LIMIT_32).is_ok());
         assert!(check_buffer_bytes(wide, 1, 1, 1, true, isize::MAX as usize).is_ok());
+    }
+
+    /// The same for the tables and the work rows of a kernel with 4 taps (INTER_CUBIC).
+    #[test]
+    fn resize_taps_buffers_past_isize_max_on_32_bit_are_rejected() {
+        let check = |size, cn, elem, limit| check_taps_bytes(size, cn, elem, 4, limit);
+        let wide = 100_000_000;
+        // 24 bytes per output column or row, 40 for f64.
+        assert!(check((wide, 1), 1, 1, LIMIT_32).is_err());
+        assert!(check((1, wide), 1, 1, LIMIT_32).is_err());
+        assert!(check((1, 6 * wide / 10), 1, 1, LIMIT_32).is_ok());
+        assert!(check((1, 6 * wide / 10), 1, 8, LIMIT_32).is_err());
+        // The four work rows in one buffer, and products past `usize`.
+        assert!(check((wide / 4, 1), 6, 1, LIMIT_32).is_err());
+        assert!(check((usize::MAX, 1), 2, 1, usize::MAX).is_err());
+        assert!(check((usize::MAX / 2, 1), 1, 1, usize::MAX).is_err());
+        // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
+        assert!(check((8192, 8192), 4, 8, LIMIT_32).is_ok());
+        assert!(check((wide, 1), 1, 1, isize::MAX as usize).is_ok());
     }
 
     /// The same for the tables of INTER_AREA, which grow with the source.
