@@ -2814,7 +2814,9 @@ mod geometric_internals {
 }
 
 mod resize_internals {
-    use crate::imgproc::resize::check_buffer_bytes;
+    use crate::imgproc::resize::{
+        check_area_ofs_bytes, check_area_table_bytes, check_buffer_bytes,
+    };
 
     /// `i32::MAX`: `isize::MAX` on a 32-bit target such as wasm32.
     const LIMIT_32: usize = i32::MAX as usize;
@@ -2837,5 +2839,28 @@ mod resize_internals {
         // Ordinary sizes pass, and the same wide output passes with a 64-bit limit.
         assert!(check_buffer_bytes(4096, 4096, 4, 8, true, LIMIT_32).is_ok());
         assert!(check_buffer_bytes(wide, 1, 1, 1, true, isize::MAX as usize).is_ok());
+    }
+
+    /// The same for the tables of INTER_AREA, which grow with the source.
+    #[test]
+    fn resize_area_tables_past_isize_max_on_32_bit_are_rejected() {
+        let check = check_area_table_bytes;
+        let wide = 100_000_000;
+        // Two cells per source column or row.
+        assert!(check((wide, 1), (10, 1), 1, 1, LIMIT_32).is_err());
+        assert!(check((1, wide), (1, 10), 1, 1, LIMIT_32).is_err());
+        // One `usize` per output row and one, the work rows, and a product past `usize`.
+        assert!(check((1, 1), (1, 6 * wide), 1, 1, LIMIT_32).is_err());
+        assert!(check((1, 1), (wide, 1), 4, 8, LIMIT_32).is_err());
+        assert!(check((usize::MAX, 1), (1, 1), 1, 1, usize::MAX).is_err());
+        assert!(check((1, 1), (1, usize::MAX), 1, 1, usize::MAX).is_err());
+        assert!(check((1, 1), (usize::MAX, 1), 2, 1, usize::MAX).is_err());
+        // Ordinary sizes pass, and the same wide source passes with a 64-bit limit.
+        assert!(check((8192, 8192), (4097, 4097), 4, 8, LIMIT_32).is_ok());
+        assert!(check((wide, 1), (10, 1), 1, 1, isize::MAX as usize).is_ok());
+        // Integer scales: 4 rows of offsets of a window.
+        assert!(check_area_ofs_bytes(6 * wide, LIMIT_32).is_err());
+        assert!(check_area_ofs_bytes(usize::MAX, usize::MAX).is_err());
+        assert!(check_area_ofs_bytes(8192, LIMIT_32).is_ok());
     }
 }

@@ -58,12 +58,16 @@ use num_traits::{FromPrimitive, ToPrimitive};
 /// [`resize_with`](crate::imgproc::resize_with) takes every mode. [`remap`], [`warp_perspective`]
 /// and their `_with` and `_into` variants take only `Nearest` and `Linear`. OpenCV's `cv::remap`
 /// rejects `INTER_NEAREST_EXACT` too
-/// ([`imgwarp.cpp` L1896](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1896));
-/// the modes it has and purecv does not are left to the follow-up issue "imgproc: remap and
+/// ([`imgwarp.cpp` L1896](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1896))
+/// and, like `cv::warpPerspective`, runs `INTER_AREA` as `INTER_LINEAR`
+/// ([L1825](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L1825),
+/// [L3397](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/imgwarp.cpp#L3397)), which
+/// purecv leaves to the caller: pass `Linear`.
+/// The modes OpenCV has and purecv does not are left to the follow-up issue "imgproc: remap and
 /// warp_perspective lack INTER_CUBIC and INTER_LANCZOS4".
 ///
-/// The enum is `#[non_exhaustive]`: OpenCV has more modes (`INTER_CUBIC`, `INTER_AREA`,
-/// `INTER_LANCZOS4`, ...) that may be added later, so a `match` outside purecv needs a
+/// The enum is `#[non_exhaustive]`: OpenCV has more modes (`INTER_CUBIC`, `INTER_LANCZOS4`,
+/// ...) that may be added later, so a `match` outside purecv needs a
 /// wildcard arm. A function given a mode it does not support returns
 /// [`PureCvError::InvalidInput`].
 ///
@@ -76,6 +80,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///     match flag {
 ///         InterpolationFlags::Nearest => "nearest",
 ///         InterpolationFlags::Linear => "linear",
+///         InterpolationFlags::Area => "area",
 ///         InterpolationFlags::NearestExact => "nearest exact",
 ///     }
 /// }
@@ -90,6 +95,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 ///     match flag {
 ///         InterpolationFlags::Nearest => "nearest",
 ///         InterpolationFlags::Linear => "linear",
+///         InterpolationFlags::Area => "area",
 ///         InterpolationFlags::NearestExact => "nearest exact",
 ///         _ => "other",
 ///     }
@@ -103,6 +109,9 @@ pub enum InterpolationFlags {
     Nearest = 0,
     /// Bilinear (`INTER_LINEAR`).
     Linear = 1,
+    /// Mean of the source area under each output pixel; bilinear with its own weights if a side
+    /// grows (`INTER_AREA`).
+    Area = 3,
     /// Nearest neighbour of the pixel centre, in fixed point (`INTER_NEAREST_EXACT`).
     NearestExact = 6,
 }

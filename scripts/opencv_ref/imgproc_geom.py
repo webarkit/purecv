@@ -10,7 +10,7 @@ Run from the repository root:
     cpp_ref/.venv/bin/python scripts/opencv_ref/imgproc_geom.py       # Linux/macOS
 
 With the argument --undefined it only runs the cases whose result is undefined in OpenCV
-(`nearest_exact_undefined`), which are not in the normal output.
+(`nearest_exact_undefined`, `area_undefined`), which are not in the normal output.
 """
 
 import os
@@ -108,6 +108,27 @@ RESIZE_CASES = {
     "73x61_fx1.37_fy1.73": ((73, 61), None, 1.37, 1.73),
 }
 
+# The other INTER_AREA cases, in the same form.
+AREA_CASES = {
+    # integer scales
+    "72x60_to_24x30": ((72, 60), (24, 30), 0, 0),
+    "72x60_to_72x20": ((72, 60), (72, 20), 0, 0),
+    "72x60_to_24x12": ((72, 60), (24, 12), 0, 0),
+    "72x60_to_36x6": ((72, 60), (36, 6), 0, 0),
+    "73x61_fx1/3_fy1/3": ((73, 61), None, 1 / 3, 1 / 3),  # 24 x 20: the last source pixels are not read
+    "71x62_fx1/3_fy1/3": ((71, 62), None, 1 / 3, 1 / 3),  # 24 x 21: cut windows
+    "72x60_to_36x30": ((72, 60), (36, 30), 0, 0),
+    "71x63_fx0.5_fy0.5": ((71, 63), None, 0.5, 0.5),  # 36 x 32: cut windows
+    # tables: a cell that covers up to 1e-3 of a source pixel leaves it out, at its end along x
+    # and at its start along y
+    "72x60_fx1/1.0005_fy1/2.9995": ((72, 60), None, 1 / 1.0005, 1 / 2.9995),
+    # one side shrinks, the other grows. On the side that shrinks, some coefficients round to 1.f,
+    # which `fx - cvFloor(fx)` turns into 0 (4 columns of 40, 3 rows of 52).
+    "72x60_to_90x41": ((72, 60), (90, 41), 0, 0),
+    "72x60_to_40x83": ((72, 60), (40, 83), 0, 0),
+    "72x60_to_90x52": ((72, 60), (90, 52), 0, 0),
+}
+
 
 def resize_ref(src, dsize, interpolation, fx=0, fy=0):
     """cv2.resize on the generic path; the dispatched path must give the same bits."""
@@ -121,11 +142,11 @@ def resize_ref(src, dsize, interpolation, fx=0, fy=0):
 
 
 def resize_sums(interpolation, cases, depths, channels=(1, 2, 3, 4, 5)):
-    """Per case and depth: the size of the output (cols, rows), the bits_checksum for each channel
-    count, and the first, the middle (index len // 2) and the last value of the 3-channel output."""
+    """Per case (as in RESIZE_CASES) and depth: the size of the output (cols, rows), the
+    bits_checksum for each channel count, and the first, the middle (index len // 2) and the last
+    value of the 3-channel output."""
     out = {}
-    for case in cases:
-        (cols, rows), dsize, fx, fy = RESIZE_CASES[case]
+    for case, ((cols, rows), dsize, fx, fy) in cases.items():
         for depth in depths:
             sums = []
             for cn in channels:
@@ -206,6 +227,90 @@ def nearest_exact_cases(img8):
     return out
 
 
+def area_undefined():
+    """INTER_AREA on u8 with an integer scale sums a window in `int`, which overflows from 2^31 on:
+    undefined behaviour. purecv sums in i64 (a documented deviation).
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2959-L2970
+
+    Measured on the Windows wheel, n x n pixels of 255 into 1 x 1:
+        n = 2901 (a sum below 2^31): 255
+        n = 2903 (a sum past 2^31): 0
+    """
+    for n in (2901, 2903):
+        src = np.full((n, n), 255, np.uint8)
+        print(f"{n}x{n} of 255, sum {n * n * 255}: {tolist(resize_ref(src, (1, 1), cv2.INTER_AREA))}")
+
+
+def area_cases(img8):
+    """INTER_AREA: small images value by value, `resize_sums` for each of its three paths, and
+    what it rejects.
+    https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3952-L4012"""
+    area = cv2.INTER_AREA
+    f32 = DEPTHS["f32"]
+    # Windows of 4 x 1 pixels whose means end in .5, rounded half to even.
+    ties8, ties16 = np.zeros((1, 16), np.uint8), np.zeros((1, 32), np.int16)
+    ties8[0, ::4] = [2, 6, 10, 254]
+    ties16[0, ::4] = [2, 6, 10, 1018, -2, -6, -10, -1018]
+    small = {
+        # 67 columns, one channel, value by value: enlarged (linear kernels), shrunk by tables,
+        # and an integer scale of 3 x 2
+        "u8_2x3_to_67x3": (pattern_u8(3, 2), (67, 3)),
+        "u8_101x4_to_67x3": (pattern_u8(4, 101), (67, 3)),
+        "f32_101x3_to_67x2": (f32(pattern_u8(3, 101)), (67, 2)),
+        "f32_201x4_to_67x2": (f32(pattern_u8(4, 201)), (67, 2)),
+        "u8_1x1_to_5x3": (pattern_u8(1, 1) + np.uint8(77), (5, 3)),
+        "u8_2x3_to_7x8": (pattern_u8(3, 2), (7, 8)),
+        # 49 * (1 / 49.) falls just below 1: the coefficient of column 49 rounds to 1.f, and
+        # `fx - cvFloor(fx)` makes it 0
+        "u8_2x1_to_98x1": (np.array([[0, 200]], np.uint8), (98, 1)),
+        "u8c3_7x5_to_4x3": (pattern_u8(5, 7, 3), (4, 3)),
+        "u8_ties_4x1": (ties8, (4, 1)),
+        "i16_ties_4x1": (ties16, (8, 1)),
+        # 64 x 64 windows near 65535: the f32 sum is past 2^24, so its order counts (the mean of
+        # any window is 65532; adding the pixels one by one to the f32 sum would give 65534)
+        "u16_192x128_to_3x2": (65535 - pattern_u8(128, 192).astype(np.uint16) % 7, (3, 2)),
+    }
+    # -0.0 everywhere: the two paths that shrink start their sums at +0.0, the linear one has none
+    zero = np.full((9, 9), -0.0, np.float32)
+    signs = {name: tolist(np.signbit(resize_ref(zero, d, area)).astype(np.uint8))
+             for name, d in (("3x3", (3, 3)), ("5x5", (5, 5)), ("10x10", (10, 10)))}
+    out = {key: tolist(resize_ref(src, dsize, area)) for key, (src, dsize) in small.items()}
+    out["f32_9x9_negative_zero_signbit"] = signs
+
+    depths = {d: fn for d, fn in DEPTHS.items() if d not in ("i8", "i32")}
+    cases = {**RESIZE_CASES, **AREA_CASES}
+    pick = lambda *names: {name: cases[name] for name in names}
+    out["sums_integer"] = resize_sums(area, pick(
+        "72x60_to_24x30", "72x60_to_72x20", "72x60_to_24x12", "72x60_to_36x6",
+        "73x61_fx1/3_fy1/3", "71x62_fx1/3_fy1/3", "72x60_to_36x30", "71x63_fx0.5_fy0.5"), depths)
+    out["sums_tables"] = resize_sums(area, pick(
+        "72x60_to_37x29", "73x61_to_37x29", "72x60_fx0.61_fy0.37",
+        "72x60_fx1/1.0005_fy1/2.9995"), depths, channels=(1, 2, 3, 4))
+    out["sums_linear"] = resize_sums(area, pick(
+        "72x60_to_101x83", "73x61_fx1.37_fy1.73", "72x60_to_90x41", "72x60_to_40x83",
+        "72x60_to_90x52"), depths)
+
+    # A scale of 2 in both directions is the same as INTER_LINEAR, which switches to INTER_AREA.
+    for name in ("72x60_to_36x30", "71x63_fx0.5_fy0.5"):
+        (cols, rows), dsize, fx, fy = cases[name]
+        for depth in depths.values():
+            for cn in (1, 2, 3, 4, 5):
+                src = depth(pattern_u8(rows, cols, cn))
+                a, b = (resize_ref(src, dsize, mode, fx, fy) for mode in (area, cv2.INTER_LINEAR))
+                assert a.tobytes() == b.tobytes()
+    # A size that does not change is a copy, for every depth.
+    for depth in DEPTHS.values():
+        assert (resize_ref(depth(img8), (8, 8), area) == depth(img8)).all()
+    # Rejected: 5 channels with tables, and i8 and i32 on the three paths.
+    c5 = pattern_u8(8, 8, 5)
+    out["u8c5_8x8_to_5x5"] = attempt_line(lambda: cv2.resize(c5, (5, 5), interpolation=area))
+    for name in ("i8", "i32"):
+        for d in (4, 5, 11):
+            src = DEPTHS[name](img8)
+            out[f"{name}_8x8_to_{d}x{d}"] = attempt_line(lambda: cv2.resize(src, (d, d), interpolation=area))
+    return out
+
+
 def step_map(rows, cols, a, b, n, step):
     """((x*a + y*b) % n - n // 2) / step: a map with coordinates in multiples of 1/step."""
     y, x = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
@@ -279,7 +384,7 @@ def main() -> None:
     r["u8_8x8_to_5x5_linear_exact"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_LINEAR_EXACT))
     r["u8_8x8_to_5x5_nearest"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_NEAREST))
     r["u8_8x8_to_5x5_nearest_exact"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_NEAREST_EXACT))
-    r["u8_8x8_to_5x5_area"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_AREA))
+    r["u8_8x8_to_5x5_area"] = tolist(resize_ref(img8, (5, 5), cv2.INTER_AREA))
     r["u8_8x8_to_5x5_cubic"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_CUBIC))
     r["u8_8x8_to_5x5_lanczos4"] = tolist(cv2.resize(img8, (5, 5), interpolation=cv2.INTER_LANCZOS4))
     r["u8_fx0.5_fy0.5"] = tolist(cv2.resize(img8, None, fx=0.5, fy=0.5))
@@ -330,6 +435,7 @@ def main() -> None:
     r["f32c4_div7_6x10_to_5x3_is_area"] = tolist(cv2.resize(f32_div7_c4, (5, 3), interpolation=cv2.INTER_LINEAR))
     results["resize"] = r
     results["resize_nearest_exact"] = nearest_exact_cases(img8)
+    results["resize_area"] = area_cases(img8)
 
     # --- remap
     rm = {"src_u8": tolist(img8)}
@@ -711,5 +817,6 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:] == ["--undefined"]:
         nearest_exact_undefined()
+        area_undefined()
     else:
         main()

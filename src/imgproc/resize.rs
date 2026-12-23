@@ -37,6 +37,7 @@
 //! Image resizing operations: [`resize`] and [`resize_with`], ports of OpenCV's `cv::resize`.
 
 use alloc::{format, string::ToString, vec, vec::Vec};
+use core::ops::{Add, Mul};
 #[allow(unused_imports)]
 use num_traits::Float;
 
@@ -101,8 +102,8 @@ where
 /// * `fx`, `fy`      - Scale factors along x and y. They are only used when `dsize` has a zero
 ///   side; the sampling then uses `1 / fx` and `1 / fy` themselves, not the ratio of the
 ///   rounded sizes. Otherwise they are ignored and the scales are `dsize / src size`.
-/// * `interpolation` - [`InterpolationFlags::Linear`], [`InterpolationFlags::Nearest`] or
-///   [`InterpolationFlags::NearestExact`].
+/// * `interpolation` - [`InterpolationFlags::Linear`], [`InterpolationFlags::Nearest`],
+///   [`InterpolationFlags::NearestExact`] or [`InterpolationFlags::Area`].
 ///
 /// When the output has the size of the source, the result is a copy for every mode.
 ///
@@ -127,6 +128,32 @@ where
 ///   columns or more) gives negative indices, for the first output pixel or, when `f` is 0, for
 ///   all of them, and OpenCV reads before the source; here they are clamped to 0.
 ///
+/// `Area` is OpenCV's `INTER_AREA`
+/// ([`resize.cpp` L3952-L4012](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3952-L4012)),
+/// with the values of OpenCV's x86 build. The scales are `1 / fx` and `1 / fy`, or
+/// `src size / dsize`:
+/// * both are integers: the mean of each block of source pixels, any channel count. The sum of a
+///   block is an integer for `u8`, `f32` for `u16`, `i16` and `f32`, and `f64` for `f64`. A scale of
+///   2 in both directions is the case below, the same as `Linear`;
+/// * both are at least 1 but not integers: the mean weighted by the part of each source pixel
+///   that the output pixel covers, in `f32` (`f64` for `f64`), 1 to 4 channels. A cell that covers
+///   0.001 or less of the source pixel at one of its ends leaves that pixel out;
+/// * one is below 1 (a side grows): the blend of `Linear` in both directions with other weights,
+///   any channel count. Along a side that grows they repeat each source pixel and only blend in
+///   an output pixel that lies across two.
+///
+/// `u16` and `i16` round half to even, and so does `u8` when both scales are at least 1, except in
+/// the 2x case below. When a side grows, `u8` is the fixed point of `Linear`, which truncates its
+/// terms before the last rounding, so a tie can go either way. `Area` differs from OpenCV in two
+/// cases:
+/// * the sum of a `u8` block is `i64`: OpenCV's `int` overflows, which is undefined behaviour, for
+///   a block that adds up to 2^31 or more (at least 8.4 million pixels);
+/// * for `f32` and `f64`, a mean of zero can have the other sign: a whole 2x2 block of `-0.0`
+///   gives `-0.0` for every channel count (`Linear` too), where OpenCV gives `-0.0` only in its
+///   SIMD code for `f32`; and with scales that are not integers a sum of products that all
+///   underflow to `-0.0` stays `-0.0` in every row, where OpenCV gives `0.0` in the first row of
+///   each block of rows that a thread takes.
+///
 /// The exact 2x downscale (`resizeAreaFast_`) rounds differently from the blend above:
 /// * `u8`, `u16` and `i16` with 1, 3 or 4 channels: a whole 2x2 block is
 ///   `(a + b + c + d + 2) >> 2`, that is, a tie rounds up (towards +inf, also for negative
@@ -146,9 +173,11 @@ where
 /// * an empty source, or one whose data does not hold `rows * cols * channels` elements;
 /// * a `dsize` with a zero side and `fx <= 0` or `fy <= 0` (or NaN), or scale factors giving
 ///   an empty size or one that does not fit an `i32`;
-/// * `Linear` on `i8` or `i32` (OpenCV has no `INTER_LINEAR` for `CV_8S` and `CV_32S`), except
+/// * `Linear` or `Area` on `i8` or `i32` (OpenCV has neither for `CV_8S` and `CV_32S`), except
 ///   when the output size equals the source size (a copy, as in OpenCV); `Nearest` and
 ///   `NearestExact` take both;
+/// * `Area` with more than 4 channels when both scales are at least 1 and not both are integers
+///   ([`resize.cpp` L3989](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3989));
 /// * `u32`, `i64` and `u64` in every mode (OpenCV has no such depth);
 /// * an output with a side that does not fit an `i32`, or too large for one allocation.
 ///
@@ -228,7 +257,10 @@ where
     match interpolation {
         InterpolationFlags::Nearest => Ok(resize_nn(src, dw, dh, len, inv_scale_x, inv_scale_y)),
         InterpolationFlags::Linear => {
-            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y)
+            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y, false)
+        }
+        InterpolationFlags::Area => {
+            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y, true)
         }
         InterpolationFlags::NearestExact => Ok(resize_nn_exact(src, dw, dh, len)),
     }
@@ -280,18 +312,6 @@ pub(crate) fn check_buffer_bytes(
     linear: bool,
     limit: usize,
 ) -> Result<()> {
-    let too_big = || {
-        PureCvError::InvalidInput(format!(
-            "resize: a {dw}x{dh} output with {cn} channels needs a buffer larger than \
-             {limit} bytes"
-        ))
-    };
-    let fits = |count: Option<usize>, size: usize| {
-        count
-            .and_then(|n| n.checked_mul(size))
-            .filter(|&bytes| bytes <= limit)
-            .is_some()
-    };
     let work = elem.max(4);
     let row = dw.checked_mul(cn);
     let mut buffers = vec![
@@ -308,10 +328,51 @@ pub(crate) fn check_buffer_bytes(
             (row, work),
         ]);
     }
-    if buffers.into_iter().all(|(count, size)| fits(count, size)) {
+    check_fits(&buffers, limit)
+}
+
+/// [`check_buffer_bytes`] for what `area_tables` allocates beyond the output: the cells of both
+/// tables (at most two per source column and row), the start of each output row in its table, and
+/// two work rows of `dw * cn` elements.
+pub(crate) fn check_area_table_bytes(
+    (sw, sh): (usize, usize),
+    (dw, dh): (usize, usize),
+    cn: usize,
+    elem: usize,
+    limit: usize,
+) -> Result<()> {
+    // The largest cell: `W` is `f32` or `f64`.
+    let cell = core::mem::size_of::<AreaCell<f64>>();
+    check_fits(
+        &[
+            (sw.checked_mul(2), cell),
+            (sh.checked_mul(2), cell),
+            (dh.checked_add(1), core::mem::size_of::<usize>()),
+            (dw.checked_mul(cn), elem.max(4)),
+        ],
+        limit,
+    )
+}
+
+/// [`check_buffer_bytes`] for what `area_fast` allocates beyond the output: the offsets of 4 rows
+/// of a window `kx` pixels wide.
+pub(crate) fn check_area_ofs_bytes(kx: usize, limit: usize) -> Result<()> {
+    check_fits(&[(kx.checked_mul(4), core::mem::size_of::<usize>())], limit)
+}
+
+/// Each `(count, element size)` takes at most `limit` bytes; a count of `None` overflowed.
+fn check_fits(buffers: &[(Option<usize>, usize)], limit: usize) -> Result<()> {
+    let fits = |&(count, size): &(Option<usize>, usize)| {
+        count
+            .and_then(|n| n.checked_mul(size))
+            .is_some_and(|bytes| bytes <= limit)
+    };
+    if buffers.iter().all(fits) {
         Ok(())
     } else {
-        Err(too_big())
+        Err(PureCvError::InvalidInput(format!(
+            "resize: these sizes need a buffer larger than {limit} bytes"
+        )))
     }
 }
 
@@ -445,11 +506,12 @@ fn floor_index(v: f64, n: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-//  INTER_LINEAR
+//  INTER_LINEAR, and the dispatch of INTER_AREA
 // ---------------------------------------------------------------------------
 
-/// The `INTER_LINEAR` part of `hal::resize`
+/// The `INTER_LINEAR` and (with `area`) `INTER_AREA` parts of `hal::resize`
 /// ([`resize.cpp` L3770-L4138](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3770-L4138)).
+#[allow(clippy::too_many_arguments)]
 fn resize_linear<T>(
     src: &Matrix<T>,
     depth: Depth,
@@ -458,6 +520,7 @@ fn resize_linear<T>(
     len: usize,
     inv_scale_x: f64,
     inv_scale_y: f64,
+    area: bool,
 ) -> Result<Matrix<T>>
 where
     T: Default + Copy + Send + Sync + ToPrimitive + FromPrimitive,
@@ -473,6 +536,16 @@ where
     if is_area_fast && iscale_x == 2.0 && iscale_y == 2.0 {
         return area_fast_2x(src, depth, dw, dh, len);
     }
+    // "true" area interpolation; if a side grows, INTER_AREA is the linear kernels below with
+    // other coefficients.
+    if area && scale_x >= 1.0 && scale_y >= 1.0 {
+        return if is_area_fast {
+            let scale = (iscale_x as usize, iscale_y as usize);
+            area_fast(src, depth, scale, dw, dh, len)
+        } else {
+            area_tables(src, depth, dw, dh, len, scale_x, scale_y)
+        };
+    }
     check_buffer_bytes(
         dw,
         dh,
@@ -482,7 +555,22 @@ where
         ALLOC_LIMIT,
     )?;
 
-    let c = LinearCoeffs::new(src.cols, src.rows, dw, dh, scale_x, scale_y);
+    let (src_size, size) = ((src.cols, src.rows), (dw, dh));
+    let c = if area {
+        LinearCoeffs::new(
+            src_size,
+            size,
+            |dx| area_coeff(dx, scale_x, inv_scale_x),
+            |dy| area_coeff(dy, scale_y, inv_scale_y),
+        )
+    } else {
+        LinearCoeffs::new(
+            src_size,
+            size,
+            |dx| linear_coeff(dx, scale_x),
+            |dy| linear_coeff(dy, scale_y),
+        )
+    };
     let to_f32 = |v: T| v.to_f32().unwrap_or(0.0);
     Ok(match depth {
         // HResizeLinear<uchar, int, short, INTER_RESIZE_COEF_SCALE> and the
@@ -557,14 +645,34 @@ where
     })
 }
 
-/// `linear_tab` and `areafast_tab` have no CV_8S and CV_32S entries
+/// `linear_tab`, `areafast_tab` and `area_tab` have no CV_8S and CV_32S entries
 /// ([`resize.cpp` L3793-L3888](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3793-L3888)):
 /// `CV_Assert(func != 0)`.
 fn no_linear_depth() -> PureCvError {
-    PureCvError::InvalidInput("resize: INTER_LINEAR supports u8, u16, i16, f32 and f64".to_string())
+    PureCvError::InvalidInput(
+        "resize: INTER_LINEAR and INTER_AREA support u8, u16, i16, f32 and f64".to_string(),
+    )
 }
 
-/// The `xofs` / `alpha` / `yofs` / `beta` tables of `hal::resize` for `INTER_LINEAR`
+/// The source index and the second weight of output index `d` for `INTER_LINEAR`
+/// ([`resize.cpp` L4043-L4048](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4043-L4048)).
+fn linear_coeff(d: usize, scale: f64) -> (i64, f32) {
+    let f = ((d as f64 + 0.5) * scale - 0.5) as f32;
+    let s = f.floor() as i64;
+    (s, f - s as f32)
+}
+
+/// The source index and the second weight of output index `d` for `INTER_AREA` when a side grows
+/// ([`resize.cpp` L4049-L4054](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4049-L4054)).
+fn area_coeff(d: usize, scale: f64, inv_scale: f64) -> (i64, f32) {
+    let s = (d as f64 * scale).floor() as i64;
+    let f = ((d + 1) as f64 - (s + 1) as f64 * inv_scale) as f32;
+    // `f - floor(f)` is not a no-op: `f` can round to 1.0 when `d * scale` falls just below an
+    // integer, and the weight is then 0.
+    (s, if f <= 0.0 { 0.0 } else { f - f.floor() })
+}
+
+/// The `xofs` / `alpha` / `yofs` / `beta` tables of `hal::resize` for the linear kernels
 /// ([`resize.cpp` L4041-L4134](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L4041-L4134)),
 /// with the coefficients still in `f32` (`cbuf`).
 struct LinearCoeffs {
@@ -581,15 +689,19 @@ struct LinearCoeffs {
 }
 
 impl LinearCoeffs {
-    fn new(sw: usize, sh: usize, dw: usize, dh: usize, scale_x: f64, scale_y: f64) -> Self {
+    /// `coeff_x` and `coeff_y` give the source index and the second weight of each output index.
+    fn new(
+        (sw, sh): (usize, usize),
+        (dw, dh): (usize, usize),
+        coeff_x: impl Fn(usize) -> (i64, f32),
+        coeff_y: impl Fn(usize) -> (i64, f32),
+    ) -> Self {
         let (sw_i, sh_i) = (sw as i64, sh as i64);
         let mut xmax = dw;
         let mut xofs = Vec::with_capacity(dw);
         let mut alpha = Vec::with_capacity(dw);
         for dx in 0..dw {
-            let mut fx = ((dx as f64 + 0.5) * scale_x - 0.5) as f32;
-            let mut sx = fx.floor() as i64;
-            fx -= sx as f32;
+            let (mut sx, mut fx) = coeff_x(dx);
             if sx < 0 {
                 fx = 0.0;
                 sx = 0;
@@ -610,9 +722,7 @@ impl LinearCoeffs {
         let mut yofs = Vec::with_capacity(dh);
         let mut beta = Vec::with_capacity(dh);
         for dy in 0..dh {
-            let mut fy = ((dy as f64 + 0.5) * scale_y - 0.5) as f32;
-            let sy = fy.floor() as i64;
-            fy -= sy as f32;
+            let (sy, fy) = coeff_y(dy);
             yofs.push([clip(sy), clip(sy + 1)]);
             beta.push([1.0 - fy, fy]);
         }
@@ -838,4 +948,332 @@ where
         }
     });
     Matrix::from_vec(dh, dw, cn, data)
+}
+
+// ---------------------------------------------------------------------------
+//  INTER_AREA: integer scales (resizeAreaFast_) and tables (resizeArea_)
+// ---------------------------------------------------------------------------
+
+/// `saturate_cast<T>(float)` for the depths of `INTER_AREA`.
+fn store_f32<T: Default + FromPrimitive>(depth: Depth, v: f32) -> T {
+    match depth {
+        Depth::U8 => T::from_u8(u8::saturate_from_f32(v)),
+        Depth::U16 => T::from_u16(u16::saturate_from_f32(v)),
+        Depth::I16 => T::from_i16(i16::saturate_from_f32(v)),
+        Depth::I8 | Depth::I32 | Depth::F32 | Depth::F64 => T::from_f32(v),
+    }
+    .unwrap_or_default()
+}
+
+/// `resizeAreaFast_` for integer scales other than 2 x 2
+/// ([`resize.cpp` L2918-L3003](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2918-L3003)):
+/// a whole window is `sum * (1.f / area)`, one cut by the border `(float)sum / count`.
+fn area_fast<T>(
+    src: &Matrix<T>,
+    depth: Depth,
+    scale: (usize, usize),
+    dw: usize,
+    dh: usize,
+    len: usize,
+) -> Result<Matrix<T>>
+where
+    T: Default + Copy + Send + Sync + ToPrimitive + FromPrimitive,
+{
+    let inv_area = 1.0 / (scale.0 as u64 * scale.1 as u64) as f32;
+    let to_i32 = |v: T| v.to_i32().unwrap_or(0);
+    let to_f32 = |v: T| v.to_f32().unwrap_or(0.0);
+    let to_f64 = |v: T| v.to_f64().unwrap_or(0.0);
+    let store = move |v: f32| store_f32(depth, v);
+    let size = (dw, dh, len);
+    check_area_ofs_bytes(scale.0, ALLOC_LIMIT)?;
+    Ok(match depth {
+        // WT = int; i64 here, so that no window overflows.
+        Depth::U8 => area_fast_kernel(
+            src,
+            scale,
+            size,
+            |v| i64::from(to_i32(v)),
+            |sum| store(sum as f32 * inv_area),
+            |sum, count| store(sum as f32 / count as f32),
+        ),
+        // WT = float. OpenCV adds the four pixels of a group as `int`; their sum is exact in f32.
+        Depth::U16 | Depth::I16 => area_fast_kernel(
+            src,
+            scale,
+            size,
+            to_f32,
+            |sum| store(sum * inv_area),
+            |sum, count| store(sum / count as f32),
+        ),
+        Depth::F32 => area_fast_kernel(
+            src,
+            scale,
+            size,
+            to_f32,
+            |sum| store(sum * inv_area),
+            |sum, count| store(sum / count as f32),
+        ),
+        Depth::F64 => area_fast_kernel(
+            src,
+            scale,
+            size,
+            to_f64,
+            |sum: f64| T::from_f64(sum * f64::from(inv_area)).unwrap_or_default(),
+            // `(float)sum / count`, even for double.
+            |sum, count| store(sum as f32 / count as f32),
+        ),
+        Depth::I8 | Depth::I32 => return Err(no_linear_depth()),
+    })
+}
+
+/// `resizeAreaFast_Invoker` with windows of `kx` x `ky` pixels and sums in `W`.
+///
+/// The pixels of a whole window are taken in row-major order, in groups of 4 that run over the ends
+/// of its rows: the four are added first, then go to the sum, and the `area % 4` left are added one
+/// by one. That is the unrolled loop of OpenCV
+/// ([`resize.cpp` L2961-L2967](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2961-L2967)),
+/// and the rounding of a float sum depends on it: do not add the pixels one by one. The pixels of a
+/// window cut by the border are added one by one
+/// ([L2973-L2993](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L2973-L2993)).
+fn area_fast_kernel<T, W>(
+    src: &Matrix<T>,
+    (kx, ky): (usize, usize),
+    (dw, dh, len): (usize, usize, usize),
+    load: impl Fn(T) -> W + Sync + Send,
+    full: impl Fn(W) -> T + Sync + Send,
+    partial: impl Fn(W, usize) -> T + Sync + Send,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+    W: Default + Copy + Add<Output = W>,
+{
+    let cn = src.channels;
+    let (sw, sh) = (src.cols, src.rows);
+    let src_row_len = sw * cn;
+    // OpenCV's `ofs`, for the first 4 rows of a window only: they hold whole groups, so every 4 rows
+    // use the same offsets, and the last `ky % 4` rows use the start of them.
+    let ofs: Vec<usize> = (0..ky.min(4))
+        .flat_map(|y| (0..kx).map(move |x| y * src_row_len + x * cn))
+        .collect();
+    let (fours, _) = ofs.as_chunks::<4>();
+    let (last_fours, rest) = ofs[..ky % 4 * kx].as_chunks::<4>();
+    let add_groups = |sum: W, groups: &[[usize; 4]], s: &[T]| {
+        groups.iter().fold(sum, |sum, &[a, b, c, d]| {
+            sum + (load(s[a]) + load(s[b]) + load(s[c]) + load(s[d]))
+        })
+    };
+    let mut data = vec![T::default(); len];
+    for_each_row(&mut data, dw * cn, |dy, row| {
+        let sy0 = dy * ky;
+        let window_rows = sy0.min(sh)..(sy0 + ky).min(sh);
+        for (dx, px) in row.chunks_exact_mut(cn).enumerate() {
+            let sx0 = dx * kx;
+            let cols = sx0.min(sw)..(sx0 + kx).min(sw);
+            let count = window_rows.len() * cols.len();
+            if count == 0 {
+                continue; // `D[dx] = 0`
+            }
+            let whole = window_rows.len() == ky && cols.len() == kx;
+            let start = sy0 * src_row_len + sx0 * cn;
+            for (k, d) in px.iter_mut().enumerate() {
+                let mut sum = W::default();
+                *d = if whole {
+                    let mut at = start + k;
+                    for _ in 0..ky / 4 {
+                        sum = add_groups(sum, fours, &src.data[at..]);
+                        at += 4 * src_row_len;
+                    }
+                    let s = &src.data[at.min(src.data.len())..];
+                    sum = add_groups(sum, last_fours, s);
+                    for &o in rest {
+                        sum = sum + load(s[o]);
+                    }
+                    full(sum)
+                } else {
+                    for sy in window_rows.clone() {
+                        for sx in cols.clone() {
+                            sum = sum + load(src.data[sy * src_row_len + sx * cn + k]);
+                        }
+                    }
+                    partial(sum, count)
+                };
+            }
+        }
+    });
+    Matrix::from_vec(dh, dw, cn, data)
+}
+
+/// `DecimateAlpha`: source index `si` counts for `alpha` in output index `di`.
+struct AreaCell<W> {
+    si: usize,
+    di: usize,
+    alpha: W,
+}
+
+/// `computeResizeAreaTab`
+/// ([`resize.cpp` L3278-L3317](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3278-L3317))
+/// for a side of `n` pixels resized to `d`, with a `scale` of at least 1: the source pixels each
+/// output pixel covers, in order, with their weights. `coef` converts the weights to the work type.
+///
+/// OpenCV asserts that a table has at most `2 * n` cells and that no output pixel is without one.
+/// Both hold for `scale >= 1`:
+/// * a source pixel is in at most two output pixels, because an output pixel is at least as wide;
+/// * an output pixel covers `scale` source pixels and drops at most 0.001 at each end. Only the last
+///   one can cover less, when the size comes from a factor `f = 1 / scale`: `d` is `n * f` rounded,
+///   at most `n * f + 0.5`, so it still covers `n - (d - 1) * scale >= scale / 2` pixels, half a
+///   pixel or more.
+///
+/// So there is nothing to return an error for. Nothing here panics if they did not hold either: the
+/// table is a `Vec`, and an output row without cells would stay 0.
+fn area_table<W>(n: usize, d: usize, scale: f64, coef: impl Fn(f32) -> W) -> Vec<AreaCell<W>> {
+    let mut tab = Vec::with_capacity(2 * n);
+    let mut push = |si, di, alpha: f64| {
+        tab.push(AreaCell {
+            si,
+            di,
+            alpha: coef(alpha as f32),
+        });
+    };
+    for di in 0..d {
+        let start = di as f64 * scale;
+        let end = start + scale;
+        let width = scale.min(n as f64 - start);
+        let s2 = (end.floor() as usize).min(n - 1);
+        let s1 = (start.ceil() as usize).min(s2);
+        // `s1 >= 1` here, because `start >= 0`.
+        if s1 as f64 - start > 1e-3 {
+            push(s1 - 1, di, (s1 as f64 - start) / width);
+        }
+        for si in s1..s2 {
+            push(si, di, 1.0 / width);
+        }
+        if end - s2 as f64 > 1e-3 {
+            push(s2, di, (end - s2 as f64).min(1.0).min(width) / width);
+        }
+    }
+    tab
+}
+
+/// `resizeArea_`
+/// ([`resize.cpp` L3987-L4011](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3987-L4011)):
+/// at most 4 channels, `f32` sums (`f64` for `f64`).
+fn area_tables<T>(
+    src: &Matrix<T>,
+    depth: Depth,
+    dw: usize,
+    dh: usize,
+    len: usize,
+    scale_x: f64,
+    scale_y: f64,
+) -> Result<Matrix<T>>
+where
+    T: Default + Copy + Send + Sync + ToPrimitive + FromPrimitive,
+{
+    if src.channels > 4 {
+        return Err(PureCvError::InvalidInput(format!(
+            "resize: INTER_AREA with scales that are not integers takes at most 4 channels, got {}",
+            src.channels
+        )));
+    }
+    check_area_table_bytes(
+        (src.cols, src.rows),
+        (dw, dh),
+        src.channels,
+        core::mem::size_of::<T>(),
+        ALLOC_LIMIT,
+    )?;
+    Ok(match depth {
+        Depth::U8 | Depth::U16 | Depth::I16 | Depth::F32 => area_tables_kernel(
+            src,
+            &area_table(src.cols, dw, scale_x, |a| a),
+            &area_table(src.rows, dh, scale_y, |a| a),
+            (dw, dh, len),
+            |v: T| v.to_f32().unwrap_or(0.0),
+            |v| store_f32(depth, v),
+        ),
+        Depth::F64 => area_tables_kernel(
+            src,
+            &area_table(src.cols, dw, scale_x, f64::from),
+            &area_table(src.rows, dh, scale_y, f64::from),
+            (dw, dh, len),
+            |v: T| v.to_f64().unwrap_or(0.0),
+            |v| T::from_f64(v).unwrap_or_default(),
+        ),
+        Depth::I8 | Depth::I32 => return Err(no_linear_depth()),
+    })
+}
+
+/// `ResizeArea_Invoker`
+/// ([`resize.cpp` L3127-L3248](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3127-L3248)):
+/// each source row of an output row is reduced along x into `buf`, then added to `sum` with its
+/// weight.
+///
+/// Every output row starts from `beta * buf`, so the result does not depend on the threads.
+/// OpenCV does the same, except in the first row of each block of rows a thread takes, which it adds
+/// to a row of zeros (L3156-L3157): the same value, but `0.0` where every product is `-0.0`.
+fn area_tables_kernel<T, W>(
+    src: &Matrix<T>,
+    xtab: &[AreaCell<W>],
+    ytab: &[AreaCell<W>],
+    (dw, dh, len): (usize, usize, usize),
+    load: impl Fn(T) -> W + Sync + Send,
+    store: impl Fn(W) -> T + Sync + Send,
+) -> Matrix<T>
+where
+    T: Default + Copy + Send + Sync,
+    W: Default + Copy + Send + Sync + Add<Output = W> + Mul<Output = W>,
+{
+    let cn = src.channels;
+    let src_row_len = src.cols * cn;
+    // `tabofs`: the cells of output row `dy` are `ytab[tabofs[dy]..tabofs[dy + 1]]`.
+    let tabofs: Vec<usize> = (0..=dh)
+        .map(|dy| ytab.partition_point(|cell| cell.di < dy))
+        .collect();
+    let mut data = vec![T::default(); len];
+    for_each_row(&mut data, dw * cn, |dy, row| {
+        let mut buf = vec![W::default(); dw * cn];
+        let mut sum = vec![W::default(); dw * cn];
+        for (j, cell) in ytab[tabofs[dy]..tabofs[dy + 1]].iter().enumerate() {
+            let s = &src.data[cell.si * src_row_len..(cell.si + 1) * src_row_len];
+            match cn {
+                1 => reduce_row::<T, W, 1>(s, xtab, &mut buf, &load),
+                2 => reduce_row::<T, W, 2>(s, xtab, &mut buf, &load),
+                3 => reduce_row::<T, W, 3>(s, xtab, &mut buf, &load),
+                _ => reduce_row::<T, W, 4>(s, xtab, &mut buf, &load),
+            }
+            let beta = cell.alpha;
+            if j == 0 {
+                for (o, &b) in sum.iter_mut().zip(&buf) {
+                    *o = beta * b;
+                }
+            } else {
+                for (o, &b) in sum.iter_mut().zip(&buf) {
+                    *o = *o + beta * b;
+                }
+            }
+        }
+        for (d, &v) in row.iter_mut().zip(&sum) {
+            *d = store(v);
+        }
+    });
+    Matrix::from_vec(dh, dw, cn, data)
+}
+
+/// The horizontal pass of `ResizeArea_Invoker` for `CN` channels
+/// ([`resize.cpp` L3166-L3212](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3166-L3212)).
+fn reduce_row<T: Copy, W, const CN: usize>(
+    s: &[T],
+    xtab: &[AreaCell<W>],
+    buf: &mut [W],
+    load: impl Fn(T) -> W,
+) where
+    W: Default + Copy + Add<Output = W> + Mul<Output = W>,
+{
+    buf.fill(W::default());
+    let (s, _) = s.as_chunks::<CN>();
+    let (buf, _) = buf.as_chunks_mut::<CN>();
+    for x in xtab {
+        let (s, b) = (&s[x.si], &mut buf[x.di]);
+        *b = core::array::from_fn(|k| b[k] + load(s[k]) * x.alpha);
+    }
 }
