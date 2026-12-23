@@ -6,7 +6,10 @@ use purecv_wasm::{
     hist_cmp_chisqr_alt, hist_cmp_correl, hist_cmp_intersect, hist_cmp_kl_div, median_blur,
     rodrigues_wasm, solve_pnp_wasm, Mat, MatVector, Point2fVector, Point3fVector, WasmClahe,
 };
-use purecv_wasm::{canny, wasm_build_pyramid, wasm_pyr_down, wasm_pyr_up};
+use purecv_wasm::{
+    canny, warp_perspective_wasm, wasm_build_pyramid, wasm_get_rect_sub_pix, wasm_pyr_down,
+    wasm_pyr_up, Scalar,
+};
 use wasm_bindgen_test::*;
 
 #[wasm_bindgen_test]
@@ -384,4 +387,195 @@ fn test_canny_u8_matches_opencv() {
 fn test_canny_rejects_f32() {
     let f = Mat::from_f32_data(8, 8, 1, &[10.0f32; 64]).unwrap();
     assert!(canny(&f, 100.0, 200.0, 3, false).is_err());
+}
+
+/// The image of the `getRectSubPix` cases of `imgproc_feature.py`, "get_rect_sub_pix_public":
+/// 9 rows, 11 columns, pixels ((7 * y + 13 * x + 29 * c) * 37) % 256.
+fn rect_sub_pix_image(channels: usize) -> Vec<u8> {
+    (0..9 * 11 * channels)
+        .map(|i| {
+            let (y, x, c) = (i / channels / 11, i / channels % 11, i % channels);
+            (((7 * y + 13 * x + 29 * c) * 37) % 256) as u8
+        })
+        .collect()
+}
+
+/// `getRectSubPix` from u8 to u8 rounds halves up, and without a patch type it keeps the depth of
+/// the image (#298). Expected patches: `scripts/opencv_ref/imgproc_feature.py`,
+/// "get_rect_sub_pix_public", "ties_x_u8", "ties_y_u8", "ties_x_f32" and "u8_u8_c3_inside".
+#[wasm_bindgen_test]
+fn test_get_rect_sub_pix_u8_matches_opencv() {
+    let row = Mat::from_u8_data(1, 5, 1, &[0, 1, 2, 3, 4]).unwrap();
+    // Omitted, -1 and any other negative value, CV_8U.
+    for patch_type in [None, Some(-1), Some(-7), Some(0)] {
+        let patch = wasm_get_rect_sub_pix(&row, 3, 1, 1.5, 0.0, patch_type).unwrap();
+        assert_eq!((patch.rows(), patch.cols(), patch.channels()), (1, 3, 1));
+        assert_eq!(patch.data_u8().unwrap(), [1, 2, 3], "{patch_type:?}");
+    }
+    let col = Mat::from_u8_data(5, 1, 1, &[0, 1, 2, 3, 4]).unwrap();
+    let patch = wasm_get_rect_sub_pix(&col, 1, 3, 0.0, 1.5, None).unwrap();
+    assert_eq!((patch.rows(), patch.cols()), (3, 1));
+    assert_eq!(patch.data_u8().unwrap(), [1, 2, 3]);
+
+    // CV_32F; CV_32FC3 (21) has the same depth, and the channels are still those of the image.
+    for patch_type in [5, 21] {
+        let patch = wasm_get_rect_sub_pix(&row, 3, 1, 1.5, 0.0, Some(patch_type)).unwrap();
+        assert_eq!(patch.channels(), 1);
+        assert_eq!(patch.data_f32().unwrap(), [0.5, 1.5, 2.5], "{patch_type}");
+    }
+
+    let rgb = Mat::from_u8_data(9, 11, 3, &rect_sub_pix_image(3)).unwrap();
+    let patch = wasm_get_rect_sub_pix(&rgb, 3, 2, 4.3, 4.85, None).unwrap();
+    assert_eq!((patch.rows(), patch.cols(), patch.channels()), (2, 3, 3));
+    assert_eq!(
+        patch.data_u8().unwrap(),
+        [167, 216, 86, 136, 185, 234, 105, 154, 203, 170, 219, 89, 139, 188, 237, 108, 157, 206]
+    );
+}
+
+/// `getRectSubPix` to f32, from u8 (one channel, the path with the weight of 0.0001) and f32
+/// (three channels). Expected patches: `scripts/opencv_ref/imgproc_feature.py`,
+/// "get_rect_sub_pix_public", "u8_f32_c1_whole_pixels", "f32_f32_c1_whole_pixels" and
+/// "f32_f32_c3_whole_pixels" (whose f32 image is the u8 one / 7).
+#[wasm_bindgen_test]
+fn test_get_rect_sub_pix_f32_matches_opencv() {
+    let gray = Mat::from_u8_data(9, 11, 1, &rect_sub_pix_image(1)).unwrap();
+    let patch = wasm_get_rect_sub_pix(&gray, 3, 2, 5.0, 3.5, Some(5)).unwrap();
+    assert_eq!(
+        patch.data_f32().unwrap(),
+        [140.9969, 109.996895, 78.996895, 143.9969, 112.9969, 81.9969]
+    );
+
+    let seventh = |channels| -> Mat {
+        let data: Vec<f32> = rect_sub_pix_image(channels)
+            .iter()
+            .map(|&v| v as f32 / 7.0)
+            .collect();
+        Mat::from_f32_data(9, 11, channels, &data).unwrap()
+    };
+    for patch_type in [None, Some(-1), Some(5)] {
+        let patch = wasm_get_rect_sub_pix(&seventh(1), 3, 2, 5.0, 3.5, patch_type).unwrap();
+        assert_eq!(
+            patch.data_f32().unwrap(),
+            [20.142857, 15.714286, 11.285714, 20.571428, 16.142857, 11.714286],
+            "{patch_type:?}"
+        );
+    }
+    let patch = wasm_get_rect_sub_pix(&seventh(3), 3, 2, 5.0, 3.5, None).unwrap();
+    assert_eq!(patch.channels(), 3);
+    assert_eq!(
+        patch.data_f32().unwrap(),
+        [
+            20.142857, 27.142857, 34.142857, 15.714286, 22.714285, 29.714285, 11.285714, 18.285715,
+            25.285715, 20.571428, 27.571428, 34.57143, 16.142857, 23.142857, 30.142857, 11.714286,
+            18.714285, 25.714285
+        ]
+    );
+}
+
+/// What `getRectSubPix` rejects, and the empty patches: `scripts/opencv_ref/imgproc_feature.py`,
+/// "get_rect_sub_pix_public", "accepted_pairs", "rejects_*" and "size_*". A centre that is not
+/// finite, `undefined` in JavaScript included, is undefined in OpenCV and an error here.
+#[wasm_bindgen_test]
+fn test_get_rect_sub_pix_rejects_like_opencv() {
+    let get =
+        |image: &Mat, w, h, patch_type| wasm_get_rect_sub_pix(image, w, h, 4.0, 4.0, patch_type);
+    let u8s = Mat::from_u8_data(9, 11, 1, &rect_sub_pix_image(1)).unwrap();
+    let f32s = Mat::from_f32_data(9, 11, 1, &[1.0; 99]).unwrap();
+    let f64s = Mat::from_f64_data(9, 11, 1, &[1.0; 99]).unwrap();
+    for patch_type in 0..7 {
+        let accepted = |image| get(image, 3, 2, Some(patch_type)).is_ok();
+        let is_f32 = patch_type == 5;
+        assert_eq!(accepted(&u8s), patch_type == 0 || is_f32, "{patch_type}");
+        assert_eq!(accepted(&f32s), is_f32, "{patch_type}");
+        assert!(!accepted(&f64s), "{patch_type}");
+    }
+    assert!(get(&f64s, 3, 2, None).is_err());
+    for channels in [2, 4] {
+        let image = Mat::from_u8_data(9, 11, channels, &vec![0; 99 * channels]).unwrap();
+        assert!(get(&image, 3, 2, None).is_err());
+        assert!(get(&image, 3, 2, Some(5)).is_err());
+    }
+    for (w, h) in [(0, 2), (3, 0), (0, 0)] {
+        let patch = get(&u8s, w, h, None).unwrap();
+        assert_eq!((patch.rows(), patch.cols()), (h as usize, w as usize));
+        assert!(patch.data_u8().unwrap().is_empty());
+    }
+    for (w, h) in [(-1, 2), (3, -1), (0, -1)] {
+        assert!(get(&u8s, w, h, None).is_err(), "{w}x{h}");
+    }
+    assert!(wasm_get_rect_sub_pix(&u8s, 3, 2, f32::NAN, 4.0, None).is_err());
+}
+
+/// `warpPerspective` with a zero or a negative width or height gives an output of the size of the
+/// source (#293). Expected pixels: `scripts/opencv_ref/imgproc_geom.py`, "warp_perspective",
+/// "u8_6x7_persp_nearest_dsize_{w}x{h}" (`pattern_u8(6, 7)`, the same output for the six sizes).
+#[wasm_bindgen_test]
+fn test_warp_perspective_empty_dsize_is_source_size() {
+    // pattern_u8(6, 7) of the script: ((7 * y + 13 * x) * 37) % 256.
+    let data: Vec<u8> = (0..42usize)
+        .map(|i| (((7 * (i / 7) + 13 * (i % 7)) * 37) % 256) as u8)
+        .collect();
+    let src = Mat::from_u8_data(6, 7, 1, &data).unwrap();
+    let m = [1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0];
+    let m = Mat::from_f64_data(3, 3, 1, &m).unwrap();
+    let expected = [
+        [0u8, 225, 194, 9, 9, 9, 9],
+        [3, 228, 197, 166, 135, 104, 9],
+        [6, 231, 200, 169, 138, 107, 9],
+        [9, 234, 203, 172, 141, 110, 9],
+        [12, 237, 206, 175, 144, 113, 85],
+        [9, 9, 9, 9, 9, 9, 9],
+    ]
+    .concat();
+    for (w, h) in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, -1), (-3, -3)] {
+        let dst = warp_perspective_wasm(&src, &m, w, h, 0, 0, &Scalar::all(9.0)).unwrap();
+        assert_eq!((dst.rows(), dst.cols()), (6, 7), "{w}x{h}");
+        assert_eq!(dst.data_u8().unwrap(), expected, "{w}x{h}");
+    }
+}
+
+/// `warpPerspective` with nearest maps a point with `W = 0` to (0, 0), not to the border (#293).
+/// The inverse of `1e-200 * I` is all zeros, so that is every point. Expected pixels:
+/// `scripts/opencv_ref/imgproc_geom.py`, "warp_perspective",
+/// "u8_5x5_scaled_identity_1e-200_nearest_constant" (`pattern_u8(5, 5)` rotated by 180 degrees,
+/// whose first pixel is 144; border value 9).
+#[wasm_bindgen_test]
+fn test_warp_perspective_nearest_w0_maps_to_origin() {
+    let data: Vec<u8> = (0..25usize)
+        .rev()
+        .map(|i| (((7 * (i / 5) + 13 * (i % 5)) * 37) % 256) as u8)
+        .collect();
+    let src = Mat::from_u8_data(5, 5, 1, &data).unwrap();
+    let s = 1e-200;
+    let m = Mat::from_f64_data(3, 3, 1, &[s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s]).unwrap();
+    let dst = warp_perspective_wasm(&src, &m, 5, 5, 0, 0, &Scalar::all(9.0)).unwrap();
+    assert_eq!(dst.data_u8().unwrap(), [144u8; 25]);
+}
+
+/// `warpPerspective` has no dst argument, so a transparent border leaves zeros, whatever the border
+/// value is. A pin. Expected pixels: `scripts/opencv_ref/imgproc_geom.py`, "warp_perspective",
+/// "u8_persp_nearest_fill_outliers_transparent_dst_zeros" (`pattern_u8(8, 8)` into a dst of zeros;
+/// the script checks that the flag in its name changes nothing).
+#[wasm_bindgen_test]
+fn test_warp_perspective_transparent_leaves_zeros() {
+    let data: Vec<u8> = (0..64usize)
+        .map(|i| (((7 * (i / 8) + 13 * (i % 8)) * 37) % 256) as u8)
+        .collect();
+    let src = Mat::from_u8_data(8, 8, 1, &data).unwrap();
+    let m = [1.1, 0.1, -0.5, 0.05, 0.9, 0.3, 0.02, 0.01, 1.0];
+    let m = Mat::from_f64_data(3, 3, 1, &m).unwrap();
+    let dst = warp_perspective_wasm(&src, &m, 8, 8, 0, 5, &Scalar::all(9.0)).unwrap();
+    let expected = [
+        [0u8, 225, 194, 0, 0, 0, 0, 0],
+        [3, 228, 197, 166, 135, 104, 42, 0],
+        [6, 231, 200, 169, 138, 107, 45, 0],
+        [9, 234, 203, 172, 141, 110, 48, 0],
+        [12, 237, 206, 175, 144, 113, 85, 0],
+        [18, 243, 212, 181, 150, 119, 88, 0],
+        [21, 246, 215, 184, 153, 122, 91, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(dst.data_u8().unwrap(), expected);
 }

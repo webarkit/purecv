@@ -86,8 +86,9 @@ pub mod prelude {
     pub use crate::imgproc::filter::{bilateral_filter, box_filter, gaussian_blur};
     pub use crate::imgproc::threshold::{threshold, threshold_with, AutoThreshold, ThresholdTypes};
     pub use crate::imgproc::{
-        cvt_color, remap, warp_perspective, warp_perspective_with, ColorConversionCode,
-        InterpolationFlags, WarpFlags,
+        cvt_color, get_rect_sub_pix, remap, remap_into, remap_with, warp_perspective,
+        warp_perspective_into, warp_perspective_with, ColorConversionCode, InterpolationFlags,
+        RemapMaps, WarpFlags,
     };
     pub use crate::video::optical_flow::{
         build_optical_flow_pyramid, calc_optical_flow_pyramid_lk,

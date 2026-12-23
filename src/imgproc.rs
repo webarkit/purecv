@@ -46,9 +46,11 @@
 //! - [`morph`] — morphological operations (erode, dilate, `morphology_ex`).
 //! - [`geometric`] — geometric transforms ([`resize`](resize::resize),
 //!   [`resize_with`](resize::resize_with), [`warp_perspective`],
-//!   [`warp_perspective_with`], `remap`).
+//!   [`warp_perspective_with`], [`warp_perspective_into`], `remap`, [`remap_with`],
+//!   [`remap_into`]).
 //! - [`pyramid`] — image pyramids (`pyr_down`, `pyr_up`).
 //! - [`hough`] and [`feature`] — shape/feature detection.
+//! - [`samplers`] — patches at sub-pixel positions ([`get_rect_sub_pix`]).
 //!
 //! [`Matrix`]: crate::core::Matrix
 
@@ -64,6 +66,7 @@ pub mod hough;
 pub mod morph;
 pub mod pyramid;
 pub mod resize;
+pub mod samplers;
 pub mod threshold;
 
 pub(crate) mod simd;
@@ -82,7 +85,8 @@ pub use edge::*;
 pub use feature::*;
 pub use filter::*;
 pub use geometric::{
-    remap, warp_perspective, warp_perspective_with, InterpolationFlags, WarpFlags,
+    remap, remap_into, remap_with, warp_perspective, warp_perspective_into, warp_perspective_with,
+    InterpolationFlags, RemapMaps, WarpFlags,
 };
 pub use histogram::{
     calc_back_project, calc_hist, compare_hist, create_clahe, equalize_hist, Clahe,
@@ -92,4 +96,5 @@ pub use hough::*;
 pub use morph::{dilate, erode, get_structuring_element, morphology_ex, MorphShapes, MorphTypes};
 pub use pyramid::{build_pyramid, pyr_down, pyr_up};
 pub use resize::{resize, resize_with};
+pub use samplers::get_rect_sub_pix;
 pub use threshold::*;

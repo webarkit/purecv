@@ -34,13 +34,14 @@
  *
  */
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use purecv::core::types::BorderTypes;
-use purecv::core::{Matrix, Point2i, Size2i, CV_PI};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use purecv::core::types::{BorderTypes, Scalar, TermCriteria, TermType};
+use purecv::core::{Matrix, Point2f, Point2i, Size2i, CV_PI};
 use purecv::imgproc::derivatives::{laplacian, scharr, sobel};
 use purecv::imgproc::edge::canny;
-use purecv::imgproc::feature::corner_harris;
+use purecv::imgproc::feature::{corner_harris, corner_sub_pix};
 use purecv::imgproc::filter::{bilateral_filter, box_filter, gaussian_blur};
+use purecv::imgproc::geometric::{remap, warp_perspective, InterpolationFlags};
 use purecv::imgproc::histogram::{calc_back_project, calc_hist, equalize_hist, Clahe, RangeSpec};
 use purecv::imgproc::hough::{hough_circles, hough_lines, hough_lines_p};
 use purecv::imgproc::threshold::{threshold, ThresholdTypes};
@@ -368,5 +369,98 @@ fn bench_imgproc(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_imgproc);
+fn bench_geometric(c: &mut Criterion) {
+    let (cols, rows) = (640usize, 480usize);
+    let mut img = Matrix::<u8>::new(rows, cols, 1);
+    for (i, v) in img.data.iter_mut().enumerate() {
+        *v = ((i % cols) * 7 + (i / cols) * 13) as u8;
+    }
+
+    // A smooth distortion at non-integer positions; the edges map outside the image.
+    let mut map_x = Matrix::<f32>::new(rows, cols, 1);
+    let mut map_y = Matrix::<f32>::new(rows, cols, 1);
+    for y in 0..rows {
+        for x in 0..cols {
+            let (fx, fy) = (x as f32, y as f32);
+            map_x.data[y * cols + x] = fx + (fx - 320.0) * 0.02 + 3.0 * (fy / 37.0).sin();
+            map_y.data[y * cols + x] = fy + (fy - 240.0) * 0.02 + 3.0 * (fx / 53.0).cos();
+        }
+    }
+
+    let homography = Matrix::from_vec(
+        3,
+        3,
+        1,
+        vec![1.03, 0.08, -12.3, -0.05, 0.98, 17.7, 6e-5, -4e-5, 1.0],
+    );
+
+    for (name, interpolation) in [
+        ("linear", InterpolationFlags::Linear),
+        ("nearest", InterpolationFlags::Nearest),
+    ] {
+        c.bench_function(&format!("remap_u8_640x480_{name}"), |b| {
+            b.iter(|| {
+                remap(
+                    black_box(&img),
+                    &map_x,
+                    &map_y,
+                    interpolation,
+                    BorderTypes::Constant,
+                    Scalar::default(),
+                )
+                .unwrap()
+            })
+        });
+
+        c.bench_function(&format!("warp_perspective_u8_640x480_{name}"), |b| {
+            b.iter(|| {
+                warp_perspective(
+                    black_box(&img),
+                    &homography,
+                    Size2i::new(cols as i32, rows as i32),
+                    interpolation,
+                    BorderTypes::Constant,
+                    Scalar::default(),
+                )
+                .unwrap()
+            })
+        });
+    }
+
+    // corner_sub_pix on the 117 inner corners of a checkerboard with 48 px squares.
+    let mut board = Matrix::<u8>::new(rows, cols, 1);
+    for (i, v) in board.data.iter_mut().enumerate() {
+        *v = if (i % cols / 48 + i / cols / 48) % 2 == 0 {
+            40
+        } else {
+            215
+        };
+    }
+    let guesses: Vec<Point2f> = (1..=9)
+        .flat_map(|y| (1..=13).map(move |x| (x, y)))
+        .map(|(x, y)| Point2f::new((x * 48) as f32 + 1.3, (y * 48) as f32 - 1.7))
+        .collect();
+    let criteria = TermCriteria::new(TermType::Both, 30, 0.01);
+
+    c.bench_function("corner_sub_pix_u8_640x480_117_win5", |b| {
+        // The corners are refined in place: each call starts from the same guesses.
+        b.iter_batched(
+            || guesses.clone(),
+            |mut corners| {
+                corner_sub_pix(
+                    black_box(&board),
+                    &mut corners,
+                    Size2i::new(5, 5),
+                    Size2i::new(-1, -1),
+                    criteria,
+                )
+                .unwrap();
+                corners
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+criterion_group!(benches, bench_imgproc, bench_geometric);
 criterion_main!(benches);

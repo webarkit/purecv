@@ -961,8 +961,9 @@ mod imgproc_tests {
     /// scripts/opencv_ref/imgproc_feature.py, where the last comment of each line names the case.
     #[test]
     #[allow(clippy::approx_constant, clippy::excessive_precision)]
-    fn test_get_rect_sub_pix_matches_opencv() {
-        use crate::imgproc::feature::{get_rect_sub_pix, CornerPixels};
+    fn test_sample_patch_matches_opencv() {
+        use crate::imgproc::feature::CornerPixels;
+        use crate::imgproc::samplers::sample_patch;
         let u8s: Vec<u8> = (0..99)
             .map(|i| match (i / 11, i % 11) {
                 (1..5, 0..5) => 200,
@@ -993,9 +994,9 @@ mod imgproc_tests {
         for &(patch_cols, (x, y), want_u8, want_f32) in cases {
             let center = Point2f::new(x, y);
             let mut patch = vec![0.0f32; want_u8.len()];
-            get_rect_sub_pix(&CornerPixels::U8(&u8s), 11, center, patch_cols, &mut patch);
+            sample_patch(&CornerPixels::U8(&u8s), 11, center, patch_cols, &mut patch);
             assert_eq!(patch, want_u8, "u8 {x}, {y}");
-            get_rect_sub_pix(
+            sample_patch(
                 &CornerPixels::F32(&f32s),
                 11,
                 center,
@@ -1813,12 +1814,13 @@ mod imgproc_tests {
         assert_eq!(res.data, vec![0.0, 10.0, 0.0, 30.0]);
     }
 
+    /// A `dsize` with a zero or a negative side means the source size.
     #[test]
-    fn test_warp_perspective_zero_and_negative_dsize() {
-        let src = Matrix::from_vec(2, 2, 1, vec![10u8, 20, 30, 40]);
+    fn test_warp_perspective_empty_dsize_is_source_size() {
+        let src = Matrix::from_vec(2, 3, 1, vec![10u8, 20, 30, 40, 50, 60]);
         let m = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
-            for (w, h) in [(0, 3), (3, 0), (0, 0)] {
+            for (w, h) in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, i32::MIN)] {
                 let dst = warp_perspective(
                     &src,
                     &m,
@@ -1828,18 +1830,85 @@ mod imgproc_tests {
                     Scalar::all(0u8),
                 )
                 .unwrap();
-                assert_eq!((dst.cols, dst.rows), (w as usize, h as usize));
-                assert!(dst.data.is_empty());
+                assert_eq!((dst.rows, dst.cols), (2, 3), "{interp:?} {w}x{h}");
+                assert_eq!(dst.data, src.data, "{interp:?} {w}x{h}");
             }
-            let neg = warp_perspective(
+        }
+    }
+
+    /// An output that cannot be allocated is an error, not a panic.
+    #[test]
+    fn test_warp_perspective_huge_dsize() {
+        let src = Matrix::from_vec(1, 1, 3, vec![1.0f32, 2.0, 3.0]);
+        let m = Matrix::from_vec(3, 3, 1, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let dst = warp_perspective(
+            &src,
+            &m,
+            Size2i::new(i32::MAX, i32::MAX),
+            InterpolationFlags::Nearest,
+            BorderTypes::Constant,
+            Scalar::all(0.0),
+        );
+        assert!(matches!(dst, Err(PureCvError::InvalidInput(_))));
+    }
+
+    /// A source whose data is shorter than its size is an error, not a panic, also where only
+    /// `src(0, 0)` is read (a zero `m`, so `W = 0`).
+    #[test]
+    fn test_warp_perspective_short_source_data() {
+        let mut src = Matrix::<u8>::new(3, 3, 1);
+        src.data.clear();
+        let m = Matrix::<f64>::new(3, 3, 1);
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            let dst = warp_perspective(
                 &src,
                 &m,
-                Size2i::new(-1, 2),
+                Size2i::new(0, 0),
                 interp,
                 BorderTypes::Constant,
                 Scalar::all(0u8),
             );
-            assert!(matches!(neg, Err(PureCvError::InvalidInput(_))));
+            assert!(matches!(dst, Err(PureCvError::InvalidInput(_))));
+        }
+    }
+
+    /// A source or a map whose data is shorter than its size is an error, not a panic, also where
+    /// no missing value would be read.
+    #[test]
+    fn test_remap_short_data() {
+        let src = Matrix::from_vec(2, 2, 1, vec![10u8, 20, 30, 40]);
+        let map = Matrix::<f32>::new(2, 2, 1);
+        let map2 = Matrix::<f32>::new(2, 2, 2);
+        let outside = Matrix::from_vec(2, 2, 1, vec![-9.0f32; 4]);
+        let mut short_src = src.clone();
+        short_src.data.pop();
+        let mut short_map = map.clone();
+        short_map.data.pop();
+        let mut short_map2 = map2.clone();
+        short_map2.data.pop();
+        let cases = [
+            (&short_src, RemapMaps::Planar(&map, &map)),
+            (&short_src, RemapMaps::Planar(&outside, &outside)),
+            (&short_src, RemapMaps::Interleaved(&map2)),
+            (&src, RemapMaps::Planar(&short_map, &map)),
+            (&src, RemapMaps::Planar(&map, &short_map)),
+            (&src, RemapMaps::Interleaved(&short_map2)),
+        ];
+        for interp in [InterpolationFlags::Linear, InterpolationFlags::Nearest] {
+            for (i, (src, maps)) in cases.into_iter().enumerate() {
+                let dst = remap_with(
+                    src,
+                    maps,
+                    interp,
+                    WarpFlags::default(),
+                    BorderTypes::Constant,
+                    Scalar::all(0u8),
+                );
+                assert!(
+                    matches!(dst, Err(PureCvError::InvalidInput(_))),
+                    "{interp:?} case {i}"
+                );
+            }
         }
     }
 

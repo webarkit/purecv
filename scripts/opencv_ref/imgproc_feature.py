@@ -2,7 +2,8 @@
 
 Rows: canny, corner_harris, corner_min_eigen_val, corner_eigen_vals_and_vecs,
 pre_corner_detect, good_features_to_track, corner_sub_pix, hough_lines, hough_lines_p,
-hough_circles; and getRectSubPix, a private helper of corner_sub_pix.
+hough_circles; and getRectSubPix, both the patches corner_sub_pix takes ("get_rect_sub_pix")
+and the public function ("get_rect_sub_pix_public").
 
 Every input is defined here by a formula, so tests/parity_imgproc.rs can rebuild it.
 
@@ -617,6 +618,150 @@ def rect_sub_pix_cases():
     return out
 
 
+def rect_sub_pix_public_cases():
+    """getRectSubPix with each accepted pair of depths and 1 or 3 channels, and what it rejects.
+
+    The images have 9 rows, 11 columns and the pixels ((7*y + 13*x + 29*c) * 37) % 256; the f32
+    ones are the same / 7.
+    """
+    y, x, c = np.mgrid[0:9, 0:11, 0:3]
+    u8c3 = (((7 * y + 13 * x + 29 * c) * 37) % 256).astype(np.uint8)
+    u8 = {"c1": u8c3[:, :, 0].copy(), "c3": u8c3}
+    f32 = {cn: img.astype(np.float32) / np.float32(7) for cn, img in u8.items()}
+    pairs = {"u8_u8": (u8, cv2.CV_8U), "u8_f32": (u8, cv2.CV_32F), "f32_f32": (f32, cv2.CV_32F)}
+    # name: (patch size, centre); the patch starts at centre - (size - 1) / 2.
+    cases = {
+        "inside": ((3, 2), (4.3, 4.85)),
+        "inside_even": ((4, 4), (5.2, 3.9)),
+        "inside_odd": ((5, 3), (4.6, 3.3)),
+        "one_pixel": ((1, 1), (6.7, 2.4)),
+        "whole_pixels": ((3, 2), (5.0, 3.5)),  # u8 -> f32, one channel: the column weight is 0.0001
+        "last_inside": ((3, 2), (8.9, 6.9)),  # columns 7 to 10, rows 6 to 8
+        "last_column": ((3, 2), (9.0, 6.9)),  # a whole column 8: the other code path
+        "left": ((3, 2), (0.3, 3.85)),
+        "right": ((3, 2), (9.6, 6.2)),
+        "top": ((3, 2), (4.4, 0.2)),
+        "bottom": ((3, 2), (8.3, 7.9)),
+        "top_left": ((3, 3), (0.4, 0.3)),
+        "top_right": ((3, 3), (9.7, 0.6)),
+        "bottom_left": ((3, 3), (0.2, 7.6)),
+        "bottom_right": ((3, 3), (9.45, 7.4)),
+        "outside_left": ((3, 2), (-7.6, 4.3)),
+        "outside_bottom_right": ((3, 2), (15.2, 12.7)),
+        "far_outside": ((3, 2), (1e9, -1e9)),
+        "wider_than_the_image": ((13, 2), (5.3, 4.2)),
+        "taller_than_the_image": ((2, 11), (8.3, 4.2)),
+        "larger_than_the_image": ((5, 4), (1.4, 0.8)),  # of the first 2 rows and 3 columns
+    }
+    out = {"src_c3": tolist(u8c3)}
+    dispatched = []
+    for pair, (images, ddepth) in pairs.items():
+        for cn, image in images.items():
+            for name, (size, centre) in cases.items():
+                src = image[:2, :3].copy() if name == "larger_than_the_image" else image
+
+                def patch():
+                    return cv2.getRectSubPix(src, size, centre, patchType=ddepth)
+
+                key = f"{pair}_{cn}_{name}"
+                ref = generic(patch)
+                if not np.array_equal(ref, patch()):
+                    dispatched.append(key)
+                out[key] = tolist(ref.ravel())
+    out["dispatched_path_differs"] = dispatched
+
+    def get(image, size, centre, ddepth=-1):
+        def run():
+            patch = cv2.getRectSubPix(image, size, centre, patchType=ddepth)
+            return "empty patch" if patch is None else patch  # cv2 returns None for an empty Mat
+        return attempt(lambda: generic(run))
+
+    # Halves of the fixed-point u8 output round up, whether the integer part is even or odd.
+    row = np.array([[0, 1, 2, 3, 4]], np.uint8)
+    out["ties_x_u8"] = get(row, (3, 1), (1.5, 0))
+    out["ties_x_f32"] = get(row, (3, 1), (1.5, 0), cv2.CV_32F)
+    out["ties_y_u8"] = get(row.T.copy(), (1, 3), (0, 1.5))
+    # Its weights are cvRound(a * 65536), half to even. 128.5 gives 128, and 255 * 128 < 32768, so
+    # 0; 129 would give 1. 129.5 gives 130, and 253 * 130 >= 32768, so 1; 129 would give 0.
+    out["weight_128.5_u8"] = get(np.array([[0, 255]], np.uint8), (1, 1), (128.5 / 65536, 0))
+    out["weight_129.5_u8"] = get(np.array([[0, 253]], np.uint8), (1, 1), (129.5 / 65536, 0))
+
+    # A centre of -0.0 gives a weight of -0.0 (center.x - ip.x), whose sign reaches the output.
+    zeros_x = np.array([[-0.0, 1], [-1, 1]], np.float32)
+    zeros_y = zeros_x.T.copy()
+    out["negative_zero_x"] = get(zeros_x, (1, 1), (-0.0, 0.0))
+    out["negative_zero_y"] = get(zeros_y, (1, 1), (0.0, -0.0))
+    out["positive_zero_x"] = get(zeros_x, (1, 1), (0.0, 0.0))
+
+    # What stock cv2 does: with IPP on, one channel takes ippiCopySubpixIntersect (samplers.cpp
+    # L379-L408), which is not the reference:
+    # - patches past the top right corner get wrong border pixels, for the three pairs; u8 -> u8
+    #   also when the patch is wholly left of the image and past its top or bottom;
+    # - u8 -> f32 on whole pixels has no weight of 0.0001;
+    # - u8 -> u8 anywhere can differ by 1, and the f32 patches in the last bits.
+    ipp_cases = {
+        "top_right_u8_u8": ("u8_u8", (3, 3), (10.29, -0.66)),
+        "top_right_u8_f32": ("u8_f32", (3, 3), (10.29, -0.66)),
+        "top_right_f32_f32": ("f32_f32", (3, 3), (10.29, -0.66)),
+        "left_and_top_u8_u8": ("u8_u8", (3, 3), (-3.3, -0.6)),
+        "left_and_bottom_u8_u8": ("u8_u8", (3, 3), (-3.3, 8.4)),
+        "left_and_bottom_u8_f32": ("u8_f32", (3, 3), (-3.3, 8.4)),
+        "bottom_right_u8_u8": ("u8_u8", (3, 3), (10.29, 8.29)),
+        "whole_pixels_u8_f32": ("u8_f32", (3, 3), (5.0, 3.0)),
+        "whole_pixels_f32_f32": ("f32_f32", (3, 3), (5.0, 3.0)),
+        "inside_u8_u8": ("u8_u8", (3, 3), (5.0, 3.5)),
+    }
+    ipp = {"version": cv2.ipp.getIppVersion()}
+    before = cv2.ipp.useIPP()
+    try:
+        for name, (pair, size, centre) in ipp_cases.items():
+            images, ddepth = pairs[pair]
+            image = images["c3"][:, :, 1].copy()  # channel 0 is 0 at (0, 0), which hides one case
+            got = []
+            for on in (False, True):
+                cv2.ipp.setUseIPP(on)
+                got.append(cv2.getRectSubPix(image, size, centre, patchType=ddepth))
+            off, on = got
+            difference = float(np.abs(on.astype(np.float64) - off).max())
+            ipp[name] = {"ipp_off": tolist(off), "ipp_on": tolist(on), "max_difference": difference}
+    finally:
+        cv2.ipp.setUseIPP(before)
+    out["ipp_on_differs"] = ipp
+
+    # Rejected: 2 and 4 channels, and every other pair of depths.
+    depths = {"u8": np.uint8, "i8": np.int8, "u16": np.uint16, "i16": np.int16, "i32": np.int32, "f32": np.float32, "f64": np.float64}
+    for depth in ("u8", "f32"):
+        for cn in (2, 4):
+            out[f"rejects_{depth}_c{cn}"] = get(np.zeros((9, 11, cn), depths[depth]), (3, 2), (4, 4), cv2.CV_32F)
+    accepted = []
+    errors = set()
+    for sdepth, dtype in depths.items():
+        for ddepth, name in enumerate(depths):  # CV_8U = 0, ..., CV_64F = 6
+            for cn in (1, 3):
+                r = get(np.zeros((9, 11, cn), dtype), (3, 2), (4, 4), ddepth)
+                errors.add(r) if isinstance(r, str) else accepted.append(f"{sdepth}_{name}_c{cn}")
+    out["accepted_pairs"] = accepted
+    out["errors_of_the_other_pairs"] = sorted(errors)
+
+    # Sides of 0 give an empty patch, negative ones an error.
+    for size in ((0, 2), (3, 0), (0, 0), (-1, 2), (3, -1), (0, -1)):
+        for depth, image in (("u8", u8["c1"]), ("u8c3", u8["c3"]), ("f32", f32["c1"])):
+            out[f"size_{size[0]}x{size[1]}_{depth}"] = get(image, size, (4, 4))
+
+    # cvFloor of a position that is not in an int gives INT_MIN on x86-64 (cvttsd2si), and the
+    # address or the weights computed from it are undefined. purecv returns InvalidInput. Along y
+    # cv2 survives with these values:
+    for name, v in (("nan", float("nan")), ("inf", float("inf")), ("2^31", 2.0**31)):
+        out[f"undefined_u8_y_{name}"] = get(u8["c1"], (3, 2), (4, v))
+    out["undefined_f32_y_nan"] = get(f32["c1"], (3, 2), (4, float("nan")))
+    # Not run here, each measured in a process of its own, 3x2 patches:
+    # - x = nan, inf or 1e10, u8 and f32 images: "Unknown C++ exception" (an access violation;
+    #   with IPP on, the u8 cases end the process);
+    # - x = -1e10, u8 and f32: the border on the wrong side, column 10 instead of column 0;
+    # - an empty image: a 3x3 patch read from invalid memory.
+    return out
+
+
 def circles_rings_u8():
     """90x120: rings 2 px wide, |dist - r| < 1, around (30, 30) r 12, (85, 35) r 20, (40, 68)
     r 15, and a pair closer than minDist: (95, 72) r 9 and (99, 70) r 13."""
@@ -1119,6 +1264,7 @@ def main() -> None:
     # --- cornerSubPix and the getRectSubPix patches it takes
     results["corner_sub_pix"] = corner_sub_pix_cases(sq, sq_f32)
     results["get_rect_sub_pix"] = rect_sub_pix_cases()
+    results["get_rect_sub_pix_public"] = rect_sub_pix_public_cases()
 
     # --- HoughLines (a horizontal and a vertical line, plus a diagonal)
     lines_img = np.zeros((20, 20), np.uint8)
