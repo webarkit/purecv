@@ -291,7 +291,7 @@ where
     match interpolation {
         InterpolationFlags::Nearest => Ok(resize_nn(src, dw, dh, len, inv_scale_x, inv_scale_y)),
         InterpolationFlags::Linear => {
-            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y, false)
+            resize_linear(src, depth, (dw, dh, len), inv_scale_x, inv_scale_y, false)
         }
         InterpolationFlags::Cubic => {
             // The lanes of `VResizeCubicVec_*`, see `resize_taps`.
@@ -324,7 +324,7 @@ where
             )
         }
         InterpolationFlags::Area => {
-            resize_linear(src, depth, dw, dh, len, inv_scale_x, inv_scale_y, true)
+            resize_linear(src, depth, (dw, dh, len), inv_scale_x, inv_scale_y, true)
         }
         InterpolationFlags::NearestExact => Ok(resize_nn_exact(src, dw, dh, len)),
     }
@@ -592,13 +592,10 @@ fn floor_index(v: f64, n: usize) -> usize {
 
 /// The `INTER_LINEAR` and (with `area`) `INTER_AREA` parts of `hal::resize`
 /// ([`resize.cpp` L3770-L4138](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/resize.cpp#L3770-L4138)).
-#[allow(clippy::too_many_arguments)]
 fn resize_linear<T>(
     src: &Matrix<T>,
     depth: Depth,
-    dw: usize,
-    dh: usize,
-    len: usize,
+    (dw, dh, len): (usize, usize, usize),
     inv_scale_x: f64,
     inv_scale_y: f64,
     area: bool,
