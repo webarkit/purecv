@@ -553,7 +553,8 @@ fn gaussian_blur_u8_fixed(
 /// * `sigma1` - Gaussian kernel standard deviation in X direction; `<= 0` derives it from the
 ///   kernel size (see [`get_gaussian_kernel`]).
 /// * `sigma2` - Gaussian kernel standard deviation in Y direction; `<= 0` means `sigma1`.
-/// * `border_type` - Pixel extrapolation method.
+/// * `border_type` - Pixel extrapolation method; see the errors below for `Wrap` and
+///   `Transparent`.
 ///
 /// As in OpenCV 4.10.0, `u8` images take the bit-exact fixed-point path (8-bit kernel taps,
 /// rounded result), other types a separable floating-point convolution. With a border other
@@ -563,6 +564,40 @@ fn gaussian_blur_u8_fixed(
 /// Returns [`PureCvError::InvalidInput`] when a kernel size is even, or non-positive with a
 /// non-positive or NaN sigma, or when a size derived from an infinite or very large sigma
 /// does not fit in `i32` (OpenCV fails its assert in all these cases).
+///
+/// Also returns `InvalidInput`, where OpenCV raises an error:
+///
+/// * for [`BorderTypes::Wrap`], unless `T` is `u8` or `u16`
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+///   reached through `sepFilter2D`,
+///   <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L785>).
+///   In OpenCV `u8` and `u16` take a fixed-point path, which does not use that filter engine
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L657-L704>,
+///   <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L705-L755>);
+/// * for [`BorderTypes::Transparent`]
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// A 1x1 kernel is the exception:
+///
+/// * when `ksize` is 1x1, or becomes 1x1 through a 1-pixel dimension, both borders return the
+///   source, which OpenCV copies before it filters
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L632-L636>);
+/// * when the 1x1 size is derived from a small sigma, OpenCV has passed that copy. `Transparent`
+///   returns the source, since no pixel outside the image is needed: the fixed-point path does
+///   not interpolate a border for one tap, horizontal or vertical
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1932-L1938>,
+///   <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L2017-L2025>),
+///   and the filter engine builds no border table
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L145-L149>)
+///   and asks `borderInterpolate` only for positions inside the image
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L757-L759>).
+///   `Wrap` is still an error unless `T` is `u8` or `u16`.
+///
+/// One case is stricter than OpenCV. For `u8` and `u16`, with a kernel height that is or becomes
+/// 1, a width of 7 or more and a sigma so small that the centre tap has the whole weight (7x1
+/// with sigma 0.05), OpenCV copies each row and accepts `Transparent`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1959-L1962>);
+/// this function returns the error.
 pub fn gaussian_blur<T>(
     src: &Matrix<T>,
     ksize: Size2i,
@@ -604,6 +639,12 @@ where
     }
 
     let (ksize, sigma1, sigma2) = gaussian_kernel_sizes(ksize, sigma1, sigma2, is_u8)?;
+    if ksize != Size2i::new(1, 1) {
+        reject_borders("gaussian_blur", border_type, &[BorderTypes::Transparent])?;
+    }
+    if !is_u8 && TypeId::of::<T>() != TypeId::of::<u16>() {
+        reject_borders("gaussian_blur", border_type, &[BorderTypes::Wrap])?;
+    }
     let kx = get_gaussian_kernel(ksize.width, sigma1);
     let ky = if ksize.height == ksize.width && (sigma1 - sigma2).abs() < f64::EPSILON {
         kx.clone()
@@ -799,12 +840,24 @@ where
 /// * `d` - Diameter of each pixel neighborhood; if non-positive, it is computed from `sigma_space`.
 /// * `sigma_color` - Filter sigma in the color space.
 /// * `sigma_space` - Filter sigma in the coordinate space.
-/// * `border_type` - Border mode used to extrapolate pixels outside of the image.
+/// * `border_type` - Border mode used to extrapolate pixels outside of the image; `Transparent`
+///   is an error, see below.
 ///
 /// # Errors
 ///
 /// Returns `InvalidInput`, where OpenCV raises an error, for an empty `src`, an element
 /// type other than `u8` and `f32`, or a channel count other than 1 and 3.
+///
+/// Also returns `InvalidInput` for [`BorderTypes::Transparent`], as OpenCV raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>)
+/// when it pads the image with `copyMakeBorder`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/bilateral_filter.dispatch.cpp#L184>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/bilateral_filter.dispatch.cpp#L260>).
+/// An `f32` image whose values span less than `f32::EPSILON` is the exception: OpenCV copies
+/// it before the padding
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/bilateral_filter.dispatch.cpp#L251-L256>).
+/// [`BorderTypes::Wrap`] is accepted: `copyMakeBorder` supports it
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L780-L787>).
 ///
 /// Reference: <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/bilateral_filter.dispatch.cpp#L155-L430>
 pub fn bilateral_filter<T>(
@@ -848,6 +901,10 @@ where
             "bilateral_filter needs 1 or 3 channels, got {cn}"
         )));
     }
+    // f32 is checked after the copy of a uniform image, as in OpenCV.
+    if is_u8 {
+        reject_borders("bilateral_filter", border_type, &[BorderTypes::Transparent])?;
+    }
 
     let rows = src.rows;
     let cols = src.cols;
@@ -877,6 +934,7 @@ where
         if (min - max).abs() < f32::EPSILON as f64 {
             return Ok(src.clone());
         }
+        reject_borders("bilateral_filter", border_type, &[BorderTypes::Transparent])?;
         let bins = (1usize << 12) * cn;
         let len = (max - min) as f32 * cn as f32;
         scale_index = bins as f32 / len;

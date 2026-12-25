@@ -2898,6 +2898,192 @@ mod imgproc_tests {
             check(&Matrix::<f32>::from_vec(rows, cols, 1, float));
         }
     }
+
+    /// OpenCV 4.10.0's `GaussianBlur` raises for Transparent, and for Wrap unless the image is
+    /// `u8` or `u16`. A 1x1 kernel accepts both, except Wrap with `i16`, `f32` and `f64` when
+    /// the size comes from the sigma (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_gaussian_blur_rejects_wrap_and_transparent() {
+        /// How the kernel becomes 1x1.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Unit {
+            No,
+            /// Given, or shrunk by a 1-pixel side.
+            Early,
+            /// Derived from a small sigma.
+            FromSigma,
+        }
+
+        fn check<T>(accepts_wrap: bool)
+        where
+            T: Default
+                + Clone
+                + PartialEq
+                + core::fmt::Debug
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            // (rows, cols), (kernel width, kernel height), sigma, unit
+            let cases = [
+                ((2, 3), (3, 3), 0.0, Unit::No),
+                ((2, 3), (1, 3), 0.0, Unit::No),
+                ((2, 3), (3, 1), 0.0, Unit::No),
+                ((2, 3), (0, 0), 1.0, Unit::No),
+                ((2, 3), (5, 1), 0.05, Unit::No),
+                // OpenCV accepts Transparent here for u8 and u16; purecv rejects it on purpose.
+                ((2, 3), (7, 1), 0.05, Unit::No),
+                ((1, 4), (3, 3), 0.0, Unit::No),
+                ((2, 3), (1, 1), 0.0, Unit::Early),
+                ((4, 1), (3, 1), 0.0, Unit::Early),
+                ((1, 4), (1, 3), 0.0, Unit::Early),
+                ((2, 3), (0, 0), 0.05, Unit::FromSigma),
+                ((1, 4), (0, 3), 0.05, Unit::FromSigma),
+            ];
+            for ((rows, cols), (width, height), sigma, unit) in cases {
+                let data = (0..rows * cols)
+                    .map(|i| T::from_usize(i * 17 + 5).unwrap())
+                    .collect();
+                let src = Matrix::<T>::from_vec(rows, cols, 1, data);
+                for border in [
+                    BorderTypes::Constant,
+                    BorderTypes::Replicate,
+                    BorderTypes::Reflect,
+                    BorderTypes::Wrap,
+                    BorderTypes::Reflect101,
+                    BorderTypes::Transparent,
+                    BorderTypes::Isolated,
+                ] {
+                    let extra = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                    let rejected = match border {
+                        BorderTypes::Wrap => !accepts_wrap && unit != Unit::Early,
+                        BorderTypes::Transparent => unit == Unit::No,
+                        _ => false,
+                    };
+                    let case = format!(
+                        "{} {rows}x{cols}, kernel {width}x{height}, sigma {sigma}, {border:?}",
+                        core::any::type_name::<T>()
+                    );
+                    match gaussian_blur(&src, Size2i::new(width, height), sigma, 0.0, border) {
+                        Ok(dst) => {
+                            assert!(!rejected, "{case} returned Ok");
+                            if extra && unit != Unit::No {
+                                assert_eq!(dst.data, src.data, "{case}");
+                            }
+                        }
+                        Err(PureCvError::InvalidInput(msg)) => {
+                            assert!(rejected, "{case}: {msg}");
+                            assert!(msg.starts_with("gaussian_blur:"), "{case}: {msg}");
+                        }
+                        Err(e) => panic!("{case}: {e}"),
+                    }
+                }
+            }
+        }
+
+        check::<u8>(true);
+        check::<u16>(true);
+        check::<i16>(false);
+        check::<f32>(false);
+        check::<f64>(false);
+    }
+
+    /// Wrap with `u8` and `u16`: OpenCV 4.10.0's values
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `gaussian_blur_3x3_sigma0_wrap_*`).
+    /// The `u16` middle column is compared within 1: its value is exactly 162.5, which OpenCV
+    /// rounds up and purecv rounds to even. This rounding does not depend on the border.
+    #[test]
+    fn test_gaussian_blur_wrap_matches_opencv() {
+        let ksize = Size2i::new(3, 3);
+        let src = Matrix::<u8>::from_vec(2, 3, 1, vec![0, 225, 194, 3, 228, 197]);
+        let dst = gaussian_blur(&src, ksize, 0.0, 0.0, BorderTypes::Wrap).unwrap();
+        assert_eq!(dst.data, [106, 163, 155, 106, 163, 155]);
+
+        let src = Matrix::<u16>::from_vec(2, 3, 1, vec![0, 225, 194, 3, 228, 197]);
+        let dst = gaussian_blur(&src, ksize, 0.0, 0.0, BorderTypes::Wrap).unwrap();
+        let expected = [106u16, 163, 155, 106, 163, 155];
+        for (i, (a, e)) in dst.data.iter().zip(expected).enumerate() {
+            let tolerance = u16::from(i % 3 == 1);
+            assert!(a.abs_diff(e) <= tolerance, "element {i}: {a} vs {e}");
+        }
+    }
+
+    /// OpenCV 4.10.0's `bilateralFilter` raises for Transparent, except for a uniform `f32`
+    /// image, which it copies (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_bilateral_filter_rejects_transparent() {
+        fn assert_rejected<T: core::fmt::Debug>(res: Result<Matrix<T>>, case: &str) {
+            match res {
+                Err(PureCvError::InvalidInput(msg)) => {
+                    assert!(msg.starts_with("bilateral_filter:"), "{case}: {msg}")
+                }
+                Err(e) => panic!("{case}: {e}"),
+                Ok(_) => panic!("{case} returned Ok"),
+            }
+        }
+
+        let data = vec![0u8, 225, 194, 3, 228, 197];
+        let float = data.iter().map(|&v| f32::from(v)).collect();
+        let src_u8 = Matrix::<u8>::from_vec(2, 3, 1, data);
+        let src_f32 = Matrix::<f32>::from_vec(2, 3, 1, float);
+        let flat_u8 = Matrix::<u8>::from_vec(2, 3, 1, vec![7; 6]);
+        let flat_f32 = Matrix::<f32>::from_vec(2, 3, 1, vec![7.0; 6]);
+
+        let transparent = BorderTypes::Transparent;
+        for d in [1, 3, 5, 0] {
+            let u8_res = bilateral_filter(&src_u8, d, 50.0, 2.0, transparent);
+            assert_rejected(u8_res, &format!("u8 d={d}"));
+            let flat_res = bilateral_filter(&flat_u8, d, 50.0, 2.0, transparent);
+            assert_rejected(flat_res, &format!("uniform u8 d={d}"));
+            let f32_res = bilateral_filter(&src_f32, d, 50.0, 2.0, transparent);
+            assert_rejected(f32_res, &format!("f32 d={d}"));
+            let copy = bilateral_filter(&flat_f32, d, 50.0, 2.0, transparent).unwrap();
+            assert_eq!(copy.data, flat_f32.data, "uniform f32 d={d}");
+        }
+
+        for border in [
+            BorderTypes::Constant,
+            BorderTypes::Replicate,
+            BorderTypes::Reflect,
+            BorderTypes::Wrap,
+            BorderTypes::Reflect101,
+            BorderTypes::Isolated,
+        ] {
+            assert!(bilateral_filter(&src_u8, 3, 50.0, 2.0, border).is_ok());
+            assert!(bilateral_filter(&src_f32, 3, 50.0, 2.0, border).is_ok());
+        }
+    }
+
+    /// Wrap: OpenCV 4.10.0's values, `f32` within 1e-4
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `bilateral_filter_d3_sc50_ss2_wrap_*`).
+    #[test]
+    fn test_bilateral_filter_wrap_matches_opencv() {
+        let data = vec![0u8, 225, 194, 3, 228, 197];
+        let float = data.iter().map(|&v| f32::from(v)).collect();
+
+        let src = Matrix::<u8>::from_vec(2, 3, 1, data);
+        let dst = bilateral_filter(&src, 3, 50.0, 2.0, BorderTypes::Wrap).unwrap();
+        assert_eq!(dst.data, [2, 220, 202, 1, 220, 202]);
+
+        let src = Matrix::<f32>::from_vec(2, 3, 1, float);
+        let dst = bilateral_filter(&src, 3, 50.0, 2.0, BorderTypes::Wrap).unwrap();
+        let expected = [
+            1.949_645_5,
+            220.044_11,
+            201.955_08,
+            1.122_833_4,
+            220.015_24,
+            201.926_57,
+        ];
+        for (i, (a, e)) in dst.data.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < 1e-4, "element {i}: {a} vs {e}");
+        }
+    }
 }
 
 #[cfg(test)]
