@@ -790,17 +790,15 @@ mod imgproc_tests {
         }
     }
 
-    /// Images smaller than the block and the kernels, with every border, and a matrix whose data
-    /// is shorter than its size: no panic, and finite values.
+    /// Images smaller than the block and the kernels, with every accepted border, and a matrix
+    /// whose data is shorter than its size: no panic, and finite values.
     #[test]
     fn test_corner_responses_small_and_malformed_images() {
         let borders = [
             BorderTypes::Constant,
             BorderTypes::Replicate,
             BorderTypes::Reflect,
-            BorderTypes::Wrap,
             BorderTypes::Reflect101,
-            BorderTypes::Transparent,
             BorderTypes::Isolated,
         ];
         for (rows, cols) in [(1, 1), (1, 4), (3, 1), (2, 3)] {
@@ -820,6 +818,52 @@ mod imgproc_tests {
         short.data.truncate(15);
         assert!(corner_harris(&short, 3, 3, 0.04, BorderTypes::Reflect101).is_err());
         assert!(pre_corner_detect(&short, 3, BorderTypes::Reflect101).is_err());
+    }
+
+    /// OpenCV 4.10.0's corner functions raise for Wrap and Transparent
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_corner_responses_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn expect(name: &str, res: crate::core::error::Result<Matrix<f32>>) {
+                match res {
+                    Err(PureCvError::InvalidInput(msg)) => {
+                        assert!(msg.starts_with(&format!("{name}:")), "{msg}");
+                    }
+                    Err(e) => panic!("{name}: {e}"),
+                    Ok(_) => panic!("{name} returned Ok"),
+                }
+            }
+            for border in [BorderTypes::Wrap, BorderTypes::Transparent] {
+                for (block, ksize) in [(1, 1), (3, 3), (3, -1)] {
+                    let res = corner_eigen_vals_and_vecs(src, block, ksize, border);
+                    expect("corner_eigen_vals_and_vecs", res);
+                    let res = corner_min_eigen_val(src, block, ksize, border);
+                    expect("corner_min_eigen_val", res);
+                    let res = corner_harris(src, block, ksize, 0.04, border);
+                    expect("corner_harris", res);
+                }
+                for ksize in [1, 3, 5] {
+                    expect("pre_corner_detect", pre_corner_detect(src, ksize, border));
+                }
+            }
+        }
+
+        let data: Vec<u8> = (0..12).map(|i| i * 17).collect();
+        check(&Matrix::from_vec(3, 4, 1, data.clone()));
+        let data = data.iter().map(|&v| f32::from(v)).collect();
+        check(&Matrix::<f32>::from_vec(3, 4, 1, data));
     }
 
     #[test]

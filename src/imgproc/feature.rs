@@ -70,6 +70,7 @@ use crate::imgproc::depth::{depth_of, Depth};
 use crate::imgproc::derivatives::{
     column_filter_row_f32, row_filter_f32, scaled_deriv_kernels_f32,
 };
+use crate::imgproc::filter::reject_borders;
 use crate::imgproc::samplers::sample_patch;
 use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 
@@ -475,13 +476,15 @@ impl CornerGrid {
 /// * `src`        — Single-channel `u8` or `f32` image.
 /// * `block_size` — Neighbourhood size, odd or even, at least 1.
 /// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
-/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
-///   are accepted here: the image wraps around, or is surrounded by zeros.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent` are rejected.
 ///
 /// # Errors
 ///
 /// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
-/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
+/// than one channel or is empty, `block_size < 1`, an even `ksize` or one above 31, and
+/// [`BorderTypes::Wrap`] or [`BorderTypes::Transparent`]
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
 pub fn corner_eigen_vals_and_vecs<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -492,6 +495,11 @@ where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
     let name = "corner_eigen_vals_and_vecs";
+    reject_borders(
+        name,
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     let tensor = structure_tensor(src, block_size, ksize, border_type, name)?;
     Ok(map_tensor(src.rows, src.cols, &tensor, eigen_2x2))
 }
@@ -518,13 +526,15 @@ where
 /// * `src`        — Single-channel `u8` or `f32` image.
 /// * `block_size` — Neighbourhood size, odd or even, at least 1.
 /// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
-/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
-///   are accepted here: the image wraps around, or is surrounded by zeros.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent` are rejected.
 ///
 /// # Errors
 ///
 /// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
-/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
+/// than one channel or is empty, `block_size < 1`, an even `ksize` or one above 31, and
+/// [`BorderTypes::Wrap`] or [`BorderTypes::Transparent`]
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
 pub fn corner_min_eigen_val<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -535,6 +545,11 @@ where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
     let name = "corner_min_eigen_val";
+    reject_borders(
+        name,
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     let tensor = structure_tensor(src, block_size, ksize, border_type, name)?;
     // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L93-L99
     Ok(map_tensor(src.rows, src.cols, &tensor, |a, b, c| {
@@ -564,13 +579,15 @@ where
 /// * `block_size` — Neighbourhood size, odd or even, at least 1.
 /// * `ksize`      — Aperture of the Sobel operator: odd, up to 31; `ksize <= 0` is Scharr.
 /// * `k`          — Harris detector free parameter (typically 0.04–0.06).
-/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
-///   are accepted here: the image wraps around, or is surrounded by zeros.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent` are rejected.
 ///
 /// # Errors
 ///
 /// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
-/// than one channel or is empty, `block_size < 1`, and an even `ksize` or one above 31.
+/// than one channel or is empty, `block_size < 1`, an even `ksize` or one above 31, and
+/// [`BorderTypes::Wrap`] or [`BorderTypes::Transparent`]
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
 pub fn corner_harris<T>(
     src: &Matrix<T>,
     block_size: i32,
@@ -581,6 +598,11 @@ pub fn corner_harris<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
+    reject_borders(
+        "corner_harris",
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     let tensor = structure_tensor(src, block_size, ksize, border_type, "corner_harris")?;
     // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/corner.cpp#L147-L153
     Ok(map_tensor(src.rows, src.cols, &tensor, |a, b, c| {
@@ -986,13 +1008,15 @@ where
 /// * `src`        — Single-channel `u8` or `f32` image.
 /// * `ksize`      — Aperture of the Sobel operator: odd, from 1 to 31. Scharr (`ksize <= 0`)
 ///   has no second-order kernel.
-/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent`, which OpenCV rejects,
-///   are accepted here: the image wraps around, or is surrounded by zeros.
+/// * `border_type`— Border extrapolation method. `Wrap` and `Transparent` are rejected.
 ///
 /// # Errors
 ///
 /// `InvalidInput`, where OpenCV raises an error: an image that is not `u8` or `f32`, has more
-/// than one channel or is empty, and a `ksize` that is even, below 1 or above 31.
+/// than one channel or is empty, a `ksize` that is even, below 1 or above 31, and
+/// [`BorderTypes::Wrap`] or [`BorderTypes::Transparent`]
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
 pub fn pre_corner_detect<T>(
     src: &Matrix<T>,
     ksize: i32,
@@ -1001,6 +1025,11 @@ pub fn pre_corner_detect<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + Copy + Send + Sync + 'static,
 {
+    reject_borders(
+        "pre_corner_detect",
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     let pixels = corner_pixels(src, "pre_corner_detect")?;
     if ksize <= 0 {
         return Err(PureCvError::InvalidInput(
