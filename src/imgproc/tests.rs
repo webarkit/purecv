@@ -36,6 +36,8 @@
 
 #[cfg(test)]
 mod imgproc_tests {
+    use crate::core::saturate::SaturatingOps;
+    use crate::core::simd::SimdElement;
     use crate::core::*;
     use crate::imgproc::*;
 
@@ -3083,6 +3085,124 @@ mod imgproc_tests {
         for (i, (a, e)) in dst.data.iter().zip(expected).enumerate() {
             assert!((a - e).abs() < 1e-4, "element {i}: {a} vs {e}");
         }
+    }
+
+    /// OpenCV 4.10.0's `erode`, `dilate` and `morphologyEx` raise for Wrap and Transparent,
+    /// unless `iterations` is 0 or the kernel is 1x1, where they copy the source
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_morphology_rejects_wrap_and_transparent() {
+        fn check<T>()
+        where
+            T: Default
+                + Clone
+                + Copy
+                + PartialOrd
+                + core::fmt::Debug
+                + Send
+                + Sync
+                + num_traits::Num
+                + num_traits::Bounded
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + SimdElement
+                + SaturatingOps
+                + 'static,
+        {
+            let data = (0..6).map(|i| T::from_usize(i * 17 + 5).unwrap()).collect();
+            let src = Matrix::<T>::from_vec(2, 3, 1, data);
+            let zeros = [T::zero(); 6];
+            let centre = types::Point::new(-1_i32, -1_i32);
+            let element = |shape, width, height| {
+                get_structuring_element(shape, types::Size::new(width, height), centre).unwrap()
+            };
+            let kernels = [
+                ("3x3", element(MorphShapes::Rect, 3, 3)),
+                ("1x3", element(MorphShapes::Rect, 1, 3)),
+                ("3x1", element(MorphShapes::Rect, 3, 1)),
+                ("cross", element(MorphShapes::Cross, 3, 3)),
+                ("empty", Matrix::<u8>::new(0, 0, 1)),
+                ("1x1", element(MorphShapes::Rect, 1, 1)),
+            ];
+            let ops = [
+                MorphTypes::Erode,
+                MorphTypes::Dilate,
+                MorphTypes::Open,
+                MorphTypes::Close,
+                MorphTypes::Gradient,
+                MorphTypes::TopHat,
+                MorphTypes::BlackHat,
+            ];
+            for (name, kernel) in &kernels {
+                for iterations in [0, 1, 2] {
+                    let unchanged = iterations == 0 || *name == "1x1";
+                    for border in [
+                        BorderTypes::Constant,
+                        BorderTypes::Replicate,
+                        BorderTypes::Reflect,
+                        BorderTypes::Wrap,
+                        BorderTypes::Reflect101,
+                        BorderTypes::Transparent,
+                        BorderTypes::Isolated,
+                    ] {
+                        let extra = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                        let case = format!(
+                            "{}, kernel {name}, iterations {iterations}, {border:?}",
+                            core::any::type_name::<T>()
+                        );
+                        // `expected` is the output when the call changes nothing.
+                        let verify = |res: Result<Matrix<T>>, expected: &[T], call: &str| match res
+                        {
+                            Ok(dst) => {
+                                assert!(unchanged || !extra, "{call}, {case} returned Ok");
+                                if unchanged {
+                                    assert_eq!(dst.data, expected, "{call}, {case}");
+                                }
+                            }
+                            Err(PureCvError::InvalidInput(msg)) => {
+                                assert!(extra && !unchanged, "{call}, {case}: {msg}");
+                                let name = msg.split(':').next().unwrap();
+                                if call == "erode" || call == "dilate" {
+                                    assert_eq!(name, call, "{case}: {msg}");
+                                } else {
+                                    assert!(
+                                        name == "erode" || name == "dilate",
+                                        "{call}, {case}: {msg}"
+                                    );
+                                }
+                            }
+                            Err(e) => panic!("{call}, {case}: {e}"),
+                        };
+                        verify(
+                            erode(&src, kernel, centre, iterations, border),
+                            &src.data,
+                            "erode",
+                        );
+                        verify(
+                            dilate(&src, kernel, centre, iterations, border),
+                            &src.data,
+                            "dilate",
+                        );
+                        for op in ops {
+                            let expected: &[T] = match op {
+                                MorphTypes::Gradient
+                                | MorphTypes::TopHat
+                                | MorphTypes::BlackHat => &zeros,
+                                _ => &src.data,
+                            };
+                            verify(
+                                morphology_ex(&src, op, kernel, centre, iterations, border),
+                                expected,
+                                &format!("morphology_ex {op:?}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        check::<u8>();
+        check::<f32>();
     }
 }
 
