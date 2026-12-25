@@ -39,6 +39,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 use crate::core::error::{PureCvError, Result};
 use crate::core::utils::border_interpolate;
 use crate::core::{BorderTypes, Matrix, SaturateCast};
+use crate::imgproc::filter::reject_borders;
 use num_traits::{AsPrimitive, FromPrimitive, NumAssign, NumCast, ToPrimitive};
 
 #[cfg(not(feature = "parallel"))]
@@ -190,6 +191,14 @@ fn sobel_axis_kernel(ksize: i32, order: i32, normalize: bool) -> Result<Vec<f64>
 /// `simd` feature enabled, the interior rows are processed via a SIMD kernel achieving
 /// ~4.5x speedup over scalar. Combined with `parallel`, reaches up to 22x total
 /// speedup on 1024x1024 images — the highest in the project.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>), and for
+/// orders or a `ksize` that have no kernel (see [`get_deriv_kernels`]).
 pub fn sobel<T>(
     src: &Matrix<T>,
     dx: i32,
@@ -211,6 +220,11 @@ where
         + Sync
         + 'static,
 {
+    reject_borders(
+        "sobel",
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
         sobel_with_buffer::<T, f64>(src, dx, dy, ksize, scale, delta, border_type)
     } else {
@@ -263,6 +277,14 @@ where
 ///
 /// Uses the same optimized `fast_deriv_3x3` path as [`sobel`] with `ksize=3`.
 /// With `parallel`, achieves ~12x speedup on 1024x1024 images.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>), and for
+/// orders other than `(1, 0)` and `(0, 1)`.
 pub fn scharr<T>(
     src: &Matrix<T>,
     dx: i32,
@@ -283,6 +305,11 @@ where
         + Sync
         + 'static,
 {
+    reject_borders(
+        "scharr",
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     sobel(src, dx, dy, -1, scale, delta, border_type)
 }
 
@@ -304,6 +331,14 @@ where
 /// bits of a float output can differ, and an integer output can differ by 1 when `delta` puts
 /// the sum next to a rounding tie (0.499). The other types, which OpenCV's `Laplacian`
 /// rejects, apply `scale` and `delta` to the sum.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>), and for
+/// a `ksize` that is not an odd number from 1 to 31.
 pub fn laplacian<T>(
     src: &Matrix<T>,
     ksize: i32,
@@ -323,6 +358,11 @@ where
         + Sync
         + 'static,
 {
+    reject_borders(
+        "laplacian",
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )?;
     let id = core::any::TypeId::of::<T>();
     let is_f64 = id == core::any::TypeId::of::<f64>();
     let is_f32 = id == core::any::TypeId::of::<f32>();

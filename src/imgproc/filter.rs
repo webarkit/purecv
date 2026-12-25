@@ -52,6 +52,26 @@ use crate::core::utils::ParIterFallback;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+/// Returns `InvalidInput` when `border_type` is one of `rejected`, the borders for which
+/// OpenCV 4.10.0 raises in the function `name`.
+///
+/// OpenCV raises for Wrap when `FilterEngine` is initialised
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>),
+/// and for Transparent in `borderInterpolate`
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+pub(crate) fn reject_borders(
+    name: &str,
+    border_type: BorderTypes,
+    rejected: &[BorderTypes],
+) -> Result<()> {
+    if rejected.contains(&border_type) {
+        return Err(PureCvError::InvalidInput(format!(
+            "{name}: border_type {border_type:?} is not supported, as in OpenCV"
+        )));
+    }
+    Ok(())
+}
+
 /// Blurs an image using the box filter.
 ///
 /// * `src` - Input image.

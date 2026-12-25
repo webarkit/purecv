@@ -2729,6 +2729,65 @@ mod imgproc_tests {
         assert_eq!((idx1, idx2), (0, 0)); // both clamp to the first tile
         assert_eq!((w1, w2), (0.5, 0.5)); // exact in f32
     }
+
+    /// OpenCV 4.10.0's derivative filters raise for Wrap and Transparent and accept the other
+    /// borders (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_derivatives_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn expect<T>(name: &str, border: BorderTypes, res: crate::core::error::Result<T>) {
+                let rejected = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                match res {
+                    Ok(_) => assert!(!rejected, "{name} {border:?} returned Ok"),
+                    Err(PureCvError::InvalidInput(msg)) => {
+                        assert!(rejected, "{name} {border:?}: {msg}");
+                        assert!(msg.starts_with(&format!("{name}:")), "{msg}");
+                    }
+                    Err(e) => panic!("{name} {border:?}: {e}"),
+                }
+            }
+            for border in [
+                BorderTypes::Constant,
+                BorderTypes::Replicate,
+                BorderTypes::Reflect,
+                BorderTypes::Wrap,
+                BorderTypes::Reflect101,
+                BorderTypes::Transparent,
+                BorderTypes::Isolated,
+            ] {
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    for ksize in [-1, 1, 3, 5, 31] {
+                        let res = sobel(src, dx, dy, ksize, 1.0, 0.0, border);
+                        expect("sobel", border, res);
+                    }
+                    expect("scharr", border, scharr(src, dx, dy, 1.0, 0.0, border));
+                }
+                for ksize in [1, 3, 5] {
+                    for scale in [1.0, 2.0] {
+                        let res = laplacian(src, ksize, scale, 0.0, border);
+                        expect("laplacian", border, res);
+                    }
+                }
+            }
+        }
+
+        let data: Vec<u8> = (0..12).map(|i| i * 17).collect();
+        check(&Matrix::from_vec(3, 4, 1, data.clone()));
+        let data = data.iter().map(|&v| f32::from(v)).collect();
+        check(&Matrix::<f32>::from_vec(3, 4, 1, data));
+    }
 }
 
 #[cfg(test)]
