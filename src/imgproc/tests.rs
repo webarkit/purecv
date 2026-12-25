@@ -2788,6 +2788,72 @@ mod imgproc_tests {
         let data = data.iter().map(|&v| f32::from(v)).collect();
         check(&Matrix::<f32>::from_vec(3, 4, 1, data));
     }
+
+    /// OpenCV 4.10.0's box filters raise for Wrap, and for Transparent unless the kernel is 1x1,
+    /// which returns the source (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_box_filters_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + PartialEq
+                + core::fmt::Debug
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync,
+        {
+            let anchor = Point2i::new(-1, -1);
+            for (width, height) in [(3, 3), (1, 3), (3, 1), (2, 1), (1, 1)] {
+                let ksize = Size2i::new(width, height);
+                let unit = (width, height) == (1, 1);
+                for border in [
+                    BorderTypes::Constant,
+                    BorderTypes::Replicate,
+                    BorderTypes::Reflect,
+                    BorderTypes::Wrap,
+                    BorderTypes::Reflect101,
+                    BorderTypes::Transparent,
+                    BorderTypes::Isolated,
+                ] {
+                    let rejected = border == BorderTypes::Wrap
+                        || (border == BorderTypes::Transparent && !unit);
+                    let results = [
+                        ("blur", blur(src, ksize, anchor, border)),
+                        ("box_filter", box_filter(src, ksize, anchor, true, border)),
+                        ("box_filter", box_filter(src, ksize, anchor, false, border)),
+                    ];
+                    for (name, res) in results {
+                        let case = format!("{name} {width}x{height} {border:?}");
+                        match res {
+                            Ok(dst) => {
+                                assert!(!rejected, "{case} returned Ok");
+                                if border == BorderTypes::Transparent {
+                                    assert_eq!(dst.data, src.data, "{case}");
+                                }
+                            }
+                            Err(PureCvError::InvalidInput(msg)) => {
+                                assert!(rejected, "{case}: {msg}");
+                                assert!(msg.starts_with(&format!("{name}:")), "{case}: {msg}");
+                            }
+                            Err(e) => panic!("{case}: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        for (rows, cols) in [(3, 4), (1, 1), (1, 4)] {
+            let data: Vec<u8> = (0..rows * cols).map(|i| (i * 17 + 5) as u8).collect();
+            let float = data.iter().map(|&v| f32::from(v) + 0.3).collect();
+            check(&Matrix::from_vec(rows, cols, 1, data));
+            check(&Matrix::<f32>::from_vec(rows, cols, 1, float));
+        }
+    }
 }
 
 #[cfg(test)]

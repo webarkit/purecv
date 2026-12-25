@@ -78,6 +78,19 @@ pub(crate) fn reject_borders(
 /// * `ksize` - Blurring kernel size.
 /// * `anchor` - Anchor point; default value Point(-1,-1) means that the anchor is at the kernel center.
 /// * `border_type` - Pixel extrapolation method.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`], and for [`BorderTypes::Transparent`] unless
+/// the kernel is 1x1, as OpenCV raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// A 1x1 kernel with `Transparent` returns the source: it needs no pixel outside the image, so
+/// OpenCV builds no border table
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L145-L149>),
+/// and `borderInterpolate` returns a position inside the image before it looks at the border
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L757-L759>).
 pub fn blur<T>(
     src: &Matrix<T>,
     ksize: Size2i,
@@ -87,6 +100,12 @@ pub fn blur<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
+    let rejected: &[BorderTypes] = if ksize == Size2i::new(1, 1) {
+        &[BorderTypes::Wrap]
+    } else {
+        &[BorderTypes::Wrap, BorderTypes::Transparent]
+    };
+    reject_borders("blur", border_type, rejected)?;
     box_filter(src, ksize, anchor, true, border_type)
 }
 
@@ -97,6 +116,19 @@ where
 /// * `anchor` - Anchor point.
 /// * `normalize` - Flag, specifying whether the kernel is normalized by its area or not.
 /// * `border_type` - Pixel extrapolation method.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`], and for [`BorderTypes::Transparent`] unless
+/// the kernel is 1x1, as OpenCV raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// A 1x1 kernel with `Transparent` returns the source: it needs no pixel outside the image, so
+/// OpenCV builds no border table
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L145-L149>),
+/// and `borderInterpolate` returns a position inside the image before it looks at the border
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L757-L759>).
 pub fn box_filter<T>(
     src: &Matrix<T>,
     ksize: Size2i,
@@ -107,6 +139,12 @@ pub fn box_filter<T>(
 where
     T: Default + Clone + ToPrimitive + FromPrimitive + NumCast + SaturateCast + Copy + Send + Sync,
 {
+    let rejected: &[BorderTypes] = if ksize == Size2i::new(1, 1) {
+        &[BorderTypes::Wrap]
+    } else {
+        &[BorderTypes::Wrap, BorderTypes::Transparent]
+    };
+    reject_borders("box_filter", border_type, rejected)?;
     let rows = src.rows;
     let cols = src.cols;
     let channels = src.channels;
