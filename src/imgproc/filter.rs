@@ -596,7 +596,7 @@ fn gaussian_blur_u8_fixed(
 ///   `Wrap` is still an error unless `T` is `u8` or `u16`;
 /// * for `u8` and `u16`, when the kernel height is or becomes 1, the width is 7 or more, and the
 ///   sigma is so small that the centre tap is exactly 1 in fixed point (7x1 with sigma 0.05),
-///   `Transparent` is accepted: OpenCV copies each row without reading a border
+///   `Transparent` returns the source: OpenCV copies each row without reading a border
 ///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1959-L1962>).
 ///   The taps have 8 fractional bits for `u8` and 16 for `u16`. With 3 or 5 taps OpenCV has no
 ///   such copy, and raises.
@@ -650,9 +650,10 @@ where
             let taps = gaussian_kernel_fixed(&get_gaussian_kernel(ksize.width, sigma1), bits);
             taps[taps.len() / 2] == 1 << bits
         };
-        if !copies_rows {
-            reject_borders("gaussian_blur", border_type, &[BorderTypes::Transparent])?;
+        if copies_rows {
+            return Ok(src.clone());
         }
+        reject_borders("gaussian_blur", border_type, &[BorderTypes::Transparent])?;
     }
     if !is_u8 && !is_u16 {
         reject_borders("gaussian_blur", border_type, &[BorderTypes::Wrap])?;

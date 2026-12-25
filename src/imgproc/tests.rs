@@ -3052,6 +3052,32 @@ mod imgproc_tests {
         }
     }
 
+    /// Where OpenCV 4.10.0 copies the rows, the output is the source on a high-contrast image
+    /// too, where the small outer weights of the float kernel would show
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `gaussian_blur_7x1_*_transparent_*`).
+    /// On the other side of each limit it raises (the `contrast` cases of the same script).
+    #[test]
+    fn test_gaussian_blur_transparent_copy_is_the_source() {
+        // Alternating columns, and a step at each edge.
+        let pattern = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1];
+        let ksize = Size2i::new(7, 1);
+        let border = BorderTypes::Transparent;
+
+        let data = pattern.iter().map(|&v| v * u8::MAX).collect();
+        let src = Matrix::<u8>::from_vec(2, 10, 1, data);
+        let dst = gaussian_blur(&src, ksize, 0.28, 0.0, border).unwrap();
+        assert_eq!(dst.data, src.data, "u8");
+        let res = gaussian_blur(&src, ksize, 0.29, 0.0, border);
+        assert!(matches!(res, Err(PureCvError::InvalidInput(_))), "u8");
+
+        let data = pattern.iter().map(|&v| u16::from(v) * u16::MAX).collect();
+        let src = Matrix::<u16>::from_vec(2, 10, 1, data);
+        let dst = gaussian_blur(&src, ksize, 0.204, 0.0, border).unwrap();
+        assert_eq!(dst.data, src.data, "u16");
+        let res = gaussian_blur(&src, ksize, 0.208, 0.0, border);
+        assert!(matches!(res, Err(PureCvError::InvalidInput(_))), "u16");
+    }
+
     /// Wrap with `u8` and `u16`: OpenCV 4.10.0's values
     /// (`scripts/opencv_ref/imgproc_border_types.py`, `gaussian_blur_3x3_sigma0_wrap_*`).
     /// The `u16` middle column is compared within 1: its value is exactly 162.5, which OpenCV

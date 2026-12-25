@@ -13,8 +13,9 @@ values reported are those of setUseOptimized(False). OpenCL is off.
 The report groups the cases by function, depth and border: one line when all of them agree,
 otherwise each result with its parameters and image shapes. "other_borders" says that the
 same cases are accepted with each of the five other borders. "dumps" holds the outputs of four
-accepted BORDER_WRAP cases that filter the image, for the Rust tests; with
-setUseOptimized(True) the f32 bilateralFilter values differ in the last digits.
+accepted BORDER_WRAP cases that filter the image and of two accepted BORDER_TRANSPARENT cases
+that copy it, for the Rust tests; with setUseOptimized(True) the f32 bilateralFilter values
+differ in the last digits.
 
 Run from the repository root:
     cpp_ref/.venv/Scripts/python scripts/opencv_ref/imgproc_border_types.py   # Windows
@@ -66,6 +67,8 @@ def square():
 IMAGES = {f"{r}x{c}": pattern(r, c) for r, c in ((16, 20), (1, 20), (16, 1), (1, 1), (2, 3))}
 IMAGES["square16x20"] = square()
 UNIFORM = {"uniform6x7": np.full((6, 7), 7)}
+# 0 and the largest value of the depth: alternating columns, and a step at each edge.
+CONTRAST = {"contrast2x10": np.array([[1, 0] * 5, [1, 0, 0, 0, 1, 1, 0, 0, 0, 1]])}
 
 
 def cases():
@@ -131,6 +134,10 @@ def cases():
     for (w, h), sigma, sigma_y in (((7, 1), 0.05, 3), ((7, 1), 3, 0.05), ((7, 0), 0.05, 3)):
         add("GaussianBlur", tuple(DTYPES), f"ksize={w}x{h} sigma={sigma} sigmaY={sigma_y}",
             lambda a, b, k=(w, h), s=sigma, t=sigma_y: cv2.GaussianBlur(a, k, s, sigmaY=t, borderType=b))
+    # Both sides of the two limits above, on an image where the other taps would show.
+    for sigma in (0.204, 0.208, 0.28, 0.29):
+        add("GaussianBlur", ("u8", "u16"), f"ksize=7x1 sigma={sigma} contrast",
+            lambda a, b, s=sigma: cv2.GaussianBlur(a, (7, 1), s, borderType=b), images=CONTRAST)
     for d in (1, 3, 5, 0):
         add("bilateralFilter", MAIN_DEPTHS, f"d={d}",
             lambda a, b, d=d: cv2.bilateralFilter(a, d, 50, 2, borderType=b), images={**IMAGES, **UNIFORM})
@@ -156,6 +163,8 @@ def cases():
 
 
 def source(image, depth):
+    if image in CONTRAST:
+        return (CONTRAST[image] * np.iinfo(DTYPES[depth]).max).astype(DTYPES[depth])
     return {**IMAGES, **UNIFORM}[image].astype(DTYPES[depth])
 
 
@@ -231,13 +240,19 @@ def other_borders():
 
 
 def dumps():
-    """Outputs of accepted cases that filter the image, on the 2x3 pattern."""
+    """Outputs of accepted cases: Wrap on the 2x3 pattern, Transparent on the contrast image."""
     out = {}
     for depth in ("u8", "u16"):
         src = source("2x3", depth)
         out[f"gaussian_blur_3x3_sigma0_wrap_{depth}"] = {
             "src": tolist(src),
             "dst": tolist(cv2.GaussianBlur(src, (3, 3), 0, borderType=cv2.BORDER_WRAP)),
+        }
+    for depth, sigma in (("u8", 0.28), ("u16", 0.204)):
+        src = source("contrast2x10", depth)
+        out[f"gaussian_blur_7x1_sigma{sigma}_transparent_{depth}"] = {
+            "src": tolist(src),
+            "dst": tolist(cv2.GaussianBlur(src, (7, 1), sigma, borderType=cv2.BORDER_TRANSPARENT)),
         }
     for depth in ("u8", "f32"):
         src = source("2x3", depth)
