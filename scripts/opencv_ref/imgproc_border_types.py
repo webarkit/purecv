@@ -121,11 +121,16 @@ def cases():
     gauss = [((w, h), s) for w, h in ((1, 1), (3, 3), (5, 5), (1, 3), (3, 1)) for s in (0, 2)]
     gauss += [((0, 0), 1)] + [(k, 0.05) for k in ((0, 0), (0, 1), (1, 0), (0, 3))]
     # One row of taps, from 7 taps on: with u8 and u16 and all the weight on the centre tap,
-    # GaussianBlur copies and reads no border.
+    # GaussianBlur copies and reads no border. The taps have 8 fractional bits for u8 and 16
+    # for u16: the largest such sigma is between 0.28 and 0.29, and between 0.204 and 0.208.
     gauss += [((5, 1), 0.05), ((7, 1), 0.05), ((9, 1), 0.2), ((7, 1), 0.28), ((7, 1), 2), ((1, 7), 0.05)]
+    gauss += [((7, 1), 0.204), ((7, 1), 0.208), ((7, 1), 0.29), ((7, 7), 0.05), ((7, 0), 0.05)]
     for (w, h), sigma in gauss:
         add("GaussianBlur", tuple(DTYPES), f"ksize={w}x{h} sigma={sigma}",
             lambda a, b, k=(w, h), s=sigma: cv2.GaussianBlur(a, k, s, borderType=b))
+    for (w, h), sigma, sigma_y in (((7, 1), 0.05, 3), ((7, 1), 3, 0.05), ((7, 0), 0.05, 3)):
+        add("GaussianBlur", tuple(DTYPES), f"ksize={w}x{h} sigma={sigma} sigmaY={sigma_y}",
+            lambda a, b, k=(w, h), s=sigma, t=sigma_y: cv2.GaussianBlur(a, k, s, sigmaY=t, borderType=b))
     for d in (1, 3, 5, 0):
         add("bilateralFilter", MAIN_DEPTHS, f"d={d}",
             lambda a, b, d=d: cv2.bilateralFilter(a, d, 50, 2, borderType=b), images={**IMAGES, **UNIFORM})

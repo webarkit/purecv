@@ -417,19 +417,20 @@ fn soft_exp(x: f64) -> f64 {
     buf * a0c * f64::from_bits(SOFT_EXP_TAB[(val0 & 63) as usize]) * poly
 }
 
-/// The `ufixedpoint16` taps (8 fractional bits) OpenCV uses for 8-bit Gaussian blur:
-/// `getGaussianKernelFixedPoint_ED`, an error-diffusion rounding of the bit-exact kernel whose
-/// taps sum to exactly 256. `kernel` must have an odd length.
-/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L200-L235>
-fn gaussian_kernel_fixed_u8(kernel: &[f64]) -> Vec<u32> {
-    const ONE: i64 = 1 << 8;
+/// The fixed-point taps OpenCV uses for the Gaussian blur of `u8` images (`ufixedpoint16`,
+/// `fraction_bits` 8) and `u16` images (`ufixedpoint32`, 16): `getGaussianKernelFixedPoint_ED`,
+/// an error-diffusion rounding of the bit-exact kernel whose taps sum to exactly
+/// `1 << fraction_bits`. `kernel` must have an odd length.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.dispatch.cpp#L223-L258>
+fn gaussian_kernel_fixed(kernel: &[f64], fraction_bits: u32) -> Vec<u32> {
+    let one = 1_i64 << fraction_bits;
     let n = kernel.len();
     let half = n / 2;
     let mut fixed = vec![0_i64; n];
     let mut err = 0.0_f64;
     let mut sum = 0_i64;
     for i in 0..half {
-        let adj = kernel[i] * ONE as f64 + err;
+        let adj = kernel[i] * one as f64 + err;
         // cvRound(softdouble): round half to even.
         let v = round_half_even(adj) as i64;
         err = adj - v as f64;
@@ -437,9 +438,9 @@ fn gaussian_kernel_fixed_u8(kernel: &[f64]) -> Vec<u32> {
         fixed[n - 1 - i] = v;
         sum += v;
     }
-    fixed[half] = ONE - 2 * sum;
-    // The raw value is stored in a uint16_t; for valid kernels every tap is in 0..=256.
-    fixed.into_iter().map(|v| v as u16 as u32).collect()
+    fixed[half] = one - 2 * sum;
+    // For valid kernels every tap is in 0..=one.
+    fixed.into_iter().map(|v| v as u32).collect()
 }
 
 /// `createGaussianKernels`: sigma2 = sigma1 when `sigma2 <= 0`; a non-positive size is
@@ -557,8 +558,9 @@ fn gaussian_blur_u8_fixed(
 ///   `Transparent`.
 ///
 /// As in OpenCV 4.10.0, `u8` images take the bit-exact fixed-point path (8-bit kernel taps,
-/// rounded result), other types a separable floating-point convolution. With a border other
-/// than `Constant`, a 1-pixel dimension shrinks its kernel to 1, and a 1x1 kernel copies.
+/// rounded result), other types a separable floating-point convolution. OpenCV has a fixed-point
+/// path for `u16` too, so a `u16` result can differ from OpenCV's by a few units. With a border
+/// other than `Constant`, a 1-pixel dimension shrinks its kernel to 1, and a 1x1 kernel copies.
 ///
 /// # Errors
 /// Returns [`PureCvError::InvalidInput`] when a kernel size is even, or non-positive with a
@@ -577,7 +579,7 @@ fn gaussian_blur_u8_fixed(
 /// * for [`BorderTypes::Transparent`]
 ///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
 ///
-/// A 1x1 kernel is the exception:
+/// The exceptions are a 1x1 kernel and, for `Transparent`, a row that OpenCV copies:
 ///
 /// * when `ksize` is 1x1, or becomes 1x1 through a 1-pixel dimension, both borders return the
 ///   source, which OpenCV copies before it filters
@@ -591,13 +593,13 @@ fn gaussian_blur_u8_fixed(
 ///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.simd.hpp#L145-L149>)
 ///   and asks `borderInterpolate` only for positions inside the image
 ///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L757-L759>).
-///   `Wrap` is still an error unless `T` is `u8` or `u16`.
-///
-/// One case is stricter than OpenCV. For `u8` and `u16`, with a kernel height that is or becomes
-/// 1, a width of 7 or more and a sigma so small that the centre tap has the whole weight (7x1
-/// with sigma 0.05), OpenCV copies each row and accepts `Transparent`
-/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1959-L1962>);
-/// this function returns the error.
+///   `Wrap` is still an error unless `T` is `u8` or `u16`;
+/// * for `u8` and `u16`, when the kernel height is or becomes 1, the width is 7 or more, and the
+///   sigma is so small that the centre tap is exactly 1 in fixed point (7x1 with sigma 0.05),
+///   `Transparent` is accepted: OpenCV copies each row without reading a border
+///   (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1959-L1962>).
+///   The taps have 8 fractional bits for `u8` and 16 for `u16`. With 3 or 5 taps OpenCV has no
+///   such copy, and raises.
 pub fn gaussian_blur<T>(
     src: &Matrix<T>,
     ksize: Size2i,
@@ -639,10 +641,20 @@ where
     }
 
     let (ksize, sigma1, sigma2) = gaussian_kernel_sizes(ksize, sigma1, sigma2, is_u8)?;
-    if ksize != Size2i::new(1, 1) {
-        reject_borders("gaussian_blur", border_type, &[BorderTypes::Transparent])?;
+    let is_u16 = TypeId::of::<T>() == TypeId::of::<u16>();
+    if border_type == BorderTypes::Transparent && ksize != Size2i::new(1, 1) {
+        // OpenCV copies the rows (`hlineSmooth1N1`) when the centre one of 7 or more taps is 1:
+        // https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/smooth.simd.hpp#L1959-L1962
+        let copies_rows = (is_u8 || is_u16) && ksize.height == 1 && ksize.width >= 7 && {
+            let bits = if is_u8 { 8 } else { 16 };
+            let taps = gaussian_kernel_fixed(&get_gaussian_kernel(ksize.width, sigma1), bits);
+            taps[taps.len() / 2] == 1 << bits
+        };
+        if !copies_rows {
+            reject_borders("gaussian_blur", border_type, &[BorderTypes::Transparent])?;
+        }
     }
-    if !is_u8 && TypeId::of::<T>() != TypeId::of::<u16>() {
+    if !is_u8 && !is_u16 {
         reject_borders("gaussian_blur", border_type, &[BorderTypes::Wrap])?;
     }
     let kx = get_gaussian_kernel(ksize.width, sigma1);
@@ -653,8 +665,8 @@ where
     };
 
     if is_u8 {
-        let fkx = gaussian_kernel_fixed_u8(&kx);
-        let fky = gaussian_kernel_fixed_u8(&ky);
+        let fkx = gaussian_kernel_fixed(&kx, 8);
+        let fky = gaussian_kernel_fixed(&ky, 8);
         let data: Vec<u8> = src.data.iter().map(|v| v.to_u8().unwrap_or(0)).collect();
         let out = gaussian_blur_u8_fixed(&data, rows, cols, channels, &fkx, &fky, border_type);
         let data = out

@@ -2938,8 +2938,6 @@ mod imgproc_tests {
                 ((2, 3), (3, 1), 0.0, Unit::No),
                 ((2, 3), (0, 0), 1.0, Unit::No),
                 ((2, 3), (5, 1), 0.05, Unit::No),
-                // OpenCV accepts Transparent here for u8 and u16; purecv rejects it on purpose.
-                ((2, 3), (7, 1), 0.05, Unit::No),
                 ((1, 4), (3, 3), 0.0, Unit::No),
                 ((2, 3), (1, 1), 0.0, Unit::Early),
                 ((4, 1), (3, 1), 0.0, Unit::Early),
@@ -2993,6 +2991,65 @@ mod imgproc_tests {
         check::<i16>(false);
         check::<f32>(false);
         check::<f64>(false);
+    }
+
+    /// Transparent with a kernel one row high: from 7 taps on, OpenCV 4.10.0 copies the rows of
+    /// `u8` and `u16` images when the centre tap is exactly 1 in fixed point (8 fractional bits
+    /// for `u8`, 16 for `u16`), and raises otherwise
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_gaussian_blur_transparent_when_opencv_copies_the_rows() {
+        // (rows, cols), (kernel width, kernel height), sigmas, accepted for u8, for u16
+        let cases = [
+            ((2, 3), (7, 1), (0.05, 0.0), true, true),
+            ((2, 3), (9, 1), (0.2, 0.0), true, true),
+            ((2, 3), (7, 1), (0.204, 0.0), true, true),
+            ((2, 3), (7, 1), (0.208, 0.0), true, false),
+            ((2, 3), (7, 1), (0.28, 0.0), true, false),
+            ((2, 3), (7, 1), (0.29, 0.0), false, false),
+            ((2, 3), (7, 1), (2.0, 0.0), false, false),
+            ((2, 3), (5, 1), (0.05, 0.0), false, false),
+            ((2, 3), (1, 7), (0.05, 0.0), false, false),
+            ((2, 3), (7, 7), (0.05, 0.0), false, false),
+            // The height becomes 1: from the sigma, and from the single row.
+            ((2, 3), (7, 0), (0.05, 0.0), true, true),
+            ((1, 4), (7, 7), (0.05, 0.0), true, true),
+            // Only the horizontal sigma counts, unless the other one gives the height.
+            ((2, 3), (7, 1), (0.05, 3.0), true, true),
+            ((2, 3), (7, 1), (3.0, 0.05), false, false),
+            ((2, 3), (7, 0), (0.05, 3.0), false, false),
+        ];
+        for ((rows, cols), (width, height), (sigma1, sigma2), u8_ok, u16_ok) in cases {
+            let ksize = Size2i::new(width, height);
+            let border = BorderTypes::Transparent;
+            let data: Vec<u8> = (0..rows * cols).map(|i| (i * 17 + 5) as u8).collect();
+            let case = format!("{rows}x{cols}, kernel {width}x{height}, sigmas {sigma1}, {sigma2}");
+
+            let src = Matrix::<u8>::from_vec(rows, cols, 1, data.clone());
+            match gaussian_blur(&src, ksize, sigma1, sigma2, border) {
+                Ok(dst) => assert!(u8_ok && dst.data == src.data, "u8 {case}: {:?}", dst.data),
+                Err(e) => assert!(
+                    !u8_ok && matches!(e, PureCvError::InvalidInput(_)),
+                    "u8 {case}: {e}"
+                ),
+            }
+            let wide = data.iter().map(|&v| u16::from(v)).collect();
+            let src = Matrix::<u16>::from_vec(rows, cols, 1, wide);
+            match gaussian_blur(&src, ksize, sigma1, sigma2, border) {
+                Ok(dst) => assert!(u16_ok && dst.data == src.data, "u16 {case}: {:?}", dst.data),
+                Err(e) => assert!(
+                    !u16_ok && matches!(e, PureCvError::InvalidInput(_)),
+                    "u16 {case}: {e}"
+                ),
+            }
+            let float = data.iter().map(|&v| f32::from(v)).collect();
+            let src = Matrix::<f32>::from_vec(rows, cols, 1, float);
+            let res = gaussian_blur(&src, ksize, sigma1, sigma2, border);
+            assert!(
+                matches!(res, Err(PureCvError::InvalidInput(_))),
+                "f32 {case}"
+            );
+        }
     }
 
     /// Wrap with `u8` and `u16`: OpenCV 4.10.0's values
