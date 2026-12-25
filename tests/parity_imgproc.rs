@@ -2003,6 +2003,705 @@ fn resize_depths_match_opencv() {
     }
 }
 
+/// The bits of an element for [`bits_checksum`], and its value as an `f64` (exact for every
+/// depth of OpenCV).
+trait Element: Copy {
+    fn bits(self) -> u32;
+    fn value(self) -> f64;
+}
+
+macro_rules! int_element {
+    ($($t:ty => $unsigned:ty),*) => {$(
+        impl Element for $t {
+            fn bits(self) -> u32 {
+                u32::from(self as $unsigned)
+            }
+            fn value(self) -> f64 {
+                f64::from(self)
+            }
+        }
+    )*};
+}
+
+int_element!(u8 => u8, i8 => u8, u16 => u16, i16 => u16, i32 => u32);
+
+impl Element for f32 {
+    fn bits(self) -> u32 {
+        self.to_bits()
+    }
+    fn value(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl Element for f64 {
+    fn bits(self) -> u32 {
+        (self.to_bits() ^ (self.to_bits() >> 32)) as u32
+    }
+    fn value(self) -> f64 {
+        self
+    }
+}
+
+/// `sum((i + 1) * bits_i) mod 2^32` over the element bits, `bits_checksum` of `imgproc_geom.py`:
+/// integers as their unsigned value, `f32` as its bits, `f64` as the xor of its two halves.
+fn bits_checksum<T: Element>(data: &[T]) -> u32 {
+    data.iter().enumerate().fold(0u32, |acc, (i, &v)| {
+        acc.wrapping_add((i as u32 + 1).wrapping_mul(v.bits()))
+    })
+}
+
+/// What `resize_sums` of `imgproc_geom.py` records for one output.
+#[derive(Debug, PartialEq)]
+struct ResizeDigest {
+    /// (cols, rows)
+    size: (usize, usize),
+    sum: u32,
+    /// The first, the middle (index `len / 2`) and the last value.
+    values: [f64; 3],
+}
+
+/// The large cases of `imgproc_geom.py` (`RESIZE_CASES`, `AREA_CASES`, `CUBIC_CASES`,
+/// `LANCZOS4_CASES`): source (cols, rows), dsize, (fx, fy).
+type ResizeCase = ((usize, usize), (usize, usize), (f64, f64));
+
+#[rustfmt::skip]
+fn resize_case(name: &str) -> ResizeCase {
+    match name {
+        "72x60_to_37x29" => ((72, 60), (37, 29), (0.0, 0.0)),
+        "72x60_to_101x83" => ((72, 60), (101, 83), (0.0, 0.0)),
+        "73x61_to_37x29" => ((73, 61), (37, 29), (0.0, 0.0)),
+        "73x61_to_101x83" => ((73, 61), (101, 83), (0.0, 0.0)),
+        "72x60_fx0.61_fy0.37" => ((72, 60), (0, 0), (0.61, 0.37)),
+        "73x61_fx1.37_fy1.73" => ((73, 61), (0, 0), (1.37, 1.73)),
+        // AREA_CASES
+        "72x60_to_24x30" => ((72, 60), (24, 30), (0.0, 0.0)),
+        "72x60_to_72x20" => ((72, 60), (72, 20), (0.0, 0.0)),
+        "72x60_to_24x12" => ((72, 60), (24, 12), (0.0, 0.0)),
+        "72x60_to_36x6" => ((72, 60), (36, 6), (0.0, 0.0)),
+        "73x61_fx1/3_fy1/3" => ((73, 61), (0, 0), (1.0 / 3.0, 1.0 / 3.0)),
+        "71x62_fx1/3_fy1/3" => ((71, 62), (0, 0), (1.0 / 3.0, 1.0 / 3.0)),
+        "72x60_to_36x30" => ((72, 60), (36, 30), (0.0, 0.0)),
+        "71x63_fx0.5_fy0.5" => ((71, 63), (0, 0), (0.5, 0.5)),
+        "72x60_fx1/1.0005_fy1/2.9995" => ((72, 60), (0, 0), (1.0 / 1.0005, 1.0 / 2.9995)),
+        "72x60_to_90x41" => ((72, 60), (90, 41), (0.0, 0.0)),
+        "72x60_to_40x83" => ((72, 60), (40, 83), (0.0, 0.0)),
+        "72x60_to_90x52" => ((72, 60), (90, 52), (0.0, 0.0)),
+        // CUBIC_CASES
+        "130x40_to_65x20" => ((130, 40), (65, 20), (0.0, 0.0)),
+        // LANCZOS4_CASES
+        "7x5_to_31x23" => ((7, 5), (31, 23), (0.0, 0.0)),
+        _ => panic!("no resize case {name}"),
+    }
+}
+
+/// Resizes `pattern_u8` converted to `depth` as `DEPTHS` of `imgproc_geom.py` does.
+fn resize_digest(
+    ((cols, rows), (dw, dh), (fx, fy)): ResizeCase,
+    depth: &str,
+    channels: usize,
+    mode: InterpolationFlags,
+) -> Result<ResizeDigest, PureCvError> {
+    let p = pattern_u8(rows, cols, channels);
+    let dsize = Size::new(dw, dh);
+    macro_rules! digest {
+        ($src:expr) => {{
+            let dst = resize_with(&$src, dsize, fx, fy, mode)?;
+            assert_eq!(dst.data.len(), dst.rows * dst.cols * channels);
+            let len = dst.data.len();
+            Ok(ResizeDigest {
+                size: (dst.cols, dst.rows),
+                sum: bits_checksum(&dst.data),
+                values: [0, len / 2, len - 1].map(|i| dst.data[i].value()),
+            })
+        }};
+    }
+    match depth {
+        "u8" => digest!(p),
+        "i8" => digest!(map_u8(&p, |v| (v as i16 - 128) as i8)),
+        "u16" => digest!(map_u8(&p, |v| v as u16 * 257)),
+        "i16" => digest!(map_u8(&p, |v| (v as i32 * 257 - 32768) as i16)),
+        "i32" => digest!(map_u8(&p, |v| (v as i32 - 128) * 1_000_003)),
+        "f32" => digest!(map_u8(&p, |v| v as f32 / 7.0f32)),
+        "f64" => digest!(map_u8(&p, |v| v as f64 / 7.0)),
+        _ => panic!("no depth {depth}"),
+    }
+}
+
+/// Compares every row of a `resize_sums` table, for 1 to `N` channels.
+fn assert_resize_sums<const N: usize>(
+    mode: InterpolationFlags,
+    rows: &[ocv_resize_modes::Sums<N>],
+) {
+    for &(case, depth, size, sums, values_c3) in rows {
+        for (sum, channels) in sums.into_iter().zip(1..) {
+            let ctx = format!("{mode:?} {case} {depth} {channels} channels");
+            let got = resize_digest(resize_case(case), depth, channels, mode).expect(&ctx);
+            assert_eq!((got.size, got.sum), (size, sum), "{ctx}");
+            if channels == 3 {
+                assert_eq!(got.values, values_c3, "{ctx}");
+            }
+        }
+    }
+}
+
+/// INTER_NEAREST_EXACT is `resizeNN_bitexact`: small images value by value, two of them 67
+/// columns wide, one enlarged and one shrunk.
+#[test]
+fn resize_with_nearest_exact_matches_opencv() {
+    use ocv_resize_modes::*;
+    let nnx = InterpolationFlags::NearestExact;
+    let img8 = pattern_u8(8, 8, 1);
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_nearest_exact
+    let dst = resize_with(&img8, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_NEAREST_EXACT);
+    // imgproc_geom.py: resize_nearest_exact.u8_2x3_to_67x3, u8_101x4_to_67x3, u8_1x1_to_5x3,
+    // u8c3_5x4_to_7x3 (cols x rows)
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    type Case<'a> = (&'a str, Matrix<u8>, (usize, usize), &'a [u8]);
+    let cases: [Case; 4] = [
+        ("2x3", pattern_u8(3, 2, 1), (67, 3), &NNX_U8_2X3_TO_67X3),
+        (
+            "101x4",
+            pattern_u8(4, 101, 1),
+            (67, 3),
+            &NNX_U8_101X4_TO_67X3,
+        ),
+        ("1x1", one, (5, 3), &NNX_U8_1X1_TO_5X3),
+        ("5x4 c3", pattern_u8(4, 5, 3), (7, 3), &NNX_U8C3_5X4_TO_7X3),
+    ];
+    for (what, src, (w, h), expected) in cases {
+        let dst = resize_with(&src, Size::new(w, h), 0.0, 0.0, nnx).unwrap();
+        assert_eq!((dst.cols, dst.rows, dst.channels), (w, h, src.channels));
+        assert_eq!(dst.data, expected, "{what}");
+    }
+    // imgproc_geom.py: resize_nearest_exact.i8_8x8_to_5x5, i32_8x8_to_5x5: the two depths the
+    // interpolating modes do not have
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    let dst = resize_with(&i8src, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, NNX_I8_8X8_TO_5X5);
+    let i32src = map_u8(&img8, |v| (v as i32 - 128) * 1_000_003);
+    let dst = resize_with(&i32src, Size::new(5, 5), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, NNX_I32_8X8_TO_5X5);
+}
+
+/// INTER_NEAREST_EXACT on every depth and 1 to 5 channels, even and odd source sides, shrunk and
+/// enlarged, with a dsize and with scale factors.
+#[test]
+fn resize_nearest_exact_depths_and_channels_match_opencv() {
+    // imgproc_geom.py: resize_nearest_exact.sums
+    assert_resize_sums(InterpolationFlags::NearestExact, ocv_resize_modes::NNX_SUMS);
+}
+
+/// The scale factors only give INTER_NEAREST_EXACT its size, a size that does not change is a copy,
+/// and `u32`, `i64` and `u64` have no OpenCV depth (`nearest_exact_cases` of `imgproc_geom.py`
+/// asserts the first two on cv2).
+#[test]
+fn resize_nearest_exact_size_copy_and_rejected_depths() {
+    let nnx = InterpolationFlags::NearestExact;
+    let zero = Size::new(0, 0);
+    let src = pattern_u8(61, 73, 1);
+    let by_factor = resize_with(&src, zero, 1.37, 1.73, nnx).unwrap();
+    let by_size = resize_with(&src, Size::new(100, 106), 0.0, 0.0, nnx).unwrap();
+    assert_eq!((by_factor.cols, by_factor.rows), (100, 106));
+    assert_eq!(by_factor.data, by_size.data);
+
+    let img8 = pattern_u8(8, 8, 1);
+    let same = resize_with(&img8, Size::new(8, 8), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(same.data, img8.data);
+
+    let invalid = |r: Option<PureCvError>| matches!(r, Some(PureCvError::InvalidInput(_)));
+    let s5 = Size::new(5, 5);
+    assert!(invalid(
+        resize_with(&map_u8(&img8, u32::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(
+        resize_with(&map_u8(&img8, i64::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(
+        resize_with(&map_u8(&img8, u64::from), s5, 0.0, 0.0, nnx).err()
+    ));
+    assert!(invalid(resize_with(&img8, zero, 0.0, 0.5, nnx).err()));
+    let empty = Matrix::<u8>::new(0, 0, 1);
+    assert!(invalid(resize_with(&empty, s5, 0.0, 0.0, nnx).err()));
+}
+
+/// A purecv property, not OpenCV values: the index of INTER_NEAREST_EXACT is computed in `i64` and
+/// clamped to the source. OpenCV computes it in `int` and only clamps the upper side, which is
+/// undefined behaviour in both cases below (`nearest_exact_undefined` of `imgproc_geom.py`).
+#[test]
+fn resize_nearest_exact_index_is_64_bit_and_clamped() {
+    let nnx = InterpolationFlags::NearestExact;
+    // One column into 43691: OpenCV's index of column 0 is -1.
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    for (w, h) in [(43691, 1), (1, 43691)] {
+        let dst = resize_with(&one, Size::new(w, h), 0.0, 0.0, nnx).unwrap();
+        assert_eq!(dst.data, vec![77u8; 43691], "{w}x{h}");
+    }
+    // A side of 32768: `32768 << 16` does not fit an `int`. Every element holds its index.
+    let n = 32768i64;
+    let d = 1000i64;
+    let f = ((n << 16) + d / 2) / d;
+    let expected: Vec<i32> = (0..d).map(|x| ((f * x + f / 2) >> 16) as i32).collect();
+    let row = Matrix::from_vec(1, 32768, 1, (0..32768).collect::<Vec<i32>>());
+    let dst = resize_with(&row, Size::new(1000, 1), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, expected);
+    let col = Matrix::from_vec(32768, 1, 1, row.data);
+    let dst = resize_with(&col, Size::new(1, 1000), 0.0, 0.0, nnx).unwrap();
+    assert_eq!(dst.data, expected);
+}
+
+/// INTER_AREA on small images, value by value: its three paths (integer scales, tables, linear
+/// kernels), each with 67 columns once.
+#[test]
+fn resize_with_area_matches_opencv() {
+    use ocv_resize_modes::*;
+    let resize_area = |src: &Matrix<u8>, w, h| {
+        resize_with(src, Size::new(w, h), 0.0, 0.0, InterpolationFlags::Area).unwrap()
+    };
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_area
+    let dst = resize_area(&pattern_u8(8, 8, 1), 5, 5);
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_AREA);
+    // imgproc_geom.py: resize_area.u8_2x3_to_67x3, u8_101x4_to_67x3, u8_1x1_to_5x3, u8_2x3_to_7x8,
+    // u8c3_7x5_to_4x3 (cols x rows)
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    let dst = resize_area(&pattern_u8(3, 2, 1), 67, 3);
+    assert_eq!(dst.data, AREA_U8_2X3_TO_67X3);
+    let dst = resize_area(&pattern_u8(4, 101, 1), 67, 3);
+    assert_eq!(dst.data, AREA_U8_101X4_TO_67X3);
+    assert_eq!(resize_area(&one, 5, 3).data, AREA_U8_1X1_TO_5X3);
+    let dst = resize_area(&pattern_u8(3, 2, 1), 7, 8);
+    assert_eq!(dst.data, AREA_U8_2X3_TO_7X8);
+    // imgproc_geom.py: resize_area.u8_2x1_to_98x1: a weight that rounds to 1.0 counts as 0
+    let dst = resize_area(&Matrix::from_vec(1, 2, 1, vec![0u8, 200]), 98, 1);
+    assert_eq!(dst.data, AREA_U8_2X1_TO_98X1);
+    let dst = resize_area(&pattern_u8(5, 7, 3), 4, 3);
+    assert_eq!((dst.cols, dst.rows, dst.channels), (4, 3, 3));
+    assert_eq!(dst.data, AREA_U8C3_7X5_TO_4X3);
+    // imgproc_geom.py: resize_area.f32_101x3_to_67x2, f32_201x4_to_67x2 (scale 3 x 2)
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for (cols, rows, expected) in [
+        (101, 3, &AREA_F32_101X3_TO_67X2),
+        (201, 4, &AREA_F32_201X4_TO_67X2),
+    ] {
+        let src = map_u8(&pattern_u8(rows, cols, 1), |v| v as f32 / 7.0f32);
+        let size = Size::new(67, 2);
+        let dst = resize_with(&src, size, 0.0, 0.0, InterpolationFlags::Area).unwrap();
+        assert_eq!(bits(&dst.data), bits(expected), "{cols}x{rows}");
+    }
+}
+
+/// The means of INTER_AREA round half to even, and the `f32` sum of a `u16` window past 2^24 adds
+/// the pixels in OpenCV's groups of 4.
+#[test]
+fn resize_area_ties_and_large_windows_match_opencv() {
+    use ocv_resize_modes::*;
+    let area = InterpolationFlags::Area;
+    // One pixel of each 4 x 1 window is not 0.
+    let mut ties8 = vec![0u8; 16];
+    for (i, v) in [2, 6, 10, 254].into_iter().enumerate() {
+        ties8[4 * i] = v;
+    }
+    let mut ties16 = vec![0i16; 32];
+    let sums = [2, 6, 10, 1018, -2, -6, -10, -1018];
+    for (i, v) in sums.into_iter().enumerate() {
+        ties16[4 * i] = v;
+    }
+    // imgproc_geom.py: resize_area.u8_ties_4x1, i16_ties_4x1
+    let src = Matrix::from_vec(1, 16, 1, ties8);
+    let dst = resize_with(&src, Size::new(4, 1), 0.0, 0.0, area).unwrap();
+    assert_eq!(dst.data, AREA_U8_TIES_4X1);
+    let src = Matrix::from_vec(1, 32, 1, ties16);
+    let dst = resize_with(&src, Size::new(8, 1), 0.0, 0.0, area).unwrap();
+    assert_eq!(dst.data, AREA_I16_TIES_4X1);
+    // imgproc_geom.py: resize_area.u16_192x128_to_3x2
+    let src = map_u8(&pattern_u8(128, 192, 1), |v| 65535 - v as u16 % 7);
+    let dst = resize_with(&src, Size::new(3, 2), 0.0, 0.0, area).unwrap();
+    assert_eq!(dst.data, AREA_U16_192X128_TO_3X2);
+}
+
+/// INTER_AREA on every depth it has, on its three paths, with 1 to 5 channels where OpenCV takes
+/// them.
+#[test]
+fn resize_area_depths_and_channels_match_opencv() {
+    let area = InterpolationFlags::Area;
+    // imgproc_geom.py: resize_area.sums_integer, sums_tables, sums_linear
+    assert_resize_sums(area, ocv_resize_modes::AREA_SUMS_INTEGER);
+    assert_resize_sums(area, ocv_resize_modes::AREA_SUMS_TABLES);
+    assert_resize_sums(area, ocv_resize_modes::AREA_SUMS_LINEAR);
+}
+
+/// Where the sums of INTER_AREA start: a source of -0.0 gives +0.0 when it shrinks and -0.0 when it
+/// grows.
+#[test]
+fn resize_area_negative_zero_matches_opencv() {
+    let src = Matrix::from_vec(9, 9, 1, vec![-0.0f32; 81]);
+    // imgproc_geom.py: resize_area.f32_9x9_negative_zero_signbit
+    for (side, negative) in [(3, false), (5, false), (10, true)] {
+        let size = Size::new(side, side);
+        let dst = resize_with(&src, size, 0.0, 0.0, InterpolationFlags::Area).unwrap();
+        assert!(
+            dst.data
+                .iter()
+                .all(|v| *v == 0.0 && v.is_sign_negative() == negative),
+            "{side}"
+        );
+    }
+}
+
+/// Purecv properties, not OpenCV values: the two cases where the sign of a zero mean differs from
+/// OpenCV's (see `resize_with`).
+#[test]
+fn resize_area_negative_zero_deviations() {
+    // A whole 2 x 2 block of -0.0, for `Linear` too.
+    let half = Size::new(9, 3);
+    for mode in [InterpolationFlags::Area, InterpolationFlags::Linear] {
+        for channels in 1..=5 {
+            let src = Matrix::from_vec(6, 18, channels, vec![-0.0f32; 108 * channels]);
+            let dst = resize_with(&src, half, 0.0, 0.0, mode).unwrap();
+            assert!(dst.data.iter().all(|v| v.to_bits() == (-0.0f32).to_bits()));
+            let src = Matrix::from_vec(6, 18, channels, vec![-0.0f64; 108 * channels]);
+            let dst = resize_with(&src, half, 0.0, 0.0, mode).unwrap();
+            assert!(dst.data.iter().all(|v| v.to_bits() == (-0.0f64).to_bits()));
+        }
+    }
+    // The smallest negative f32 times weights of at most 0.4: every product is -0.0.
+    let src = Matrix::from_vec(5, 5, 1, vec![-f32::from_bits(1); 25]);
+    let size = Size::new(5, 2);
+    let dst = resize_with(&src, size, 0.0, 0.0, InterpolationFlags::Area).unwrap();
+    assert_eq!(dst.data.len(), 10);
+    assert!(dst.data.iter().all(|v| v.to_bits() == (-0.0f32).to_bits()));
+}
+
+/// INTER_AREA with a size that does not change is a copy for every depth; otherwise it takes the
+/// depths of INTER_LINEAR, and at most 4 channels when the scales are not integers (`area_cases` of
+/// `imgproc_geom.py` asserts the copy on cv2).
+#[test]
+fn resize_area_copy_and_rejections_match_opencv() {
+    let area = InterpolationFlags::Area;
+    let img8 = pattern_u8(8, 8, 1);
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    let i32src = map_u8(&img8, |v| (v as i32 - 128) * 1_000_003);
+    let s8 = Size::new(8, 8);
+    let same = resize_with(&img8, s8, 0.0, 0.0, area).unwrap();
+    assert_eq!(same.data, img8.data);
+    let same = resize_with(&i8src, s8, 0.0, 0.0, area).unwrap();
+    assert_eq!(same.data, i8src.data);
+    let same = resize_with(&i32src, s8, 0.0, 0.0, area).unwrap();
+    assert_eq!(same.data, i32src.data);
+
+    let invalid = |r: Option<PureCvError>| matches!(r, Some(PureCvError::InvalidInput(_)));
+    // imgproc_geom.py: resize_area.i8_8x8_to_4x4, i8_8x8_to_5x5, i8_8x8_to_11x11 and the same for
+    // i32 ("cv2.error: -215 func != 0")
+    for side in [4, 5, 11] {
+        let size = Size::new(side, side);
+        assert!(invalid(resize_with(&i8src, size, 0.0, 0.0, area).err()));
+        assert!(invalid(resize_with(&i32src, size, 0.0, 0.0, area).err()));
+        // No OpenCV depth.
+        let u32src = map_u8(&img8, u32::from);
+        assert!(invalid(resize_with(&u32src, size, 0.0, 0.0, area).err()));
+    }
+    // imgproc_geom.py: resize_area.u8c5_8x8_to_5x5 ("cv2.error: -215 func != 0 && cn <= 4")
+    let c5 = pattern_u8(8, 8, 5);
+    let size = Size::new(5, 5);
+    assert!(invalid(resize_with(&c5, size, 0.0, 0.0, area).err()));
+}
+
+/// A purecv property, not OpenCV values: the sum of a `u8` window is `i64`. OpenCV's is `int`, which
+/// overflows here (`area_undefined` of `imgproc_geom.py`).
+#[test]
+fn resize_area_u8_window_past_i32_does_not_overflow() {
+    let src = Matrix::from_vec(2903, 2903, 1, vec![255u8; 2903 * 2903]);
+    let area = InterpolationFlags::Area;
+    let dst = resize_with(&src, Size::new(1, 1), 0.0, 0.0, area).unwrap();
+    assert_eq!(dst.data, [255]);
+}
+
+/// INTER_CUBIC on small images, value by value.
+#[test]
+fn resize_with_cubic_matches_opencv() {
+    use ocv_resize_modes::*;
+    let resize_cubic = |src: &Matrix<u8>, w, h| {
+        resize_with(src, Size::new(w, h), 0.0, 0.0, InterpolationFlags::Cubic).unwrap()
+    };
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_cubic
+    let dst = resize_cubic(&pattern_u8(8, 8, 1), 5, 5);
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_CUBIC);
+    // imgproc_geom.py: resize_cubic.u8_2x3_to_67x3, u8_1x1_to_5x3, u8_2x3_to_7x8, u8c3_7x5_to_4x3,
+    // f32_2x3_to_67x3 (cols x rows)
+    let tiny = pattern_u8(3, 2, 1);
+    assert_eq!(resize_cubic(&tiny, 67, 3).data, CUBIC_U8_2X3_TO_67X3);
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    assert_eq!(resize_cubic(&one, 5, 3).data, CUBIC_U8_1X1_TO_5X3);
+    assert_eq!(resize_cubic(&tiny, 7, 8).data, CUBIC_U8_2X3_TO_7X8);
+    let dst = resize_cubic(&pattern_u8(5, 7, 3), 4, 3);
+    assert_eq!((dst.cols, dst.rows, dst.channels), (4, 3, 3));
+    assert_eq!(dst.data, CUBIC_U8C3_7X5_TO_4X3);
+    let src = map_u8(&tiny, |v| v as f32 / 7.0f32);
+    let size = Size::new(67, 3);
+    let dst = resize_with(&src, size, 0.0, 0.0, InterpolationFlags::Cubic).unwrap();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&dst.data), bits(&CUBIC_F32_2X3_TO_67X3));
+}
+
+/// `seeded_u8` of `imgproc_geom.py`.
+fn seeded_u8(rows: usize, cols: usize, seed: usize) -> Matrix<u8> {
+    let at = |i: usize| (i / cols, i % cols);
+    let data = (0..rows * cols)
+        .map(at)
+        .map(|(y, x)| (((7 * y + 13 * x) * 37 + seed * x * (x + y) / 101) % 256) as u8);
+    Matrix::from_vec(rows, cols, 1, data.collect())
+}
+
+/// Images for which the vertical formulas of OpenCV's SIMD and scalar code give other values, in the
+/// whole blocks (8 elements, 4 for `f32`) and in the tail of a row of 71 elements. The script finds
+/// them, and asserts that cv2 has the SIMD value in the blocks and the scalar one in the tail.
+#[test]
+fn resize_cubic_blocks_and_tails_match_opencv() {
+    use ocv_resize_modes::*;
+    let size = Size::new(71, 3);
+    let cubic = InterpolationFlags::Cubic;
+    // imgproc_geom.py: resize_cubic.order.u8_142x6. The formulas differ at (row, column) (0, 42)
+    // and (2, 67).
+    let dst = resize_with(&seeded_u8(6, 142, 152), size, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(dst.data, CUBIC_ORDER_U8_142X6);
+    // imgproc_geom.py: resize_cubic.order.u8_101x5_sum. The order of the f32 sum counts at (0, 26).
+    let dst = resize_with(&seeded_u8(5, 101, 1376), size, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(dst.data, CUBIC_ORDER_U8_101X5_SUM);
+    // imgproc_geom.py: resize_cubic.order.u16_101x5. The orders differ at (0, 66) and (2, 63).
+    let src = map_u8(&seeded_u8(5, 101, 407), |v| v as u16 * 257);
+    let dst = resize_with(&src, size, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(dst.data, CUBIC_ORDER_U16_101X5);
+    // imgproc_geom.py: resize_cubic.order.i16_101x5. The orders differ at (0, 54) and (0, 64).
+    let src = map_u8(&seeded_u8(5, 101, 3508), |v| {
+        (v as i32 * 257 - 32768) as i16
+    });
+    let dst = resize_with(&src, size, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(dst.data, CUBIC_ORDER_I16_101X5);
+    // imgproc_geom.py: resize_cubic.order.f32_101x5. The orders differ in many elements, some of
+    // them in the last block (64 to 67) and in the tail (68 to 70).
+    let src = map_u8(&seeded_u8(5, 101, 0), |v| v as f32 / 7.0f32);
+    let dst = resize_with(&src, size, 0.0, 0.0, cubic).unwrap();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&dst.data), bits(&CUBIC_ORDER_F32_101X5));
+}
+
+/// INTER_CUBIC on every depth it has, with 1 to 5 channels, shrunk and enlarged, with a dsize and
+/// with scale factors.
+#[test]
+fn resize_cubic_depths_and_channels_match_opencv() {
+    // imgproc_geom.py: resize_cubic.sums
+    assert_resize_sums(InterpolationFlags::Cubic, ocv_resize_modes::CUBIC_SUMS);
+}
+
+/// INTER_CUBIC on -0.0, NaN and infinity.
+#[test]
+fn resize_cubic_special_floats_match_opencv() {
+    use ocv_resize_modes::*;
+    let cubic = InterpolationFlags::Cubic;
+    // imgproc_geom.py: resize_cubic.f32_9x9_to_3x3_negative_zero_signbit
+    let src = Matrix::from_vec(9, 9, 1, vec![-0.0f32; 81]);
+    let dst = resize_with(&src, Size::new(3, 3), 0.0, 0.0, cubic).unwrap();
+    assert!(dst.data.iter().all(|v| *v == 0.0));
+    let signs: Vec<u8> = dst
+        .data
+        .iter()
+        .map(|v| v.is_sign_negative() as u8)
+        .collect();
+    assert_eq!(signs, CUBIC_F32_9X9_TO_3X3_NEGATIVE_ZERO_SIGNBIT);
+    // imgproc_geom.py: resize_cubic.f32_12x9_to_7x5_nan_inf
+    let mut src = map_u8(&pattern_u8(9, 12, 1), |v| v as f32 / 7.0f32);
+    src.data[12 + 2] = f32::NAN;
+    src.data[7 * 12 + 9] = f32::INFINITY;
+    let dst = resize_with(&src, Size::new(7, 5), 0.0, 0.0, cubic).unwrap();
+    let class = |v: &f32| v.is_nan() as u8 + 2 * v.is_infinite() as u8;
+    let classes: Vec<u8> = dst.data.iter().map(class).collect();
+    assert_eq!(classes, CUBIC_F32_12X9_TO_7X5_NAN_INF);
+}
+
+/// INTER_CUBIC with a size that does not change is a copy for every depth; otherwise it takes the
+/// depths of INTER_LINEAR (`cubic_cases` of `imgproc_geom.py` asserts the copy on cv2).
+#[test]
+fn resize_cubic_copy_and_rejections_match_opencv() {
+    let cubic = InterpolationFlags::Cubic;
+    let img8 = pattern_u8(8, 8, 1);
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    let i32src = map_u8(&img8, |v| (v as i32 - 128) * 1_000_003);
+    let s8 = Size::new(8, 8);
+    let same = resize_with(&img8, s8, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(same.data, img8.data);
+    let same = resize_with(&i8src, s8, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(same.data, i8src.data);
+    let same = resize_with(&i32src, s8, 0.0, 0.0, cubic).unwrap();
+    assert_eq!(same.data, i32src.data);
+
+    let invalid = |r: Option<PureCvError>| matches!(r, Some(PureCvError::InvalidInput(_)));
+    // imgproc_geom.py: resize_cubic.i8_8x8_to_4x4, i8_8x8_to_5x5, i8_8x8_to_11x11 and the same for
+    // i32 ("cv2.error: -215 func != 0")
+    for side in [4, 5, 11] {
+        let size = Size::new(side, side);
+        assert!(invalid(resize_with(&i8src, size, 0.0, 0.0, cubic).err()));
+        assert!(invalid(resize_with(&i32src, size, 0.0, 0.0, cubic).err()));
+        // No OpenCV depth.
+        let u32src = map_u8(&img8, u32::from);
+        assert!(invalid(resize_with(&u32src, size, 0.0, 0.0, cubic).err()));
+    }
+}
+
+/// INTER_LANCZOS4 on small images, value by value. All but the first are narrower than its 8 taps.
+#[test]
+fn resize_with_lanczos4_matches_opencv() {
+    use ocv_resize_modes::*;
+    let lanczos4 = InterpolationFlags::Lanczos4;
+    let resize_u8 =
+        |src: &Matrix<u8>, w, h| resize_with(src, Size::new(w, h), 0.0, 0.0, lanczos4).unwrap();
+    // imgproc_geom.py: resize.u8_8x8_to_5x5_lanczos4
+    let dst = resize_u8(&pattern_u8(8, 8, 1), 5, 5);
+    assert_eq!(dst.data, OCV_RESIZE_U8_8X8_TO_5X5_LANCZOS4);
+    // imgproc_geom.py: resize_lanczos4.u8_2x3_to_67x3, u8_1x1_to_5x3, u8c3_7x5_to_4x3,
+    // f32_2x3_to_67x3 (cols x rows)
+    let tiny = pattern_u8(3, 2, 1);
+    assert_eq!(resize_u8(&tiny, 67, 3).data, LANCZOS4_U8_2X3_TO_67X3);
+    let one = Matrix::from_vec(1, 1, 1, vec![77u8]);
+    assert_eq!(resize_u8(&one, 5, 3).data, LANCZOS4_U8_1X1_TO_5X3);
+    let dst = resize_u8(&pattern_u8(5, 7, 3), 4, 3);
+    assert_eq!((dst.cols, dst.rows, dst.channels), (4, 3, 3));
+    assert_eq!(dst.data, LANCZOS4_U8C3_7X5_TO_4X3);
+    let src = map_u8(&tiny, |v| v as f32 / 7.0f32);
+    let dst = resize_with(&src, Size::new(67, 3), 0.0, 0.0, lanczos4).unwrap();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&dst.data), bits(&LANCZOS4_F32_2X3_TO_67X3));
+}
+
+/// As `resize_cubic_blocks_and_tails_match_opencv`. INTER_LANCZOS4 has the two orders for `i16` and
+/// `f32` only: the script asserts that cv2 has the scalar value everywhere for `u8` and `u16`.
+#[test]
+fn resize_lanczos4_blocks_and_tails_match_opencv() {
+    use ocv_resize_modes::*;
+    let size = Size::new(71, 3);
+    let lanczos4 = InterpolationFlags::Lanczos4;
+    // imgproc_geom.py: resize_lanczos4.order.u8_142x9. Fixed point and f32 differ at (row, column)
+    // (1, 67) and (2, 59).
+    let dst = resize_with(&seeded_u8(9, 142, 1745), size, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(dst.data, LANCZOS4_ORDER_U8_142X9);
+    // imgproc_geom.py: resize_lanczos4.order.u16_142x6. The orders differ at (0, 67), (1, 29) and
+    // (2, 49).
+    let src = map_u8(&seeded_u8(6, 142, 118), |v| v as u16 * 257);
+    let dst = resize_with(&src, size, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(dst.data, LANCZOS4_ORDER_U16_142X6);
+    // imgproc_geom.py: resize_lanczos4.order.i16_142x6. The orders differ at (0, 61) and (0, 65).
+    let src = map_u8(&seeded_u8(6, 142, 157), |v| (v as i32 * 257 - 32768) as i16);
+    let dst = resize_with(&src, size, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(dst.data, LANCZOS4_ORDER_I16_142X6);
+    // imgproc_geom.py: resize_lanczos4.order.f32_142x6. The orders differ in many elements, some of
+    // them in the last block (64 to 67) and in the tail (68 to 70).
+    let src = map_u8(&seeded_u8(6, 142, 0), |v| v as f32 / 7.0f32);
+    let dst = resize_with(&src, size, 0.0, 0.0, lanczos4).unwrap();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&dst.data), bits(&LANCZOS4_ORDER_F32_142X6));
+}
+
+/// INTER_LANCZOS4 on every depth it has, with 1 to 5 channels, shrunk and enlarged, with a dsize and
+/// with scale factors, at integer scales (phase 0) and on a source narrower than its 8 taps.
+#[test]
+fn resize_lanczos4_depths_and_channels_match_opencv() {
+    // imgproc_geom.py: resize_lanczos4.sums
+    assert_resize_sums(
+        InterpolationFlags::Lanczos4,
+        ocv_resize_modes::LANCZOS4_SUMS,
+    );
+}
+
+/// INTER_LANCZOS4 on NaN and infinity at a scale of 3: at phase 0 one weight is 1 and the others are
+/// below 1e-29, but only the last is 0. So the infinity spreads as it is to the outputs around it,
+/// where weights of 0 would give NaN.
+#[test]
+fn resize_lanczos4_special_floats_match_opencv() {
+    // imgproc_geom.py: resize_lanczos4.f32_36x27_to_12x9_nan_inf
+    let mut src = map_u8(&pattern_u8(27, 36, 1), |v| v as f32 / 7.0f32);
+    src.data[4 * 36 + 7] = f32::NAN;
+    src.data[22 * 36 + 31] = f32::INFINITY;
+    let size = Size::new(12, 9);
+    let dst = resize_with(&src, size, 0.0, 0.0, InterpolationFlags::Lanczos4).unwrap();
+    let class = |v: &f32| v.is_nan() as u8 + 2 * v.is_infinite() as u8;
+    let classes: Vec<u8> = dst.data.iter().map(class).collect();
+    assert_eq!(
+        classes,
+        ocv_resize_modes::LANCZOS4_F32_36X27_TO_12X9_NAN_INF
+    );
+}
+
+/// INTER_LANCZOS4 with a size that does not change is a copy for every depth; otherwise it takes the
+/// depths of INTER_LINEAR (`lanczos4_cases` of `imgproc_geom.py` asserts the copy on cv2).
+#[test]
+fn resize_lanczos4_copy_and_rejections_match_opencv() {
+    let lanczos4 = InterpolationFlags::Lanczos4;
+    let img8 = pattern_u8(8, 8, 1);
+    let i8src = map_u8(&img8, |v| (v as i16 - 128) as i8);
+    let i32src = map_u8(&img8, |v| (v as i32 - 128) * 1_000_003);
+    let s8 = Size::new(8, 8);
+    let same = resize_with(&img8, s8, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(same.data, img8.data);
+    let same = resize_with(&i8src, s8, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(same.data, i8src.data);
+    let same = resize_with(&i32src, s8, 0.0, 0.0, lanczos4).unwrap();
+    assert_eq!(same.data, i32src.data);
+
+    let invalid = |r: Option<PureCvError>| matches!(r, Some(PureCvError::InvalidInput(_)));
+    // imgproc_geom.py: resize_lanczos4.i8_8x8_to_4x4, i8_8x8_to_5x5, i8_8x8_to_11x11 and the same
+    // for i32 ("cv2.error: -215 func != 0")
+    for side in [4, 5, 11] {
+        let size = Size::new(side, side);
+        assert!(invalid(resize_with(&i8src, size, 0.0, 0.0, lanczos4).err()));
+        assert!(invalid(
+            resize_with(&i32src, size, 0.0, 0.0, lanczos4).err()
+        ));
+        // No OpenCV depth.
+        let u32src = map_u8(&img8, u32::from);
+        assert!(invalid(
+            resize_with(&u32src, size, 0.0, 0.0, lanczos4).err()
+        ));
+    }
+}
+
+/// `remap` and `warp_perspective` take only `Nearest` and `Linear`: the modes `resize_with` has
+/// beyond them are an error in each of the six functions.
+#[test]
+fn remap_and_warp_perspective_reject_the_other_resize_modes() {
+    let src = pattern_u8(8, 8, 1);
+    let (mx, my) = (map8(|x, _| x), map8(|_, y| y));
+    let maps = RemapMaps::Planar(&mx, &my);
+    let m = m3([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let size = Size2i::new(8, 8);
+    let (flags, border, bv) = (WarpFlags::default(), B101, Scalar::all(9u8));
+    let dst = Matrix::from_vec(8, 8, 1, vec![5u8; 64]);
+    for mode in [
+        InterpolationFlags::NearestExact,
+        InterpolationFlags::Area,
+        InterpolationFlags::Cubic,
+        InterpolationFlags::Lanczos4,
+    ] {
+        let mut remapped = dst.clone();
+        let mut warped = dst.clone();
+        let results = [
+            remap(&src, &mx, &my, mode, border, bv).err(),
+            remap_with(&src, maps, mode, flags, border, bv).err(),
+            remap_into(&src, &mut remapped, maps, mode, flags, border, bv).err(),
+            warp_perspective(&src, &m, size, mode, border, bv).err(),
+            warp_perspective_with(&src, &m, size, mode, flags, border, bv).err(),
+            warp_perspective_into(&src, &mut warped, &m, mode, flags, border, bv).err(),
+        ];
+        for (i, r) in results.into_iter().enumerate() {
+            assert!(
+                matches!(r, Some(PureCvError::InvalidInput(_))),
+                "{mode:?} function {i}"
+            );
+        }
+        assert_eq!(remapped.data, dst.data, "{mode:?}");
+        assert_eq!(warped.data, dst.data, "{mode:?}");
+    }
+}
+
 /// `InterpolationFlags` is `#[non_exhaustive]`: code outside purecv needs a wildcard arm.
 #[test]
 fn interpolation_flags_match_needs_a_wildcard_arm() {
@@ -2010,11 +2709,26 @@ fn interpolation_flags_match_needs_a_wildcard_arm() {
         match flag {
             InterpolationFlags::Nearest => "nearest",
             InterpolationFlags::Linear => "linear",
+            InterpolationFlags::Cubic => "cubic",
+            InterpolationFlags::Area => "area",
+            InterpolationFlags::Lanczos4 => "lanczos4",
+            InterpolationFlags::NearestExact => "nearest exact",
             _ => "other",
         }
     }
     assert_eq!(name(InterpolationFlags::Nearest), "nearest");
     assert_eq!(name(InterpolationFlags::Linear), "linear");
+    assert_eq!(name(InterpolationFlags::Cubic), "cubic");
+    assert_eq!(name(InterpolationFlags::Area), "area");
+    assert_eq!(name(InterpolationFlags::Lanczos4), "lanczos4");
+    assert_eq!(name(InterpolationFlags::NearestExact), "nearest exact");
+    // The values of OpenCV's enum.
+    assert_eq!(InterpolationFlags::Nearest as i32, 0);
+    assert_eq!(InterpolationFlags::Linear as i32, 1);
+    assert_eq!(InterpolationFlags::Cubic as i32, 2);
+    assert_eq!(InterpolationFlags::Area as i32, 3);
+    assert_eq!(InterpolationFlags::Lanczos4 as i32, 4);
+    assert_eq!(InterpolationFlags::NearestExact as i32, 6);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -9139,4 +9853,334 @@ fn reference_image_warp_perspective_translation_matches_opencv() {
         &w,
         ocv_reference_image::WARP_PERSPECTIVE_LINEAR_T0_5_0_25_REPLICATE,
     );
+}
+
+/// The resize modes beyond `Nearest` and `Linear` (`imgproc_geom.py`, "resize",
+/// "resize_nearest_exact", "resize_area", "resize_cubic" and "resize_lanczos4").
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod ocv_resize_modes {
+    /// A row of `resize_sums`: case, depth, output (cols, rows), the checksum for 1 to `N` channels,
+    /// and the first, the middle and the last value of the 3-channel output.
+    pub type Sums<const N: usize = 5> = (
+        &'static str,
+        &'static str,
+        (usize, usize),
+        [u32; N],
+        [f64; 3],
+    );
+
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_NEAREST_EXACT: [u8; 25] = [0, 194, 132, 101, 39, 6, 200, 138, 107, 45, 12, 206, 144, 113, 51, 15, 209, 147, 116, 54, 21, 215, 153, 122, 60];
+    #[rustfmt::skip]
+    pub const NNX_U8_2X3_TO_67X3: [u8; 201] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231];
+    #[rustfmt::skip]
+    pub const NNX_U8_101X4_TO_67X3: [u8; 201] = [0, 194, 163, 101, 70, 8, 233, 171, 140, 78, 47, 241, 210, 148, 117, 55, 24, 218, 187, 125, 94, 32, 1, 195, 164, 102, 71, 9, 234, 172, 141, 79, 48, 242, 180, 149, 87, 56, 250, 219, 157, 126, 64, 33, 227, 196, 134, 103, 41, 10, 204, 173, 111, 80, 18, 243, 181, 150, 88, 57, 251, 220, 158, 127, 65, 34, 228, 3, 197, 166, 104, 73, 11, 236, 174, 143, 81, 50, 244, 213, 151, 120, 58, 27, 221, 190, 128, 97, 35, 4, 198, 167, 105, 74, 12, 237, 175, 144, 82, 51, 245, 183, 152, 90, 59, 253, 222, 160, 129, 67, 36, 230, 199, 137, 106, 44, 13, 207, 176, 114, 83, 21, 246, 184, 153, 91, 60, 254, 223, 161, 130, 68, 37, 231, 9, 203, 172, 110, 79, 17, 242, 180, 149, 87, 56, 250, 219, 157, 126, 64, 33, 227, 196, 134, 103, 41, 10, 204, 173, 111, 80, 18, 243, 181, 150, 88, 57, 251, 189, 158, 96, 65, 3, 228, 166, 135, 73, 42, 236, 205, 143, 112, 50, 19, 213, 182, 120, 89, 27, 252, 190, 159, 97, 66, 4, 229, 167, 136, 74, 43, 237];
+    #[rustfmt::skip]
+    pub const NNX_U8_1X1_TO_5X3: [u8; 15] = [77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77];
+    #[rustfmt::skip]
+    pub const NNX_U8C3_5X4_TO_7X3: [u8; 63] = [0, 49, 98, 225, 18, 67, 225, 18, 67, 194, 243, 36, 163, 212, 5, 163, 212, 5, 132, 181, 230, 3, 52, 101, 228, 21, 70, 228, 21, 70, 197, 246, 39, 166, 215, 8, 166, 215, 8, 135, 184, 233, 9, 58, 107, 234, 27, 76, 234, 27, 76, 203, 252, 45, 172, 221, 14, 172, 221, 14, 141, 190, 239];
+    #[rustfmt::skip]
+    pub const NNX_I8_8X8_TO_5X5: [i8; 25] = [-128, 66, 4, -27, -89, -122, 72, 10, -21, -83, -116, 78, 16, -15, -77, -113, 81, 19, -12, -74, -107, 87, 25, -6, -68];
+    #[rustfmt::skip]
+    pub const NNX_I32_8X8_TO_5X5: [i32; 25] = [-128000384, 66000198, 4000012, -27000081, -89000267, -122000366, 72000216, 10000030, -21000063, -83000249, -116000348, 78000234, 16000048, -15000045, -77000231, -113000339, 81000243, 19000057, -12000036, -74000222, -107000321, 87000261, 25000075, -6000018, -68000204];
+    #[rustfmt::skip]
+    pub const NNX_SUMS: &[Sums] = &[
+        ("72x60_to_37x29", "u8", (37, 29), [73474702, 293159016, 658447256, 1172215848, 1837343010], [3.0, 47.0, 119.0]),
+        ("72x60_to_37x29", "i8", (37, 29), [74266638, 298452968, 666999704, 1176270120, 1837480866], [-125.0, -81.0, -9.0]),
+        ("72x60_to_37x29", "u16", (37, 29), [1703129230, 2327423080, 1717220248, 611762216, 4045718306], [771.0, 12079.0, 30583.0]),
+        ("72x60_to_37x29", "i16", (37, 29), [1905864846, 3682674792, 3906646936, 1649655848, 4081009442], [-31997.0, -20689.0, -2185.0]),
+        ("72x60_to_37x29", "i32", (37, 29), [146037162, 3724730040, 2048715720, 2514469752, 1425571174], [-125000375.0, -81000243.0, -9000027.0]),
+        ("72x60_to_37x29", "f32", (37, 29), [123881743, 4191123468, 4090023570, 2403999598, 3485099524], [0.4285714328289032, 6.714285850524902, 17.0]),
+        ("72x60_to_37x29", "f64", (37, 29), [1301150614, 481716485, 3647897923, 2018104554, 2761797981], [0.42857142857142855, 6.714285714285714, 17.0]),
+        ("72x60_to_101x83", "u8", (101, 83), [148428632, 580225610, 1427540519, 2843603776, 351792614], [0.0, 44.0, 122.0]),
+        ("72x60_to_101x83", "i8", (101, 83), [214151000, 882390986, 1895919783, 3010498624, 298179814], [-128.0, -84.0, -6.0]),
+        ("72x60_to_101x83", "u16", (101, 83), [3786420056, 3089093706, 1805693223, 661730112, 216388582], [0.0, 11308.0, 31354.0]),
+        ("72x60_to_101x83", "i16", (101, 83), [3431477080, 3134018634, 1451700519, 437138240, 3671380966], [-32768.0, -21460.0, -1414.0]),
+        ("72x60_to_101x83", "i32", (101, 83), [1334156296, 1860862942, 4007805365, 2808488128, 2183696434], [-128000384.0, -84000252.0, -6000018.0]),
+        ("72x60_to_101x83", "f32", (101, 83), [165304642, 3229884057, 2227902256, 598823115, 943578164], [0.0, 6.285714149475098, 17.428571701049805]),
+        ("72x60_to_101x83", "f64", (101, 83), [2310529540, 1028680240, 2025507008, 2158403733, 2594858692], [0.0, 6.285714285714286, 17.428571428571427]),
+        ("73x61_to_37x29", "u8", (37, 29), [73809968, 293616660, 660554678, 1173860128, 1835441756], [3.0, 47.0, 91.0]),
+        ("73x61_to_37x29", "i8", (37, 29), [73620656, 293751700, 660511414, 1173862176, 1836306140], [-125.0, -81.0, -37.0]),
+        ("73x61_to_37x29", "u16", (37, 29), [1789292592, 2445037588, 2258827702, 1034342176, 3557096028], [771.0, 12079.0, 23387.0]),
+        ("73x61_to_37x29", "i16", (37, 29), [1740828720, 2479607828, 2247752118, 1034866464, 3778378332], [-31997.0, -20689.0, -9381.0]),
+        ("73x61_to_37x29", "i32", (37, 29), [405593872, 1808602300, 648095650, 1826928224, 2836379540], [-125000375.0, -81000243.0, -37000111.0]),
+        ("73x61_to_37x29", "f32", (37, 29), [130697988, 2656542147, 2837834037, 2111969501, 4130671400], [0.4285714328289032, 6.714285850524902, 13.0]),
+        ("73x61_to_37x29", "f64", (37, 29), [3215586459, 2011887796, 1644740099, 1054322626, 524281479], [0.42857142857142855, 6.714285714285714, 13.0]),
+        ("73x61_to_101x83", "u8", (101, 83), [159083158, 619938070, 1485850577, 2905875480, 367355964], [0.0, 47.0, 94.0]),
+        ("73x61_to_101x83", "i8", (101, 83), [211877270, 892503958, 1859139921, 3080012056, 367210812], [-128.0, -81.0, -34.0]),
+        ("73x61_to_101x83", "u16", (101, 83), [2229665942, 410294038, 3906476241, 3780656152, 4216169532], [0.0, 12079.0, 24158.0]),
+        ("73x61_to_101x83", "i16", (101, 83), [2860056726, 1467684630, 684300497, 1114979352, 4179010620], [-32768.0, -20689.0, -8610.0]),
+        ("73x61_to_101x83", "i32", (101, 83), [78258498, 3172381506, 1469757747, 1968478536, 618905780], [-128000384.0, -81000243.0, -34000102.0]),
+        ("73x61_to_101x83", "f32", (101, 83), [2589452644, 3561603151, 221460868, 4099499136, 3259274801], [0.0, 6.714285850524902, 13.428571701049805]),
+        ("73x61_to_101x83", "f64", (101, 83), [1428575860, 4275524415, 3193004205, 3698358369, 2535901125], [0.0, 6.714285714285714, 13.428571428571429]),
+        ("72x60_fx0.61_fy0.37", "u8", (44, 22), [59017804, 236415784, 533243032, 949304224, 1488941636], [3.0, 93.0, 119.0]),
+        ("72x60_fx0.61_fy0.37", "i8", (44, 22), [59878988, 240050728, 541475992, 959845536, 1496027460], [-125.0, -35.0, -9.0]),
+        ("72x60_fx0.61_fy0.37", "u16", (44, 22), [2282673740, 629314344, 3899473048, 3453016992, 405911108], [771.0, 23901.0, 30583.0]),
+        ("72x60_fx0.61_fy0.37", "i16", (44, 22), [2503136844, 1559860008, 1712143512, 1856625568, 2219882052], [-31997.0, -8867.0, -2185.0]),
+        ("72x60_fx0.61_fy0.37", "i32", (44, 22), [4220208100, 22933368, 1416204744, 2053997280, 2013401548], [-125000375.0, -35000105.0, -9000027.0]),
+        ("72x60_fx0.61_fy0.37", "f32", (44, 22), [2046112915, 464032851, 1469776784, 4258144512, 1559139150], [0.4285714328289032, 13.285714149475098, 17.0]),
+        ("72x60_fx0.61_fy0.37", "f64", (44, 22), [1257814715, 205258200, 1611129871, 1840064124, 4057334206], [0.42857142857142855, 13.285714285714286, 17.0]),
+        ("73x61_fx1.37_fy1.73", "u8", (100, 106), [2877954524, 2747801192, 4250459256, 2927315168, 3091639412], [0.0, 90.0, 94.0]),
+        ("73x61_fx1.37_fy1.73", "i8", (100, 106), [2879647708, 2959998824, 185006456, 2849650400, 2872160884], [-128.0, -38.0, -34.0]),
+        ("73x61_fx1.37_fy1.73", "u16", (100, 106), [899937756, 1810269800, 1446335608, 700721376, 4277346420], [0.0, 23130.0, 24158.0]),
+        ("73x61_fx1.37_fy1.73", "i16", (100, 106), [1333392860, 298288744, 72504440, 2293377248, 3925418100], [-32768.0, -9638.0, -8610.0]),
+        ("73x61_fx1.37_fy1.73", "i32", (100, 106), [2435464852, 1526524216, 3536243048, 4270627488, 1821971548], [-128000384.0, -38000114.0, -34000102.0]),
+        ("73x61_fx1.37_fy1.73", "f32", (100, 106), [3809501310, 713286154, 3592536652, 3958265138, 3399568462], [0.0, 12.857142448425293, 13.428571701049805]),
+        ("73x61_fx1.37_fy1.73", "f64", (100, 106), [2877356382, 641528753, 1013340422, 3718642488, 3217032574], [0.0, 12.857142857142858, 13.428571428571429]),
+    ];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_AREA: [u8; 25] = [86, 199, 149, 98, 52, 90, 204, 153, 103, 56, 95, 208, 158, 108, 61, 100, 213, 163, 112, 66, 104, 218, 167, 117, 70];
+    #[rustfmt::skip]
+    pub const AREA_U8_2X3_TO_67X3: [u8; 201] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 113, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 225, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 116, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 228, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 119, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231, 231];
+    #[rustfmt::skip]
+    pub const AREA_U8_101X4_TO_67X3: [u8; 201] = [76, 205, 153, 111, 60, 25, 222, 180, 129, 86, 36, 178, 198, 155, 105, 61, 118, 224, 175, 130, 81, 36, 102, 199, 151, 105, 57, 47, 220, 174, 127, 80, 33, 200, 196, 149, 103, 56, 144, 218, 172, 124, 79, 31, 128, 193, 148, 99, 55, 69, 218, 168, 124, 75, 31, 222, 194, 143, 100, 50, 169, 212, 170, 119, 76, 25, 153, 80, 208, 157, 115, 63, 29, 226, 183, 133, 90, 40, 181, 202, 159, 109, 65, 122, 227, 178, 134, 85, 40, 106, 203, 154, 109, 61, 51, 224, 178, 130, 84, 37, 203, 200, 153, 107, 59, 80, 204, 176, 128, 83, 34, 131, 197, 152, 103, 59, 73, 221, 172, 128, 78, 35, 226, 197, 147, 104, 54, 92, 212, 174, 122, 80, 29, 157, 84, 212, 161, 118, 67, 32, 230, 187, 137, 94, 43, 185, 206, 162, 113, 69, 46, 184, 182, 138, 89, 44, 109, 206, 158, 113, 65, 55, 228, 181, 134, 88, 41, 207, 204, 157, 110, 63, 17, 190, 180, 132, 86, 38, 135, 201, 156, 107, 62, 77, 225, 176, 132, 82, 39, 229, 201, 151, 108, 57, 15, 212, 177, 126, 84, 32, 161];
+    #[rustfmt::skip]
+    pub const AREA_U8_1X1_TO_5X3: [u8; 15] = [77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77];
+    #[rustfmt::skip]
+    pub const AREA_U8_2X3_TO_7X8: [u8; 56] = [0, 0, 0, 113, 225, 225, 225, 0, 0, 0, 113, 225, 225, 225, 1, 1, 1, 113, 226, 226, 226, 3, 3, 3, 116, 228, 228, 228, 3, 3, 3, 116, 228, 228, 228, 5, 5, 5, 117, 230, 230, 230, 6, 6, 6, 119, 231, 231, 231, 6, 6, 6, 119, 231, 231, 231];
+    #[rustfmt::skip]
+    pub const AREA_U8_2X1_TO_98X1: [u8; 98] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200];
+    #[rustfmt::skip]
+    pub const AREA_U8C3_7X5_TO_4X3: [u8; 36] = [98, 37, 86, 191, 203, 33, 138, 187, 162, 84, 133, 182, 102, 42, 91, 196, 208, 38, 142, 191, 167, 89, 138, 187, 107, 47, 96, 200, 213, 42, 147, 196, 172, 94, 143, 192];
+    #[rustfmt::skip]
+    pub const AREA_F32_101X3_TO_67X2: [f32; 134] = [10.963224, 29.260254, 21.893917, 15.886847, 8.564357, 3.5997174, 31.806223, 25.711458, 18.476662, 12.338049, 5.1471004, 25.397453, 28.38897, 22.162659, 15.059405, 8.78925, 16.937767, 31.987272, 24.971712, 18.613861, 11.642151, 5.240453, 14.606791, 28.438473, 21.554457, 15.065063, 8.224895, 6.760962, 31.466763, 24.889675, 18.137201, 11.516266, 4.807638, 28.5587, 28.049505, 21.340878, 14.719945, 7.9674687, 20.581333, 31.16549, 24.632252, 17.79208, 11.302689, 4.4186707, 18.250355, 27.61669, 21.214993, 14.243281, 7.8854322, 9.922207, 31.1273, 24.067892, 17.797737, 10.694484, 4.4681754, 31.719944, 27.710045, 20.519096, 14.380481, 7.145687, 24.224895, 30.343706, 24.292786, 16.970295, 10.963225, 3.5968883, 21.893919, 11.534654, 29.831682, 22.465345, 16.458275, 9.135785, 4.171146, 32.377655, 26.282885, 19.048092, 12.909478, 5.718529, 25.968882, 28.960396, 22.734087, 15.630835, 9.36068, 17.509193, 32.5587, 25.54314, 19.185291, 12.213579, 5.811881, 15.178219, 29.009903, 22.125885, 15.636494, 8.796324, 7.332391, 32.038193, 25.461105, 18.70863, 12.087695, 5.379067, 29.130127, 28.620935, 21.912306, 15.291372, 8.538897, 8.358793, 28.35738, 25.203678, 18.363508, 11.874117, 4.990099, 18.821783, 28.18812, 21.786423, 14.814711, 8.4568615, 10.493635, 31.698727, 24.63932, 18.369165, 11.265913, 5.039604, 32.291374, 28.281471, 21.090525, 14.95191, 7.7171144, 9.347007, 30.190947, 24.864216, 17.541725, 11.534655, 4.168317, 22.465345];
+    #[rustfmt::skip]
+    pub const AREA_F32_201X4_TO_67X2: [f32; 134] = [20.166668, 19.07143, 5.7857146, 29.07143, 15.785713, 14.690475, 25.785713, 12.5, 23.595238, 22.5, 9.214286, 20.309525, 19.214287, 5.9285717, 29.214287, 15.928573, 14.833334, 25.92857, 12.642857, 23.738096, 22.642859, 9.357143, 20.452381, 19.357143, 6.0714283, 29.357143, 16.071428, 14.976191, 26.071432, 12.785715, 23.880955, 22.785713, 9.5, 20.595238, 19.5, 6.214286, 29.5, 16.214287, 15.119048, 26.214287, 12.928573, 24.02381, 22.92857, 9.642857, 20.738098, 19.642859, 6.357143, 29.642859, 16.357143, 15.261905, 26.357143, 13.071428, 18.07143, 23.07143, 9.785715, 20.880955, 19.785713, 6.5, 29.785713, 16.5, 15.404762, 26.5, 13.214286, 18.214287, 23.214287, 9.928572, 21.02381, 21.02381, 19.92857, 6.6428566, 29.92857, 16.642859, 15.547621, 26.642859, 13.357143, 18.357143, 23.357143, 10.071428, 21.166668, 20.07143, 6.7857146, 30.07143, 16.785713, 15.690475, 26.785713, 13.5, 12.404762, 23.5, 10.214286, 21.309525, 20.214287, 6.9285717, 30.214287, 16.92857, 15.833334, 26.92857, 13.642857, 12.547621, 23.642859, 10.357143, 21.452381, 20.357143, 7.0714283, 30.357143, 17.07143, 15.9761915, 27.071432, 13.785715, 12.690475, 23.785713, 10.5, 21.595238, 20.5, 7.214286, 30.5, 17.214287, 16.119047, 27.214287, 13.928573, 12.833334, 23.92857, 10.642857, 21.738096, 20.642859, 7.357143, 30.642859, 17.357143, 16.261906, 27.357143, 14.071428, 12.9761915, 24.07143, 10.785715, 21.880955];
+    #[rustfmt::skip]
+    pub const AREA_U8_TIES_4X1: [u8; 4] = [0, 2, 2, 64];
+    #[rustfmt::skip]
+    pub const AREA_I16_TIES_4X1: [i16; 8] = [0, 2, 2, 254, 0, -2, -2, -254];
+    #[rustfmt::skip]
+    pub const AREA_U16_192X128_TO_3X2: [u16; 6] = [65532, 65532, 65532, 65532, 65532, 65532];
+    #[rustfmt::skip]
+    pub const AREA_SUMS_INTEGER: &[Sums] = &[
+        ("72x60_to_24x30", "u8", (24, 30), [32745506, 131059599, 296230016, 528340539, 826302652], [141.0, 60.0, 152.0]),
+        ("72x60_to_24x30", "u16", (24, 30), [4121137250, 3618595743, 3118091746, 2645966292, 1915591526], [36280.0, 15548.0, 38936.0]),
+        ("72x60_to_24x30", "i16", (24, 30), [4292120674, 4136133535, 3610856930, 1991917012, 384342886], [3512.0, -17220.0, 6168.0]),
+        ("72x60_to_24x30", "f32", (24, 30), [497987895, 3138737338, 2380998697, 2635695381, 115634489], [20.166667938232422, 8.64285659790039, 21.642858505249023]),
+        ("72x60_to_24x30", "f64", (24, 30), [1532825338, 519705794, 1703911058, 4041127418, 2734169918], [20.166667267680168, 8.642857400434359, 21.642857787864546]),
+        ("72x60_to_72x20", "u8", (72, 20), [130906701, 524097811, 1184662339, 2113023530, 3304836246], [3.0, 93.0, 119.0]),
+        ("72x60_to_72x20", "u16", (72, 20), [3578288323, 1548898669, 3810931373, 1882863318, 3235309242], [771.0, 23901.0, 30583.0]),
+        ("72x60_to_72x20", "i16", (72, 20), [4225718467, 3653914989, 2124100269, 2872587990, 2878793402], [-31997.0, -8867.0, -2185.0]),
+        ("72x60_to_72x20", "f32", (72, 20), [686245424, 3102642593, 788118121, 2149327143, 1442010114], [0.4285714328289032, 13.285715103149414, 17.0]),
+        ("72x60_to_72x20", "f64", (72, 20), [3965405888, 3125427714, 2326091001, 3281080229, 3397845090], [0.4285714413438524, 13.285714681659428, 17.00000050663948]),
+        ("72x60_to_24x12", "u8", (24, 12), [5251840, 20994096, 47428209, 84576654, 132263967], [146.0, 65.0, 147.0]),
+        ("72x60_to_24x12", "u16", (24, 12), [1349796484, 1100662740, 3599377692, 261851063, 3927311025], [37436.0, 16705.0, 37779.0]),
+        ("72x60_to_24x12", "i16", (24, 12), [1410220676, 1233635284, 3784910108, 465995703, 3997893297], [4668.0, -16063.0, 5011.0]),
+        ("72x60_to_24x12", "f32", (24, 12), [3434676686, 2789253245, 1314481656, 200974442, 66658837], [20.80952262878418, 9.285714149475098, 21.000001907348633]),
+        ("72x60_to_24x12", "f64", (24, 12), [2924915639, 4220599782, 83453176, 2709332304, 2480104194], [20.80952489482505, 9.285714770002025, 21.000001095235348]),
+        ("72x60_to_36x6", "u8", (36, 6), [2958292, 11819418, 26687634, 47586586, 74409231], [126.0, 88.0, 124.0]),
+        ("72x60_to_36x6", "u16", (36, 6), [760232056, 3037667450, 2563754938, 3639432577, 1943155061], [32382.0, 22616.0, 31868.0]),
+        ("72x60_to_36x6", "i16", (36, 6), [780941432, 3078496378, 2623785914, 3655161217, 1916285301], [-386.0, -10152.0, -900.0]),
+        ("72x60_to_36x6", "f32", (36, 6), [1597735892, 3658537013, 589189695, 2411094986, 2302640374], [18.0, 12.571428298950195, 17.714284896850586]),
+        ("72x60_to_36x6", "f64", (36, 6), [3772721361, 3781798091, 4160845027, 1397889351, 3018315899], [18.0000002682209, 12.571428758757454, 17.71428597824914]),
+        ("73x61_fx1/3_fy1/3", "u8", (24, 20), [14565130, 58272071, 131688995, 234860663, 367308474], [143.0, 62.0, 150.0]),
+        ("73x61_fx1/3_fy1/3", "u16", (24, 20), [3743303557, 2091334452, 3779590648, 230250599, 4203755125], [36665.0, 15934.0, 38550.0]),
+        ("73x61_fx1/3_fy1/3", "i16", (24, 20), [3864020869, 2462858036, 4271110648, 537090151, 18298485], [3897.0, -16834.0, 5782.0]),
+        ("73x61_fx1/3_fy1/3", "f32", (24, 20), [2544115313, 1119563971, 1993775380, 278483242, 3467277285], [20.380950927734375, 8.857142448425293, 21.428571701049805]),
+        ("73x61_fx1/3_fy1/3", "f64", (24, 20), [502695945, 2177838788, 3830704258, 3995080409, 1579323252], [20.380952532802308, 8.857142923133715, 21.428571588226728]),
+        ("71x62_fx1/3_fy1/3", "u8", (24, 21), [15993477, 64152666, 145250285, 259307063, 405323968], [143.0, 169.0, 173.0]),
+        ("71x62_fx1/3_fy1/3", "u16", (24, 21), [4110353090, 3602587213, 2969575419, 2217659876, 1089559540], [36665.0, 43462.0, 44461.0]),
+        ("71x62_fx1/3_fy1/3", "i16", (24, 21), [4240048834, 3946257997, 3089571835, 1751895524, 604199924], [3897.0, 10694.0, 11693.0]),
+        ("71x62_fx1/3_fy1/3", "f32", (24, 21), [3304518941, 2060275012, 4073115348, 3950530209, 3198002521], [20.380950927734375, 24.15873146057129, 24.714284896850586]),
+        ("71x62_fx1/3_fy1/3", "f64", (24, 21), [2478728673, 1870472894, 4288772918, 3075716228, 3036292451], [20.380952532802308, 24.15873033872672, 24.714284896850586]),
+        ("72x60_to_36x30", "u8", (36, 30), [73647916, 294825416, 666427664, 1188684864, 1859088020], [114.0, 76.0, 136.0]),
+        ("72x60_to_36x30", "u16", (36, 30), [1747645228, 2755687880, 3768185104, 549332032, 1044251284], [29298.0, 19532.0, 34952.0]),
+        ("72x60_to_36x30", "i16", (36, 30), [2083517228, 3910366664, 755822864, 597369920, 447546004], [-3470.0, -13236.0, 2184.0]),
+        ("72x60_to_36x30", "f32", (36, 30), [826690878, 3069910370, 2055756250, 2047101960, 2997482859], [16.28571319580078, 10.857142448425293, 19.428571701049805]),
+        ("72x60_to_36x30", "f64", (36, 30), [3034131199, 739195174, 1645334618, 3529821225, 2438167009], [16.285714285714285, 10.857142857142858, 19.42857142857143]),
+        ("71x63_fx0.5_fy0.5", "u8", (36, 32), [83438636, 335123532, 758875902, 1353731640, 2116129520], [114.0, 82.0, 162.0]),
+        ("71x63_fx0.5_fy0.5", "u16", (36, 32), [4266655020, 227401292, 1765962238, 16679480, 2693380080], [29298.0, 21074.0, 41634.0]),
+        ("71x63_fx0.5_fy0.5", "i16", (36, 32), [489487660, 1752292940, 2485875198, 3382084152, 1578088432], [-3470.0, -11694.0, 8866.0]),
+        ("71x63_fx0.5_fy0.5", "f32", (36, 32), [3521455469, 1162402473, 778078384, 2067684173, 967284851], [16.28571319580078, 11.714285850524902, 23.14285659790039]),
+        ("71x63_fx0.5_fy0.5", "f64", (36, 32), [3483634701, 2609511694, 1999777586, 895271682, 2479576876], [16.285714285714285, 11.714285714285714, 23.14285659790039]),
+    ];
+    #[rustfmt::skip]
+    pub const AREA_SUMS_TABLES: &[Sums<4>] = &[
+        ("72x60_to_37x29", "u8", (37, 29), [72698853, 291013447, 657802748, 1173311850], [111.0, 61.0, 135.0]),
+        ("72x60_to_37x29", "u16", (37, 29), [1502971445, 1776044317, 1553990115, 895254759], [28533.0, 15677.0, 34803.0]),
+        ("72x60_to_37x29", "i16", (37, 29), [1602226606, 2113983378, 2028085026, 1008969034], [-4235.0, -17091.0, 2035.0]),
+        ("72x60_to_37x29", "f32", (37, 29), [4237156692, 2820843052, 3145900247, 1584542696], [15.860713958740234, 8.714285850524902, 19.34563446044922]),
+        ("72x60_to_37x29", "f64", (37, 29), [2347663655, 2191086487, 3838284868, 339436597], [15.860713660916586, 8.714285487043005, 19.34563438515253]),
+        ("73x61_to_37x29", "u8", (37, 29), [73202638, 292186424, 658855380, 1173432240], [113.0, 47.0, 108.0]),
+        ("73x61_to_37x29", "u16", (37, 29), [1633453478, 2077088011, 1818818609, 920208731], [28959.0, 12079.0, 27645.0]),
+        ("73x61_to_37x29", "i16", (37, 29), [1747650026, 2582992374, 2404905871, 1486244176], [-3809.0, -20689.0, -5123.0]),
+        ("73x61_to_37x29", "f32", (37, 29), [1342991353, 2181411487, 932409324, 2004678633], [16.0971736907959, 6.714285373687744, 15.366622924804688]),
+        ("73x61_to_37x29", "f64", (37, 29), [1341899522, 3723290585, 1998944721, 3695697447], [16.097173530198376, 6.714285314083106, 15.366622412721224]),
+        ("72x60_fx0.61_fy0.37", "u8", (44, 22), [59192040, 236822834, 535175155, 954695877], [90.0, 80.0, 128.0]),
+        ("72x60_fx0.61_fy0.37", "u16", (44, 22), [2328222853, 736423941, 99491252, 539962536], [23238.0, 20478.0, 32975.0]),
+        ("72x60_fx0.61_fy0.37", "i16", (44, 22), [2623265374, 2185292409, 1722158335, 1498942759], [-9530.0, -12290.0, 207.0]),
+        ("72x60_fx0.61_fy0.37", "f32", (44, 22), [3199532564, 458603627, 2096626819, 4217250010], [12.917141914367676, 11.382857322692871, 18.32938003540039]),
+        ("72x60_fx0.61_fy0.37", "f64", (44, 22), [3307561796, 464729526, 1073139823, 2899246636], [12.917142391204834, 11.382857287472913, 18.32937969515506]),
+        ("72x60_fx1/1.0005_fy1/2.9995", "u8", (72, 20), [130912972, 524083317, 1184596324, 2112958154], [3.0, 93.0, 119.0]),
+        ("72x60_fx1/1.0005_fy1/2.9995", "u16", (72, 20), [3581266982, 1546736243, 3788393574, 1840568865], [770.0, 23885.0, 30576.0]),
+        ("72x60_fx1/1.0005_fy1/2.9995", "i16", (72, 20), [114145789, 22022447, 3471683949, 1113045514], [-31981.0, -8867.0, -2192.0]),
+        ("72x60_fx1/1.0005_fy1/2.9995", "f32", (72, 20), [385048441, 2516144608, 1522134358, 1808052812], [0.4282858967781067, 13.276861190795898, 16.99585723876953]),
+        ("72x60_fx1/1.0005_fy1/2.9995", "f64", (72, 20), [1725941392, 313784026, 4248516331, 123920656], [0.42828586009950087, 13.276861278507537, 16.99585615221544]),
+    ];
+    #[rustfmt::skip]
+    pub const AREA_SUMS_LINEAR: &[Sums] = &[
+        ("72x60_to_101x83", "u8", (101, 83), [135118117, 562666170, 1458889107, 2836005616, 246526217], [0.0, 61.0, 122.0]),
+        ("72x60_to_101x83", "u16", (101, 83), [1133814554, 1703253926, 3981410460, 2532961834, 1021631725], [0.0, 15677.0, 31354.0]),
+        ("72x60_to_101x83", "i16", (101, 83), [1229820374, 243178838, 3721689930, 4001733154, 278034419], [-32768.0, -17091.0, -1414.0]),
+        ("72x60_to_101x83", "f32", (101, 83), [1458353437, 2110836581, 2498732576, 3978245271, 2676052526], [0.0, 8.714285850524902, 17.428571701049805]),
+        ("72x60_to_101x83", "f64", (101, 83), [2452962498, 3010706267, 2584223823, 2953611455, 3351704486], [0.0, 8.714285714285715, 17.428571428571427]),
+        ("73x61_fx1.37_fy1.73", "u8", (100, 106), [2837035796, 2715745932, 4119121622, 2767123525, 2913068265], [0.0, 91.0, 94.0]),
+        ("73x61_fx1.37_fy1.73", "u16", (100, 106), [10840848, 1942039212, 2631949759, 1540862900, 520649008], [0.0, 23415.0, 24158.0]),
+        ("73x61_fx1.37_fy1.73", "i16", (100, 106), [1961173782, 1999919607, 318000008, 2762977782, 1564659072], [-32768.0, -9353.0, -8610.0]),
+        ("73x61_fx1.37_fy1.73", "f32", (100, 106), [2980014257, 3374434735, 3315772965, 1448602291, 1843720872], [0.0, 13.015713691711426, 13.428571701049805]),
+        ("73x61_fx1.37_fy1.73", "f64", (100, 106), [3472479592, 2826102526, 1873869333, 3502345491, 3164104708], [0.0, 13.015714287757874, 13.428571028368815]),
+        ("72x60_to_90x41", "u8", (90, 41), [858405793, 3437058595, 3475753399, 975204833, 201531218], [1.0, 253.0, 121.0]),
+        ("72x60_to_90x41", "u16", (90, 41), [1775557278, 3697151199, 1830468679, 619515675, 1292666201], [244.0, 64892.0, 31110.0]),
+        ("72x60_to_90x41", "i16", (90, 41), [1479161732, 2208176912, 1902902999, 1989778484, 1934900825], [-32524.0, 32124.0, -1658.0]),
+        ("72x60_to_90x41", "f32", (90, 41), [2791117932, 944777018, 1603649355, 2288904733, 1263642189], [0.13571429252624512, 36.07142639160156, 17.292858123779297]),
+        ("72x60_to_90x41", "f64", (90, 41), [991568581, 1601914142, 2353295337, 2768192588, 3679668823], [0.13571428401129584, 36.07142857142857, 17.29285714456013]),
+        ("72x60_to_40x83", "u8", (40, 83), [677209994, 2735476701, 1959116764, 2638364366, 377723034], [100.0, 239.0, 136.0]),
+        ("72x60_to_40x83", "u16", (40, 83), [2408312491, 3587470806, 2470782799, 2080244405, 2391743183], [25700.0, 61352.0, 34895.0]),
+        ("72x60_to_40x83", "i16", (40, 83), [4092979742, 772512819, 196909913, 259816835, 1312486757], [-7068.0, 28584.0, 2127.0]),
+        ("72x60_to_40x83", "f32", (40, 83), [1744736118, 2406521059, 3306355778, 4240738312, 3182899931], [14.285714149475098, 34.10317611694336, 19.396825790405273]),
+        ("72x60_to_40x83", "f64", (40, 83), [2234302331, 194707638, 3938402302, 2197633131, 1465173084], [14.285714392151153, 34.10317566352231, 19.396825279508317]),
+        ("72x60_to_90x52", "u8", (90, 52), [1379300296, 1232512564, 3910621016, 817580301, 511117487], [0.0, 87.0, 121.0]),
+        ("72x60_to_90x52", "u16", (90, 52), [2598591397, 148025189, 2733470453, 226168645, 1507724471], [103.0, 22359.0, 31251.0]),
+        ("72x60_to_90x52", "i16", (90, 52), [1824633810, 2458165447, 374458686, 1699470575, 2020503064], [-32665.0, -10409.0, -1517.0]),
+        ("72x60_to_90x52", "f32", (90, 52), [1662732076, 733805420, 4066392156, 852936864, 3506901246], [0.05714286118745804, 12.428571701049805, 17.371429443359375]),
+        ("72x60_to_90x52", "f64", (90, 52), [1947642978, 2546591706, 471302639, 2770055894, 2221375108], [0.057142860123089376, 12.428571428571429, 17.37142857483455]),
+    ];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_CUBIC: [u8; 25] = [65, 201, 148, 97, 47, 70, 206, 153, 102, 52, 75, 210, 158, 107, 57, 80, 215, 163, 112, 62, 84, 220, 168, 117, 66];
+    #[rustfmt::skip]
+    pub const CUBIC_U8_2X3_TO_67X3: [u8; 201] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 9, 15, 21, 27, 33, 40, 47, 54, 61, 68, 75, 82, 90, 97, 105, 112, 120, 128, 135, 143, 150, 157, 164, 171, 178, 185, 192, 198, 204, 210, 216, 221, 226, 231, 235, 238, 241, 244, 246, 247, 249, 249, 250, 250, 250, 249, 249, 248, 247, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 12, 18, 24, 30, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 108, 116, 123, 131, 138, 146, 153, 160, 167, 174, 181, 188, 195, 201, 207, 213, 219, 224, 229, 234, 238, 241, 244, 247, 249, 250, 252, 252, 253, 253, 253, 253, 252, 251, 250, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 10, 15, 21, 27, 33, 39, 46, 53, 60, 67, 74, 81, 88, 96, 103, 111, 118, 126, 134, 141, 149, 156, 163, 170, 177, 184, 191, 198, 204, 210, 216, 222, 227, 232, 237, 241, 244, 247, 250, 252, 253, 255, 255, 255, 255, 255, 255, 255, 254, 253];
+    #[rustfmt::skip]
+    pub const CUBIC_F32_2X3_TO_67X3: [f32; 201] = [-3.10058, -3.2568934, -3.3859975, -3.4840016, -3.547045, -3.5712655, -3.5528693, -3.4880135, -3.3727648, -3.203366, -2.9759433, -2.6866288, -2.331604, -1.9069759, -1.4089241, -0.8336382, -0.17724037, 0.5516174, 1.3228252, 2.1325092, 2.978093, 3.8570242, 4.76674, 5.704672, 6.6682396, 7.654904, 8.66209, 9.687227, 10.727737, 11.781086, 12.844701, 13.91601, 14.992437, 16.071428, 17.150421, 18.226841, 19.29816, 20.36179, 21.415129, 22.455647, 23.480764, 24.487946, 25.474619, 26.438171, 27.376139, 28.285824, 29.164762, 30.01033, 30.82004, 31.591257, 32.320087, 32.9765, 33.551796, 34.04983, 34.47445, 34.829494, 35.118805, 35.346233, 35.515636, 35.630856, 35.69574, 35.71414, 35.689903, 35.626846, 35.528862, 35.399773, 35.243435, -2.6720088, -2.828322, -2.9574263, -3.0554307, -3.118474, -3.1426945, -3.124298, -3.0594423, -2.9441934, -2.7747948, -2.547372, -2.2580576, -1.9030327, -1.4784045, -0.9803529, -0.40506682, 0.25133103, 0.9801887, 1.7513968, 2.561081, 3.4066646, 4.285596, 5.1953115, 6.1332436, 7.0968113, 8.083475, 9.090663, 10.115798, 11.15631, 12.209658, 13.273273, 14.344583, 15.421009, 16.5, 17.578993, 18.65541, 19.726732, 20.790361, 21.8437, 22.88422, 23.909336, 24.91652, 25.90319, 26.866745, 27.804712, 28.714397, 29.593334, 30.438904, 31.248615, 32.019833, 32.74866, 33.40507, 33.98037, 34.478405, 34.903023, 35.258068, 35.547382, 35.77481, 35.94421, 36.05943, 36.124313, 36.142715, 36.118473, 36.05542, 35.957436, 35.828346, 35.672012, -2.243437, -2.3997505, -2.5288548, -2.626859, -2.6899023, -2.7141225, -2.6957264, -2.6308708, -2.515622, -2.3462234, -2.1188006, -1.8294861, -1.4744613, -1.0498329, -0.55178136, 0.023504674, 0.6799025, 1.4087601, 2.179968, 2.9896524, 3.835236, 4.714167, 5.623882, 6.5618143, 7.525382, 8.512047, 9.519234, 10.54437, 11.584881, 12.638228, 13.701843, 14.773151, 15.849579, 16.928572, 18.00756, 19.083982, 20.155304, 21.218931, 22.272272, 23.31279, 24.337908, 25.34509, 26.331762, 27.295315, 28.233282, 29.142967, 30.021902, 30.867474, 31.677185, 32.448402, 33.177235, 33.83365, 34.408943, 34.906975, 35.331593, 35.686638, 35.97595, 36.203377, 36.37278, 36.487995, 36.552887, 36.57128, 36.547047, 36.48399, 36.38601, 36.256916, 36.100582];
+    #[rustfmt::skip]
+    pub const CUBIC_U8_1X1_TO_5X3: [u8; 15] = [77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77];
+    #[rustfmt::skip]
+    pub const CUBIC_U8_2X3_TO_7X8: [u8; 56] = [0, 0, 43, 112, 182, 235, 250, 0, 0, 43, 113, 182, 235, 250, 0, 0, 44, 114, 183, 236, 251, 0, 0, 45, 115, 184, 238, 252, 0, 0, 47, 116, 186, 239, 254, 0, 0, 48, 117, 187, 240, 255, 0, 0, 49, 118, 188, 241, 255, 0, 0, 49, 119, 189, 242, 255];
+    #[rustfmt::skip]
+    pub const CUBIC_U8C3_7X5_TO_4X3: [u8; 36] = [84, 24, 90, 190, 255, 29, 138, 187, 209, 80, 129, 178, 89, 29, 95, 195, 255, 34, 143, 192, 214, 85, 134, 183, 94, 34, 100, 200, 255, 39, 148, 197, 220, 90, 139, 188];
+    #[rustfmt::skip]
+    pub const CUBIC_ORDER_U8_142X6: [u8; 213] = [117, 190, 151, 123, 107, 103, 112, 132, 165, 236, 60, 79, 157, 138, 99, 180, 76, 194, 142, 85, 176, 173, 92, 111, 69, 140, 133, 138, 170, 123, 174, 60, 168, 93, 112, 104, 164, 150, 159, 119, 148, 133, 138, 146, 136, 104, 82, 73, 75, 89, 113, 180, 164, 176, 68, 209, 77, 147, 54, 148, 77, 150, 98, 77, 184, 121, 162, 110, 97, 96, 94, 125, 204, 171, 149, 140, 143, 157, 184, 249, 53, 83, 153, 207, 60, 237, 23, 149, 62, 121, 208, 64, 67, 113, 152, 116, 89, 89, 98, 134, 94, 170, 182, 64, 115, 175, 125, 118, 122, 138, 91, 154, 131, 131, 67, 179, 140, 124, 121, 129, 161, 220, 84, 169, 53, 219, 141, 103, 197, 93, 210, 145, 87, 196, 192, 81, 129, 85, 157, 149, 155, 188, 132, 219, 191, 176, 173, 182, 203, 172, 75, 85, 152, 183, 44, 187, 75, 181, 104, 156, 101, 74, 176, 186, 103, 163, 145, 139, 145, 177, 116, 82, 146, 148, 193, 124, 101, 74, 162, 95, 118, 62, 161, 129, 123, 64, 211, 175, 166, 169, 183, 134, 97, 160, 68, 198, 114, 73, 161, 51, 163, 77, 137, 204, 79, 82, 126, 152, 115, 103, 102, 114, 74];
+    #[rustfmt::skip]
+    pub const CUBIC_ORDER_U8_101X5_SUM: [u8; 213] = [51, 235, 38, 126, 70, 154, 118, 76, 103, 74, 150, 165, 41, 171, 234, 79, 107, 108, 142, 171, 116, 118, 87, 231, 129, 178, 83, 58, 89, 150, 72, 132, 45, 184, 173, 231, 123, 89, 147, 41, 2, 18, 90, 137, 168, 112, 183, 160, 133, 37, 116, 153, 100, 53, 60, 126, 173, 123, 193, 123, 96, 126, 121, 116, 147, 58, 225, 224, 188, 112, 70, 7, 32, 124, 138, 209, 110, 56, 53, 102, 210, 113, 123, 11, 202, 0, 80, 215, 132, 178, 98, 83, 129, 90, 124, 58, 139, 81, 88, 153, 151, 195, 62, 192, 231, 104, 85, 120, 173, 85, 28, 25, 73, 188, 79, 108, 54, 238, 228, 32, 196, 103, 168, 84, 68, 110, 225, 119, 250, 123, 73, 77, 140, 156, 183, 64, 173, 225, 116, 76, 130, 157, 16, 76, 190, 107, 102, 125, 92, 127, 168, 79, 134, 42, 220, 136, 41, 177, 49, 197, 64, 139, 157, 114, 98, 22, 197, 93, 78, 117, 208, 99, 76, 127, 192, 167, 79, 115, 122, 134, 41, 17, 49, 148, 103, 158, 67, 210, 195, 49, 144, 78, 157, 109, 67, 83, 160, 165, 223, 97, 107, 116, 163, 158, 93, 118, 53, 210, 220, 59, 160, 124, 87];
+    #[rustfmt::skip]
+    pub const CUBIC_ORDER_U16_101X5: [u16; 213] = [11390, 60373, 52020, 51646, 61235, 28041, 9783, 29761, 41844, 9255, 46334, 13802, 45422, 36185, 41969, 42307, 46148, 22286, 44726, 28414, 42304, 22852, 34314, 22732, 16982, 15815, 18928, 25762, 36698, 27739, 54282, 19169, 40085, 19424, 44439, 12398, 32831, 46501, 28835, 47845, 17074, 55510, 26396, 11002, 50450, 46066, 39678, 37063, 38527, 43997, 53311, 11072, 21579, 52848, 3498, 43043, 10899, 44472, 36329, 44338, 15131, 49807, 33002, 28847, 28997, 37208, 32399, 33191, 36876, 32656, 33229, 13020, 64583, 58873, 65535, 7794, 13982, 28344, 50396, 32007, 34373, 38358, 39877, 8295, 6756, 33696, 26898, 18730, 59705, 25980, 14793, 51519, 31787, 20783, 13951, 10857, 12089, 17954, 27239, 41628, 29221, 14788, 46566, 22334, 44441, 42108, 58853, 39144, 38684, 13540, 35038, 6806, 47802, 21356, 28021, 59269, 48792, 44803, 44845, 48807, 60451, 0, 19989, 43796, 25516, 30496, 34732, 38419, 8658, 7423, 35900, 31578, 24647, 19482, 34878, 7585, 38537, 44073, 34330, 28969, 27464, 30379, 5020, 55085, 19006, 13848, 13848, 28703, 50240, 16342, 24801, 58533, 22580, 27455, 32197, 32276, 28463, 29736, 16171, 31159, 20759, 54958, 28450, 43685, 33871, 29537, 29100, 32713, 42046, 37522, 44351, 18279, 50581, 39136, 49710, 9894, 47663, 35766, 18629, 14912, 58312, 10957, 64368, 34126, 16335, 25418, 59284, 51518, 49929, 52627, 63253, 28813, 17541, 37809, 51844, 17039, 54698, 20928, 26396, 32695, 34632, 32190, 34059, 22639, 41040, 33826, 26771, 46475, 30980, 21612, 44405, 47929, 32258];
+    #[rustfmt::skip]
+    pub const CUBIC_ORDER_I16_101X5: [i16; 213] = [-32544, -17580, 10192, 7719, -4659, 21014, 11789, -2575, -14415, -16674, 23642, 28084, -16154, 1401, 15811, -19410, 13510, -8190, -5588, 7441, 14700, 742, -5061, 2581, 13644, 4377, -16058, 10850, -7158, -8682, 8097, -14311, 7730, -24144, 16745, -7025, 10901, 21187, -19414, 1984, 20751, -20237, -20518, -4806, 4345, 19551, -17154, 8414, -4130, 2184, 5857, -21049, 9506, -5702, -14920, 15344, 5886, -11972, 13106, -13683, 3256, -10751, 8888, -18901, 9576, -6767, -8902, 25176, 28493, -14823, -285, -28677, 13675, 12686, -3451, 17074, 19730, 1697, -28752, -19818, 26833, 18974, -20348, 21153, 24145, -18600, 7104, -15915, 16710, 6576, 29082, -1276, 6858, -8586, 14850, 22788, -13758, -7037, -4750, -25555, -1167, -7776, -7614, -28230, 24379, -8830, 14520, 10484, -24850, 20526, 26674, -10866, -25781, -1998, -14087, 32767, -19672, 12983, -24663, 939, -11255, 1609, -31881, -21693, -14843, -32395, -4702, -6837, -3496, -19639, 27096, -19177, -32074, 9151, -2846, -21563, -12345, 31638, 22284, -22041, 18611, 17364, -23037, -5208, -7436, 15952, 629, -3912, 5218, 10774, -11653, 1018, 15759, 2961, -12333, -20647, 4192, 32579, -168, -12078, 3801, -8299, -13219, 18399, -11119, 1609, -19099, -29868, 368, 23637, 24366, -9556, -28341, -4170, 3440, -3648, 12043, -8743, 9418, 1055, -10985, -15411, 10869, -10368, 14449, 2927, -16800, 6334, 27815, -14028, -13523, 1476, 16922, 31496, -18643, 15541, 19926, -9834, -25662, 2021, 13922, 5106, -7977, 16200, 2934, 19335, 14537, -5425, 4175, 18995, -802, -17173, 11641];
+    #[rustfmt::skip]
+    pub const CUBIC_ORDER_F32_101X5: [f32; 213] = [6.245549, 31.915897, 23.042875, 16.824183, 10.705718, 2.1312551, 26.307451, 28.013893, 22.017933, 15.59028, 9.25132, 0.3614395, 37.083134, 27.180782, 20.509638, 14.44685, 8.15021, 15.64263, 33.02592, 25.554895, 19.625744, 13.023082, 6.873435, -0.9787576, 34.742065, 24.750008, 18.025589, 12.063029, 5.509321, 16.137568, 30.09057, 23.13023, 17.212223, 10.510627, 0.62988997, 34.68254, 28.299038, 22.28302, 15.581437, 9.663419, 6.6313815, 37.776928, 27.234825, 20.730629, 14.768063, 8.04366, -1.9484124, 33.77234, 25.920216, 19.770584, 13.167908, 7.238736, 6.3483157, 33.69567, 24.643454, 18.346792, 12.284024, 3.9230385, 26.77435, 29.580605, 23.542337, 17.203363, 10.77574, 1.4007049, 40.293076, 28.608366, 22.087921, 15.969471, 9.750759, 0.87776875, 26.548176, 6.99158, 32.66193, 23.788906, 17.570211, 11.45175, 2.8772871, 27.053482, 28.759924, 22.763962, 16.336311, 9.997353, 1.1074712, 37.829163, 27.926815, 21.25567, 15.192883, 8.896243, 16.388659, 33.77195, 26.300928, 20.371775, 13.769115, 7.619467, -0.23272586, 35.488094, 25.496042, 18.771622, 12.80906, 6.255353, 16.883598, 30.8366, 23.876263, 17.958252, 11.256659, 1.3759224, 35.42857, 29.04507, 23.029053, 16.327467, 10.409451, 3.4491014, 17.402119, 28.030352, 21.47666, 15.514096, 8.789693, -1.2023807, 34.51837, 26.666248, 20.516617, 13.9139385, 7.984769, 7.0943475, 34.441704, 25.389486, 19.092823, 13.030055, 4.6690702, 27.520382, 30.32664, 24.288366, 17.949394, 11.521772, 5.525789, 7.232349, 31.408428, 22.833954, 16.715504, 10.496793, 1.6238005, 27.294207, 7.737612, 33.40796, 24.534935, 18.316244, 12.1977825, 3.6233175, 27.799517, 29.505957, 23.509993, 17.082344, 10.743383, 1.8535029, 38.5752, 28.672848, 22.0017, 15.938915, 9.642274, -0.32912338, 27.571821, 27.046959, 21.117807, 14.515146, 8.365498, 0.51330537, 36.234127, 26.242071, 19.517653, 13.555091, 7.001384, 17.629631, 31.58263, 24.622295, 18.704285, 12.002688, 2.1219532, 36.174603, 29.7911, 23.775085, 17.073502, 11.155483, 4.195133, 18.148151, 28.776384, 22.222687, 16.260126, 9.535723, -0.45634967, 35.26441, 27.412277, 21.26265, 14.65997, 8.7308, 7.840379, 35.187733, 26.135517, 19.838858, 13.776088, 5.415102, 28.266409, 31.07267, 25.034397, 18.695425, 12.267803, 6.27182, 7.9783816, 32.154457, 23.579985, 17.461536, 11.242823, 2.3698316, 28.040237];
+    #[rustfmt::skip]
+    pub const CUBIC_F32_9X9_TO_3X3_NEGATIVE_ZERO_SIGNBIT: [u8; 9] = [1, 1, 0, 1, 1, 0, 1, 1, 0];
+    #[rustfmt::skip]
+    pub const CUBIC_F32_12X9_TO_7X5_NAN_INF: [u8; 35] = [1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2];
+    #[rustfmt::skip]
+    pub const CUBIC_SUMS: &[Sums] = &[
+        ("72x60_to_37x29", "u8", (37, 29), [73276980, 292897115, 659325210, 1173641023, 1837575869], [110.0, 61.0, 133.0]),
+        ("72x60_to_37x29", "u16", (37, 29), [1647534434, 2241382348, 1896185583, 892430060, 3972502933], [28198.0, 15677.0, 34052.0]),
+        ("72x60_to_37x29", "i16", (37, 29), [1680334827, 2633778400, 2435610549, 162617515, 1132193477], [-4570.0, -17091.0, 1284.0]),
+        ("72x60_to_37x29", "f32", (37, 29), [4244474942, 502878354, 2503899985, 2659879286, 808133359], [15.674177169799805, 8.714284896850586, 18.92852020263672]),
+        ("72x60_to_37x29", "f64", (37, 29), [2740414484, 1271819587, 902103667, 1769487972, 2293494447], [15.674176531178613, 8.714285714285715, 18.928519010543823]),
+        ("72x60_to_101x83", "u8", (101, 83), [137377923, 573951916, 1491099089, 2892883620, 332132907], [0.0, 61.0, 120.0]),
+        ("72x60_to_101x83", "u16", (101, 83), [1010151873, 1717743492, 1439172600, 1315652356, 795403911], [0.0, 15677.0, 30784.0]),
+        ("72x60_to_101x83", "i16", (101, 83), [1203044590, 205534188, 2565648564, 595225106, 3396619964], [-32768.0, -17091.0, -1984.0]),
+        ("72x60_to_101x83", "f32", (101, 83), [2247548222, 3627275961, 2009232132, 2886310492, 2997715070], [-2.5715816020965576, 8.714284896850586, 17.11187171936035]),
+        ("72x60_to_101x83", "f64", (101, 83), [2625156906, 3032660633, 3055749286, 281972584, 499530351], [-2.571581636156355, 8.714285714285715, 17.11187100410461]),
+        ("73x61_to_37x29", "u8", (37, 29), [73123687, 292377532, 659880488, 1174220555, 1835258168], [113.0, 47.0, 105.0]),
+        ("73x61_to_37x29", "u16", (37, 29), [1608198278, 2107815494, 2044185125, 1056278388, 3406972203], [29111.0, 12079.0, 26943.0]),
+        ("73x61_to_37x29", "i16", (37, 29), [1713023110, 2547266708, 2082522339, 478311241, 2218896845], [-3657.0, -20689.0, -5825.0]),
+        ("73x61_to_37x29", "f32", (37, 29), [1316812626, 2967766584, 3578324509, 3005829735, 511666814], [16.181804656982422, 6.714285850524902, 14.976548194885254]),
+        ("73x61_to_37x29", "f64", (37, 29), [23464436, 2899885149, 4209559968, 77548128, 2280023929], [16.181803618158614, 6.714285714285714, 14.97654940400805]),
+        ("73x61_to_101x83", "u8", (101, 83), [168536204, 644465645, 1547329988, 2888957709, 342375467], [0.0, 47.0, 92.0]),
+        ("73x61_to_101x83", "u16", (101, 83), [354490990, 2356322758, 2511559717, 3772912525, 1993012024], [0.0, 12079.0, 23601.0]),
+        ("73x61_to_101x83", "i16", (101, 83), [2341159376, 2370536234, 1983286456, 3584905750, 4175459002], [-32768.0, -20689.0, -9167.0]),
+        ("73x61_to_101x83", "f32", (101, 83), [1986345012, 824672945, 3517018946, 2007377565, 3802648511], [-2.5114822387695312, 6.714285850524902, 13.119025230407715]),
+        ("73x61_to_101x83", "f64", (101, 83), [3842527350, 455424338, 2991480824, 2079267223, 979655421], [-2.5114821961947853, 6.714285714285714, 13.119024787630353]),
+        ("72x60_fx0.61_fy0.37", "u8", (44, 22), [58920352, 236239326, 534387594, 952458534, 1490827949], [71.0, 84.0, 122.0]),
+        ("72x60_fx0.61_fy0.37", "u16", (44, 22), [2254350383, 577745323, 4183403766, 4248810646, 860701905], [18378.0, 21588.0, 31401.0]),
+        ("72x60_fx0.61_fy0.37", "i16", (44, 22), [2737612950, 2158672619, 2214903796, 2461456748, 3332604004], [-14390.0, -11180.0, -1367.0]),
+        ("72x60_fx0.61_fy0.37", "f32", (44, 22), [2756326198, 2738021857, 657064586, 3096105834, 2390955353], [10.215571403503418, 11.999780654907227, 17.45458221435547]),
+        ("72x60_fx0.61_fy0.37", "f64", (44, 22), [3645691762, 1169838340, 488222751, 3359784475, 2840186064], [10.215572203908646, 11.999780263219561, 17.454583210604532]),
+        ("73x61_fx1.37_fy1.73", "u8", (100, 106), [2841793778, 2732841362, 4158588049, 2838603079, 3020672105], [0.0, 94.0, 92.0]),
+        ("73x61_fx1.37_fy1.73", "u16", (100, 106), [77229920, 1930536925, 2993225289, 2704322014, 1674559514], [0.0, 24075.0, 23652.0]),
+        ("73x61_fx1.37_fy1.73", "i16", (100, 106), [2759438105, 2700249056, 1882273461, 2382470309, 4217961516], [-32768.0, -8693.0, -9116.0]),
+        ("73x61_fx1.37_fy1.73", "f32", (100, 106), [3103213717, 2266946145, 3678154395, 3676328955, 503450941], [-2.47774076461792, 13.38265323638916, 13.14728832244873]),
+        ("73x61_fx1.37_fy1.73", "f64", (100, 106), [1316920700, 464855513, 417290102, 3797142805, 2651547300], [-2.477741130760738, 13.382654419967107, 13.14728740283421]),
+        ("72x60_to_90x41", "u8", (90, 41), [858900403, 3439524405, 3481915141, 986441302, 219543318], [0.0, 255.0, 120.0]),
+        ("72x60_to_90x41", "u16", (90, 41), [1728111764, 3640517844, 1881780099, 793265663, 1657886333], [0.0, 65535.0, 30734.0]),
+        ("72x60_to_90x41", "i16", (90, 41), [1923641659, 2784816669, 1220361686, 667120126, 2947103702], [-32768.0, 32767.0, -2034.0]),
+        ("72x60_to_90x41", "f32", (90, 41), [3354689986, 1725819957, 2941093781, 3494284106, 2266950212], [-1.8768742084503174, 37.03061294555664, 17.083728790283203]),
+        ("72x60_to_90x41", "f64", (90, 41), [1608447022, 2381838980, 3279898781, 2308536018, 753450321], [-1.876874225480216, 37.03061235802514, 17.08372799839292]),
+        ("130x40_to_65x20", "u8", (65, 20), [107687466, 429846615, 965628341, 1720688134, 2692620852], [117.0, 37.0, 67.0]),
+        ("130x40_to_65x20", "u16", (65, 20), [1910446082, 3116186511, 3398289181, 4211054222, 635649372], [29973.0, 9485.0, 17315.0]),
+        ("130x40_to_65x20", "i16", (65, 20), [1928009730, 3715578767, 826853149, 1778357902, 645283164], [-2795.0, -23283.0, -15453.0]),
+        ("130x40_to_65x20", "f32", (65, 20), [3169437544, 34498191, 1295231723, 594865470, 3950774154], [16.66071319580078, 5.272321701049805, 9.625]),
+        ("130x40_to_65x20", "f64", (65, 20), [1865728406, 3211925954, 4006882019, 2462176927, 3958550123], [16.660714285714285, 5.272321428571428, 9.624999999999998]),
+    ];
+    #[rustfmt::skip]
+    pub const OCV_RESIZE_U8_8X8_TO_5X5_LANCZOS4: [u8; 25] = [63, 204, 151, 99, 47, 68, 209, 156, 104, 52, 73, 214, 161, 108, 56, 78, 219, 166, 113, 61, 83, 224, 171, 118, 66];
+    #[rustfmt::skip]
+    pub const LANCZOS4_U8_2X3_TO_67X3: [u8; 201] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 8, 14, 19, 25, 32, 38, 45, 52, 59, 66, 74, 81, 89, 97, 105, 112, 120, 128, 136, 144, 151, 159, 166, 173, 180, 187, 193, 200, 206, 211, 216, 221, 226, 230, 234, 238, 241, 244, 246, 248, 250, 251, 252, 253, 253, 254, 253, 253, 252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 11, 17, 22, 28, 35, 41, 48, 55, 62, 69, 77, 84, 92, 100, 108, 115, 123, 131, 139, 147, 154, 162, 169, 176, 183, 190, 196, 203, 209, 214, 219, 224, 229, 233, 237, 241, 244, 247, 249, 251, 253, 254, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 10, 14, 20, 25, 31, 38, 44, 51, 58, 65, 72, 80, 87, 95, 103, 111, 118, 126, 134, 142, 150, 157, 165, 172, 179, 186, 193, 199, 206, 212, 217, 222, 227, 232, 236, 240, 244, 247, 250, 252, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+    #[rustfmt::skip]
+    pub const LANCZOS4_F32_2X3_TO_67X3: [f32; 201] = [-3.8803937, -3.97613, -4.0388427, -4.0656657, -4.0538487, -4.000779, -3.9040086, -3.761278, -3.5705488, -3.3300161, -3.038154, -2.693708, -2.2957509, -1.8436757, -1.337223, -0.7764927, -0.16195326, 0.50453484, 1.2192127, 1.9803386, 2.7859976, 3.6340425, 4.522087, 5.4475336, 6.407584, 7.399264, 8.419449, 9.464862, 10.532122, 11.61775, 12.718149, 13.829692, 14.948689, 16.071428, 17.194164, 18.313166, 19.424707, 20.525108, 21.610733, 22.677994, 23.723413, 24.743591, 25.735275, 26.695322, 27.62077, 28.508814, 29.35686, 30.162527, 30.923637, 31.638323, 32.30481, 32.919353, 33.480076, 33.98653, 34.438606, 34.836563, 35.181015, 35.47287, 35.713406, 35.90413, 36.046867, 36.14364, 36.196712, 36.20852, 36.18171, 36.118988, 36.02325, -3.4518228, -3.5475593, -3.6102715, -3.6370945, -3.625278, -3.5722084, -3.4754372, -3.3327074, -3.1419775, -2.9014452, -2.6095827, -2.2651367, -1.8671796, -1.4151044, -0.90865177, -0.34792137, 0.26661813, 0.9331063, 1.6477846, 2.40891, 3.214569, 4.062614, 4.9506593, 5.876105, 6.836156, 7.8278356, 8.84802, 9.893435, 10.960693, 12.046322, 13.146723, 14.258264, 15.377263, 16.5, 17.622738, 18.74174, 19.85328, 20.953682, 22.039305, 23.106567, 24.151985, 25.172165, 26.163847, 27.123894, 28.049345, 28.93739, 29.78543, 30.591099, 31.35221, 32.06689, 32.73338, 33.347923, 33.90865, 34.415108, 34.86718, 35.265137, 35.609585, 35.901443, 36.14198, 36.332703, 36.47544, 36.572212, 36.625286, 36.637093, 36.610275, 36.54756, 36.451828, -3.0232513, -3.1189878, -3.1817, -3.2085233, -3.1967063, -3.1436362, -3.0468657, -2.9041355, -2.7134058, -2.4728732, -2.1810112, -1.8365653, -1.4386083, -0.9865329, -0.48008034, 0.08065012, 0.6951896, 1.3616776, 2.076356, 2.8374813, 3.6431408, 4.491185, 5.37923, 6.304677, 7.264727, 8.256407, 9.276591, 10.322006, 11.389265, 12.474893, 13.575293, 14.686835, 15.805834, 16.928572, 18.051308, 19.17031, 20.281853, 21.382254, 22.467876, 23.53514, 24.580553, 25.600735, 26.592419, 27.552465, 28.477911, 29.365957, 30.214006, 31.01967, 31.78078, 32.495464, 33.161957, 33.776493, 34.337223, 34.84368, 35.295753, 35.693707, 36.03816, 36.330017, 36.570553, 36.761272, 36.90401, 37.000782, 37.053852, 37.065666, 37.038845, 36.976135, 36.880394];
+    #[rustfmt::skip]
+    pub const LANCZOS4_U8_1X1_TO_5X3: [u8; 15] = [77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77, 77];
+    #[rustfmt::skip]
+    pub const LANCZOS4_U8C3_7X5_TO_4X3: [u8; 36] = [83, 16, 88, 185, 255, 25, 137, 182, 209, 80, 129, 168, 88, 21, 93, 190, 255, 30, 142, 187, 215, 85, 134, 173, 93, 27, 98, 195, 255, 36, 147, 193, 220, 90, 139, 178];
+    #[rustfmt::skip]
+    pub const LANCZOS4_ORDER_U8_142X9: [u8; 213] = [2, 68, 196, 137, 255, 102, 87, 96, 116, 149, 232, 127, 215, 115, 65, 43, 175, 116, 107, 111, 129, 196, 72, 105, 203, 110, 158, 128, 111, 251, 240, 77, 71, 90, 123, 205, 96, 129, 99, 210, 130, 99, 83, 91, 241, 112, 160, 0, 226, 126, 75, 180, 111, 218, 10, 196, 155, 163, 224, 94, 122, 214, 115, 157, 121, 98, 232, 212, 4, 192, 63, 21, 78, 182, 100, 209, 131, 104, 89, 87, 147, 109, 135, 213, 90, 27, 85, 205, 137, 246, 40, 216, 73, 69, 92, 165, 48, 88, 192, 105, 159, 139, 168, 113, 251, 110, 111, 139, 217, 90, 0, 255, 5, 120, 255, 241, 30, 215, 82, 87, 120, 204, 99, 187, 88, 38, 17, 149, 91, 82, 86, 105, 172, 49, 78, 138, 246, 151, 107, 90, 228, 190, 97, 87, 126, 217, 104, 42, 5, 84, 214, 48, 40, 185, 11, 219, 112, 181, 63, 8, 72, 198, 137, 255, 95, 76, 82, 100, 130, 210, 102, 187, 84, 31, 6, 135, 73, 62, 63, 77, 141, 15, 42, 97, 202, 120, 229, 152, 124, 110, 109, 157, 15, 26, 66, 155, 58, 152, 55, 0, 159, 155, 87, 85, 96, 119, 193, 76, 116, 220, 137, 233, 29];
+    #[rustfmt::skip]
+    pub const LANCZOS4_ORDER_U16_142X6: [u16; 213] = [30020, 45341, 36805, 27771, 21071, 16710, 14908, 15379, 18323, 23592, 31472, 43529, 59167, 14285, 21123, 36405, 55403, 21350, 52969, 24233, 49932, 22770, 34560, 12723, 36806, 55371, 12880, 14423, 48285, 27878, 41157, 23799, 38698, 37754, 37338, 39814, 50338, 32329, 11841, 33076, 36875, 43994, 8019, 25166, 42086, 11032, 43247, 27193, 44028, 30251, 56078, 34592, 15874, 51440, 26161, 35983, 22340, 29052, 43834, 39173, 35302, 34058, 34801, 36648, 38728, 28468, 21466, 36484, 43138, 46062, 16644, 31851, 48422, 41118, 33447, 27925, 24902, 24341, 26053, 30363, 36727, 45369, 62409, 11018, 25330, 36145, 55330, 14734, 49655, 12972, 41657, 13410, 51894, 24977, 39894, 21511, 13216, 51943, 52971, 21436, 25942, 8135, 30284, 30215, 28744, 27645, 32021, 45413, 34486, 51849, 8291, 26749, 37799, 53487, 10928, 42424, 31465, 21090, 31166, 28599, 33481, 45301, 31673, 21105, 43561, 19566, 45483, 28875, 9479, 47764, 39399, 37797, 36252, 35392, 21300, 10671, 23671, 43734, 45666, 43198, 6799, 60423, 33708, 51655, 45660, 39091, 34906, 33107, 33794, 36696, 42166, 48430, 41773, 19701, 26545, 38975, 48401, 10709, 35071, 29222, 35937, 50490, 27040, 30451, 50394, 30927, 49131, 50207, 15510, 12244, 25585, 45550, 34768, 42898, 34004, 31280, 13145, 22900, 26127, 17292, 44274, 47446, 14381, 35492, 19550, 36830, 19482, 52444, 32614, 41283, 8199, 36151, 34743, 28985, 26243, 35889, 13206, 54949, 39428, 31206, 12728, 25182, 37422, 25225, 14486, 23874, 37060, 46861, 42165, 41066, 13848, 55472, 29015];
+    #[rustfmt::skip]
+    pub const LANCZOS4_ORDER_I16_142X6: [i16; 213] = [-2717, 13177, 6200, -529, -4346, -4614, -1999, 3700, 9359, 18480, -26373, -4300, 21228, -13358, 5809, -16578, 13247, -12477, 4732, 877, -17500, 2075, 4966, -7285, 12185, 3044, 1068, -19705, -7828, 5916, 9021, 16756, -20867, 2756, 15032, -12198, 11887, -4934, -7705, 21595, -5987, 2757, -11321, -3600, 9340, 8897, 8537, 6391, 16574, -25330, -8799, 24551, -36, -24958, 20029, -15648, 8035, -18954, 18613, 968, 18855, 21087, -14324, -5583, 6735, -4177, -5271, -4140, 6393, 14486, 5568, -782, 16878, 11631, 6243, 4383, 5806, 9924, 13471, 22960, -27924, -5965, 19126, -22217, -956, 21425, -10195, 679, 20736, -9568, -3165, 7675, 82, 2622, -1905, -12312, -11161, -7107, 13227, 20799, -20147, -697, 14909, -195, 8570, 3670, -2208, -901, -23114, -778, 12715, -13193, 11793, -4296, -16626, -8852, 7059, 13961, -32657, -22479, 1202, 31750, -330, -32768, 26666, 2606, -8906, 22817, 500, -22446, 7595, -8916, -12799, -2612, 8383, -201, 20411, 12528, 12075, -12127, -20838, 7913, 1153, 20572, 16765, 13432, 13114, 16052, 21155, 20477, -27000, -7646, 14560, -23715, -3000, 12214, -17709, 10868, -15569, -2913, 11280, -7389, -7160, -2551, 20230, 8497, 5106, 6415, 8697, -3111, -4436, 16940, -15951, -15125, 15003, -12608, 11374, -6811, -5779, -2667, -3753, 3288, -20610, 20787, 5621, -3075, -12460, -18414, -17817, 1311, 9383, 26530, -9954, -7897, 17965, -5559, -21718, 12387, -17031, 20485, 4209, -14496, 19595, -4269, 8985, -19504, -3377, -1579, -1397, 7512, -7780, 5399, -7692];
+    #[rustfmt::skip]
+    pub const LANCZOS4_ORDER_F32_142X6: [f32; 213] = [16.62321, 24.010307, 16.820984, 9.687596, 17.392412, 25.097229, 17.963839, 10.830452, 18.535269, 26.240084, 19.106697, 11.870291, 18.611334, 27.669104, 20.271326, 10.93051, -1.8122482, 34.597073, 21.854313, 12.073364, -0.669391, 35.739925, 22.997171, 13.216222, 0.47346592, 36.882782, 24.140026, 14.304172, 0.8945861, 40.71622, 25.54271, 15.96384, 8.830452, 16.535269, 24.240088, 17.106697, 9.9733095, 17.678125, 25.38294, 18.249554, 11.116166, 18.820984, 26.525797, 19.392412, 12.518849, 22.654423, 26.94692, 20.480354, 11.216224, -1.5265346, 34.882786, 22.140026, 12.359079, -0.38367736, 36.025642, 23.282887, 13.496104, 0.68249923, 37.454357, 24.453348, 14.589885, 1.1803002, 41.00193, 25.828424, 16.249556, 9.116167, 16.820984, 24.5258, 17.39241, 10.20309, 17.590183, 17.51651, 24.903605, 17.714283, 10.580898, 18.285711, 25.990528, 18.857147, 11.620737, 18.361778, 27.41955, 20.021772, 11.773784, 9.254814, 31.31188, 21.373806, 11.823813, -0.9189453, 35.49037, 22.74762, 12.966667, 0.22391184, 36.633224, 23.890474, 14.131298, 1.6529325, 36.70929, 24.93031, 15.769194, 9.302634, 13.595135, 23.730701, 16.857143, 9.723755, 17.428572, 25.13339, 18.0, 10.866613, 18.57143, 26.276243, 19.142859, 11.906451, 18.647495, 27.705263, 20.307487, 10.706845, -4.4666686, 35.35497, 21.945381, 12.109525, -0.63323075, 35.776085, 23.03333, 13.252381, 0.50962603, 36.918945, 24.176188, 14.340332, 0.930746, 40.752384, 25.57887, 16.054909, 9.588349, 13.880848, 24.01642, 17.142859, 10.00947, 17.714287, 25.4191, 18.285715, 11.096393, 18.483488, 18.409813, 25.796911, 18.60759, 11.474201, 19.179022, 26.883831, 19.750444, 11.524228, 9.005259, 31.062328, 21.124256, 11.677277, -0.101706, 34.95466, 22.47629, 12.717114, -0.02564242, 36.383675, 23.640919, 13.859973, 1.1172149, 37.52653, 24.78378, 15.233781, 5.2957077, 27.352772, 24.833807, 16.613422, 9.550883, 16.893156, 24.856226, 17.750446, 10.61706, 18.321873, 26.026688, 18.893307, 11.759916, 19.464731, 27.169548, 20.036161, 11.809943, 9.290974, 31.34804, 21.409966, 11.832368, -1.1686463, 35.60321, 22.789612, 13.002829, 0.260072, 36.669384, 23.926634, 14.145687, 1.4029297, 37.812244, 25.069489, 15.805355, 9.338795, 13.631296, 23.766863, 16.899136, 9.8365965, 17.178871, 25.141945, 18.03616, 10.902774, 18.60759, 26.312403, 19.179018, 11.989697, 19.376795];
+    #[rustfmt::skip]
+    pub const LANCZOS4_F32_36X27_TO_12X9_NAN_INF: [u8; 108] = [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2];
+    #[rustfmt::skip]
+    pub const LANCZOS4_SUMS: &[Sums] = &[
+        ("72x60_to_37x29", "u8", (37, 29), [73287373, 292900793, 659214849, 1173435237, 1837024837], [109.0, 73.0, 133.0]),
+        ("72x60_to_37x29", "u16", (37, 29), [1654687529, 2254787962, 1900336046, 906028227, 3929041626], [28075.0, 18778.0, 34094.0]),
+        ("72x60_to_37x29", "i16", (37, 29), [1776683630, 2955535330, 3031165584, 1121063822, 2808943922], [-4693.0, -13990.0, 1326.0]),
+        ("72x60_to_37x29", "f32", (37, 29), [1856273598, 3807463884, 3977468537, 3618812601, 2954325557], [15.606035232543945, 10.438039779663086, 18.951562881469727]),
+        ("72x60_to_37x29", "f64", (37, 29), [1061511425, 2136786373, 1296592170, 954944129, 3040206547], [15.606035523739486, 10.43804107232118, 18.951562104418745]),
+        ("72x60_to_101x83", "u8", (101, 83), [138018269, 576004949, 1493645208, 2897479093, 339175474], [0.0, 73.0, 120.0]),
+        ("72x60_to_101x83", "u16", (101, 83), [1133460183, 2127680203, 1738969884, 1922880396, 1719880661], [0.0, 18778.0, 30902.0]),
+        ("72x60_to_101x83", "i16", (101, 83), [1814630909, 2784400368, 3113259707, 3606332245, 3780544686], [-32768.0, -13990.0, -1866.0]),
+        ("72x60_to_101x83", "f32", (101, 83), [3127101734, 2786656214, 1943367537, 3062842975, 922535293], [-2.621668577194214, 10.438039779663086, 17.17734718322754]),
+        ("72x60_to_101x83", "f64", (101, 83), [2633631132, 2978507522, 3419974553, 1267635237, 1851731261], [-2.6216690222563335, 10.43804107232118, 17.177345184979973]),
+        ("73x61_to_37x29", "u8", (37, 29), [73144329, 292480464, 659842158, 1173986494, 1834794764], [113.0, 47.0, 105.0]),
+        ("73x61_to_37x29", "u16", (37, 29), [1620120456, 2161924702, 2097034991, 1092152694, 3428511640], [29019.0, 12079.0, 26995.0]),
+        ("73x61_to_37x29", "i16", (37, 29), [1684705571, 2425341985, 2093420162, 701477367, 2247697726], [-3749.0, -20689.0, -5773.0]),
+        ("73x61_to_37x29", "f32", (37, 29), [2900317447, 120736544, 2220469077, 3709269326, 575420684], [16.130414962768555, 6.714285850524902, 15.005325317382812]),
+        ("73x61_to_37x29", "f64", (37, 29), [4179643665, 684019062, 3155715541, 1370247319, 1040426837], [16.1304162652122, 6.714285714285714, 15.005325744944045]),
+        ("73x61_to_101x83", "u8", (101, 83), [168774575, 645511559, 1550588391, 2894935109, 349717613], [0.0, 47.0, 92.0]),
+        ("73x61_to_101x83", "u16", (101, 83), [358205829, 2483178030, 2705435273, 3886834915, 1863886006], [0.0, 12079.0, 23717.0]),
+        ("73x61_to_101x83", "i16", (101, 83), [2327418810, 4094727962, 2712115051, 3007353739, 1112531991], [-32768.0, -20689.0, -9051.0]),
+        ("73x61_to_101x83", "f32", (101, 83), [1403560504, 819516571, 3814242195, 1119625115, 3905198090], [-2.5524213314056396, 6.714285850524902, 13.183422088623047]),
+        ("73x61_to_101x83", "f64", (101, 83), [1835734107, 1847244328, 1768367413, 2059901418, 875330818], [-2.552421205760145, 6.714285714285714, 13.183421258739255]),
+        ("72x60_fx0.61_fy0.37", "u8", (44, 22), [59011341, 236543823, 535081620, 953562157, 1492066982], [70.0, 87.0, 122.0]),
+        ("72x60_fx0.61_fy0.37", "u16", (44, 22), [2281120353, 660940949, 65868674, 242332750, 1193108576], [18010.0, 22348.0, 31267.0]),
+        ("72x60_fx0.61_fy0.37", "i16", (44, 22), [2794727289, 2385395445, 2644265128, 3213356080, 3897400266], [-14758.0, -10420.0, -1501.0]),
+        ("72x60_fx0.61_fy0.37", "f32", (44, 22), [4251877413, 2350971395, 391334181, 1817870448, 2061663825], [10.011119842529297, 12.422338485717773, 17.38018035888672]),
+        ("72x60_fx0.61_fy0.37", "f64", (44, 22), [1197450489, 603867618, 1091441359, 2913803298, 1583911762], [10.011117926268096, 12.422339556795814, 17.380179678411295]),
+        ("73x61_fx1.37_fy1.73", "u8", (100, 106), [2840893899, 2732919950, 4156553439, 2834458620, 3019132327], [0.0, 91.0, 92.0]),
+        ("73x61_fx1.37_fy1.73", "u16", (100, 106), [4168299390, 2034384416, 2788446383, 1862270794, 1349558802], [0.0, 23527.0, 23767.0]),
+        ("73x61_fx1.37_fy1.73", "i16", (100, 106), [3820943194, 2556449830, 3318177013, 3441080645, 2893586808], [-32768.0, -9241.0, -9001.0]),
+        ("73x61_fx1.37_fy1.73", "f32", (100, 106), [3237213636, 568561336, 104465777, 369439739, 3920979763], [-2.5109469890594482, 13.078079223632812, 13.210975646972656]),
+        ("73x61_fx1.37_fy1.73", "f64", (100, 106), [755726197, 1230505722, 2390632696, 56990580, 1633004658], [-2.5109471608768517, 13.078077794605264, 13.210975612220404]),
+        ("72x60_to_24x12", "u8", (24, 12), [5178808, 20847488, 47167208, 84092800, 132020952], [231.0, 65.0, 147.0]),
+        ("72x60_to_24x12", "u16", (24, 12), [1330953656, 1062837120, 3532037864, 137013120, 3864613592], [59367.0, 16705.0, 37779.0]),
+        ("72x60_to_24x12", "i16", (24, 12), [1391377848, 1195809664, 3717570280, 341157760, 3935195864], [26599.0, -16063.0, 5011.0]),
+        ("72x60_to_24x12", "f32", (24, 12), [2534559329, 2300772213, 2204084088, 2029119098, 2019664721], [33.0, 9.285714149475098, 21.0]),
+        ("72x60_to_24x12", "f64", (24, 12), [3772366383, 4205258713, 3601543463, 2316269091, 2902321324], [33.0, 9.285714285714286, 21.0]),
+        ("72x60_to_90x41", "u8", (90, 41), [859249857, 3440961612, 3484601072, 991705578, 227402991], [0.0, 255.0, 120.0]),
+        ("72x60_to_90x41", "u16", (90, 41), [1741138000, 3720624586, 1963912783, 1004719443, 1999242505], [0.0, 65535.0, 30851.0]),
+        ("72x60_to_90x41", "i16", (90, 41), [1496723890, 1464466234, 672572397, 4034432968, 3706049718], [-32768.0, 32767.0, -1917.0]),
+        ("72x60_to_90x41", "f32", (90, 41), [770389938, 3138781092, 2182002417, 3273071033, 372864863], [-1.872050404548645, 38.03249740600586, 17.148712158203125]),
+        ("72x60_to_90x41", "f64", (90, 41), [2255886627, 1967846159, 1198709346, 2300893943, 2765496439], [-1.8720502820957696, 38.03249843352161, 17.148712650340535]),
+        ("7x5_to_31x23", "u8", (31, 23), [34613934, 143838443, 310585960, 528613794, 800388912], [0.0, 218.0, 181.0]),
+        ("7x5_to_31x23", "u16", (31, 23), [306927006, 2609807665, 2514712082, 2713045588, 3839908173], [0.0, 56026.0, 46593.0]),
+        ("7x5_to_31x23", "i16", (31, 23), [3624065566, 3922660799, 3702950360, 24044719, 2816014909], [-32768.0, 23258.0, 13825.0]),
+        ("7x5_to_31x23", "f32", (31, 23), [2082440275, 83471389, 2627589847, 3158945686, 3916703064], [-4.2520833015441895, 31.14285659790039, 25.89948272705078]),
+        ("7x5_to_31x23", "f64", (31, 23), [11465874, 3360751407, 3372737425, 3500968107, 1621163144], [-4.252084188385403, 31.142857142857142, 25.899480345638743]),
+    ];
 }

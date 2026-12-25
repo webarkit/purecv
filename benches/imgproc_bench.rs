@@ -36,7 +36,7 @@
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use purecv::core::types::{BorderTypes, Scalar, TermCriteria, TermType};
-use purecv::core::{Matrix, Point2f, Point2i, Size2i, CV_PI};
+use purecv::core::{Matrix, Point2f, Point2i, Size, Size2i, CV_PI};
 use purecv::imgproc::derivatives::{laplacian, scharr, sobel};
 use purecv::imgproc::edge::canny;
 use purecv::imgproc::feature::{corner_harris, corner_sub_pix};
@@ -45,7 +45,7 @@ use purecv::imgproc::geometric::{remap, warp_perspective, InterpolationFlags};
 use purecv::imgproc::histogram::{calc_back_project, calc_hist, equalize_hist, Clahe, RangeSpec};
 use purecv::imgproc::hough::{hough_circles, hough_lines, hough_lines_p};
 use purecv::imgproc::threshold::{threshold, ThresholdTypes};
-use purecv::imgproc::{cvt_color, ColorConversionCode};
+use purecv::imgproc::{cvt_color, resize_with, ColorConversionCode};
 use std::hint::black_box;
 
 fn bench_imgproc(c: &mut Criterion) {
@@ -462,5 +462,39 @@ fn bench_geometric(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_imgproc, bench_geometric);
+/// `resize_with` in every mode: 640x480 to 320x240, a scale of exactly 2 (where `Linear` runs the same
+/// 2x2 average as `Area`), and to 1280x960. `Area` also to 160x120, an integer scale, and to 400x300,
+/// one that is not.
+fn bench_resize(c: &mut Criterion) {
+    let (cols, rows) = (640usize, 480usize);
+    let mut img = Matrix::<u8>::new(rows, cols, 1);
+    for (i, v) in img.data.iter_mut().enumerate() {
+        *v = ((i % cols) * 7 + (i / cols) * 13) as u8;
+    }
+
+    for (name, interpolation) in [
+        ("nearest", InterpolationFlags::Nearest),
+        ("linear", InterpolationFlags::Linear),
+        ("cubic", InterpolationFlags::Cubic),
+        ("area", InterpolationFlags::Area),
+        ("lanczos4", InterpolationFlags::Lanczos4),
+        ("nearest_exact", InterpolationFlags::NearestExact),
+    ] {
+        let mut sizes = vec![(320, 240), (1280, 960)];
+        if name == "area" {
+            sizes.extend([(160, 120), (400, 300)]);
+        }
+        for (width, height) in sizes {
+            let id = format!("resize_u8_640x480_to_{width}x{height}_{name}");
+            c.bench_function(&id, |b| {
+                b.iter(|| {
+                    let dsize = Size::new(width, height);
+                    resize_with(black_box(&img), dsize, 0.0, 0.0, interpolation).unwrap()
+                })
+            });
+        }
+    }
+}
+
+criterion_group!(benches, bench_imgproc, bench_geometric, bench_resize);
 criterion_main!(benches);
