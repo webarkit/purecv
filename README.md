@@ -104,7 +104,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-purecv = "0.12"
+purecv = "0.13"
 ```
 
 PureCV's minimum supported Rust version (MSRV) is **1.88**.
@@ -122,7 +122,7 @@ PureCV's minimum supported Rust version (MSRV) is **1.88**.
 ### `no_std` / embedded support
 
 Build with `--no-default-features` to run on bare-metal targets such as the
-ESP32 (`purecv = { version = "0.12", default-features = false }`). Only `core`
+ESP32 (`purecv = { version = "0.13", default-features = false }`). Only `core`
 and `alloc` are required (an allocator must be provided by the target).
 
 | Module | `no_std` | Notes |
@@ -138,7 +138,7 @@ features gives the scalar, single-threaded code paths.
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", default-features = false }
+purecv = { version = "0.13", default-features = false }
 ```
 
 ```rust
@@ -167,14 +167,14 @@ To enable the `ndarray` feature:
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", features = ["ndarray"] }
+purecv = { version = "0.13", features = ["ndarray"] }
 ```
 
 To enable SIMD + Parallel for maximum performance:
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", features = ["parallel", "simd"] }
+purecv = { version = "0.13", features = ["parallel", "simd"] }
 ```
 
 ### Usage Example
@@ -433,8 +433,8 @@ Progress is tracked in [#268](https://github.com/webarkit/purecv/issues/268) (pa
 [parity milestone](https://github.com/webarkit/purecv/milestone/8).
 
 - [x] **Shared foundations** (v0.12.0): OpenCV-style saturation and rounding (`saturate_cast`, [#189](https://github.com/webarkit/purecv/issues/189)), the `cv::RNG` generator ([#225](https://github.com/webarkit/purecv/issues/225)), a Levenberg-Marquardt solver (`LmSolver`, [#135](https://github.com/webarkit/purecv/issues/135))
-- [ ] **core:** integer arithmetic and conversions, flags and edge cases, DFT output
-- [ ] **imgproc:** panics first, then rounding and fixed-point paths, filters, geometry, histograms, feature detection
+- [x] **core** (v0.13.0): integer arithmetic and conversions, flags and edge cases, DFT output
+- [x] **imgproc** (v0.13.0): panics first, then rounding and fixed-point paths, filters, geometry, histograms, feature detection
 - [ ] **features2d:** ORB pyramid and keypoint selection, ORB options, FAST, matching and drawing
 - [ ] **video:** input validation, pyramid storage
 - [ ] **calib3d:** wrong `solve_pnp` results first, then extrinsic guess, homography and RANSAC refinement, undistortion
