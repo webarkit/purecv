@@ -1,0 +1,2 @@
+# Raw OpenCV output fixtures: never convert line endings.
+*.bin binary

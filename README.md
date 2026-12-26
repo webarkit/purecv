@@ -62,19 +62,20 @@ Unlike existing wrappers, **PureCV** is a native rewrite. It aims to provide:
 - **Logging** (OpenCV-style): a `cv::utils::logging`-compatible facade over the [`log`](https://crates.io/crates/log) crate — a 7-level `LogLevel` with `set_log_level`/`get_log_level`, per-subsystem `tags`, `cv_log_*!` macros, and `cv_bail!`/`cv_err!` log-and-return helpers used throughout `core` to report invalid input (wrong dimensions, channel mismatches, …). Bring your own backend (`env_logger`, `tracing`, …) or call `init_basic_logger()` for quick stdout output.
 - **Mathematical Constants:** OpenCV-compatible constants — `CV_PI`, `CV_PI_2`, `CV_2PI`, `CV_PI_4`, `CV_LOG2`, `CV_LN2`, `CV_E`, `CV_LN10`, `CV_SQRT2` — backed by `core::f64::consts` for maximum precision (available under `no_std`).
 - **ndarray Interop:** Optional, zero-cost conversions to/from `ndarray::Array3` via the `ndarray` feature flag.
-- **SIMD Acceleration** (`simd` feature): Trait-based dispatch via `pulp` for `f32`, `f64`, and `u8` types. Accelerated operations include `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, `dot`, `sum`, `add_weighted`, `convert_scale_abs`, `magnitude`, `simd_row_min_max`, `simd_min_max_col`, `simd_gaussian_5tap_h/v`, and `simd_remap_bilinear_row`/`simd_remap_nearest_row`. Falls back to scalar loops at zero cost when disabled.
+- **SIMD Acceleration** (`simd` feature): Trait-based dispatch via `pulp` for `f32`, `f64`, and `u8` types. Accelerated operations include `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, `dot`, `sum`, `add_weighted`, `convert_scale_abs`, `magnitude`, `simd_row_min_max`, and `simd_min_max_col`. Falls back to scalar loops at zero cost when disabled.
 
 ### `purecv-imgproc`
-- **Color Conversions:** High-performance `cvt_color` supporting RGB, BGR, Gray, RGBA, BGRA and more. Up to **6.6× speedup** with Parallel + SIMD. SIMD-accelerated paths (`simd` feature) use fixed-point integer arithmetic (coefficients 77/150/29 ≈ 0.299/0.587/0.114 × 256) for all `*_to_gray` conversions — portable to x86 SSE/AVX, ARM NEON, and WASM `simd128` via `pulp`.
+- **Color Conversions:** High-performance `cvt_color` supporting RGB, BGR, Gray, RGBA, BGRA and more. Up to **6.6× speedup** with Parallel + SIMD. All `*_to_gray` conversions use OpenCV's 15-bit fixed-point arithmetic (coefficients 9798/19235/3735 ≈ 0.299/0.587/0.114 × 32768) and equal `cv::cvtColor` on every `u8` triple, with or without the `simd` feature; the SIMD-accelerated paths are portable to x86 SSE/AVX, ARM NEON, and WASM `simd128` via `pulp`.
 - **Edge Detection:** `canny`, `sobel`, `scharr`, `laplacian`. Optimized `fast_deriv_3x3` kernel delivers up to **12× speedup** with Parallel. For `f32` inputs, the `pulp`-powered `simd_deriv_3x3_row_f32` interior kernel adds a further **1.5× boost**, reaching **22× total speedup** (28.59 ms → 1.28 ms) with Parallel + SIMD — the highest combined speedup in the project.
 - **Filtering:** `blur`, `box_filter`, `gaussian_blur`, `median_blur`, `bilateral_filter`. The bilateral filter achieves **7.1× speedup** with Parallel (1.43 s → 202 ms on 512×512); SIMD provides no additional gain due to the non-vectorizable per-pixel exponential weight computation.
 - **Morphology:** `erode`, `dilate`, `morph_op` (supports Rect, Cross, Ellipse kernels) and `get_structuring_element`. Features a **separable SIMD fast-path** for rectangular kernels using `simd_row_min_max` and `simd_min_max_col` for `f32`, `f64`, and `u8`.
-- **Pyramids:** `pyr_down`, `pyr_up` (Gaussian 5x5 kernel), and `build_pyramid`. `pyr_down` is fully SIMD-accelerated via `simd_gaussian_5tap_h` and `simd_gaussian_5tap_v`, providing significant speedups for multi-channel images.
+- **Pyramids:** `pyr_down`, `pyr_up` (Gaussian 5x5 kernel), and `build_pyramid`. Both follow OpenCV's `pyrDown_` / `pyrUp_` edge rules for `u8`, `u16`, `i16`, `f32` and `f64`: integer depths sum in `i32` and round, float depths sum in `f32` / `f64` without rounding, and both passes run row by row with Rayon when the `parallel` feature is on.
 - **Thresholding:** `threshold` with all 5 OpenCV-compatible types (`BINARY`, `BINARY_INV`, `TRUNC`, `TOZERO`, `TOZERO_INV`). SIMD-accelerated fast path for `u8`, `f32`, and `f64` via the `SimdElement::simd_threshold()` trait method. Works seamlessly with `parallel` feature for row-level Rayon dispatch.
-- **Feature Detection:** `corner_harris`, `corner_min_eigen_val` (Shi-Tomasi), `good_features_to_track`, `corner_sub_pix` refinement, and structure tensor computation via `corner_eigen_vals_and_vecs`. Supports both Harris and Shi-Tomasi responses with non-maximum suppression.
+- **Feature Detection:** `corner_harris`, `corner_min_eigen_val` (Shi-Tomasi), `good_features_to_track` (`good_features_to_track_with` adds a mask, the gradient size and the corner responses), `corner_sub_pix` refinement, and structure tensor computation via `corner_eigen_vals_and_vecs`. Supports both Harris and Shi-Tomasi responses with non-maximum suppression.
 - **Hough Transform:** Standard (`hough_lines`) and Probabilistic (`hough_lines_p`) line detection, plus Hough Circle Transform (`hough_circles`) using internally computed Sobel gradients. Fully parallelized via the `parallel` feature.
-- **Resizing:** `resize` function utilizing high-performance bilinear interpolation, fully compatible with `parallel` Rayon multi-threading.
-- **Geometric Transformations:** `remap` (with bilinear and nearest-neighbor interpolation) and `warp_perspective` (perspective transformations) fully parallelized and SIMD-accelerated.
+- **Resizing:** `resize` and `resize_with` (explicit size or `fx`/`fy` scale factors, `Linear`, `Nearest`, `NearestExact`, `Area`, `Cubic` or `Lanczos4`). `Linear` follows OpenCV's `INTER_LINEAR`: 11-bit fixed-point coefficients for `u8`, `f32` blending with half-to-even rounding for `u16`/`i16`, unrounded `f32`/`f64`, and OpenCV's 2x2 average for an exact 2x downscale. Rows run in parallel with Rayon when the `parallel` feature is on.
+- **Geometric Transformations:** `remap` / `remap_with` (bilinear or nearest-neighbor, planar or two-channel `f32` maps, absolute or relative with `WARP_RELATIVE_MAP`) and `warp_perspective` / `warp_perspective_with` (perspective transformations, `WarpFlags` for `WARP_INVERSE_MAP`). `Linear` follows OpenCV's `INTER_LINEAR`: coordinates quantised to 1/32 pixel, 15-bit fixed-point weights for `u8`, `f32` blending with half-to-even rounding for `u16`/`i16`, unrounded `f32`/`f64`; `BorderTypes::Transparent` leaves out-of-image pixels untouched; `remap_into` and `warp_perspective_into` write into an existing matrix and so keep its pixels there. OpenCV's fixed-point `CV_16SC2` maps and `convertMaps` are not supported yet. Rows run in parallel with Rayon when the `parallel` feature is on.
+- **Sub-pixel Sampling:** `get_rect_sub_pix` extracts a patch around a sub-pixel centre, `u8` to `u8`, `u8` to `f32` or `f32` to `f32`, with 1 or 3 channels. It follows OpenCV's `getRectSubPix` (its generic path, without Intel IPP) bit for bit, including the fixed-point rounding of the `u8` output and the replicated border.
 - **Histograms & Contrast:** `calc_hist` (multi-dimensional, uniform or non-uniform bins, optional mask and accumulation) and `calc_back_project` for histogram back-projection; `compare_hist` with all 6 OpenCV comparison methods (`Correl`, `ChiSqr`, `ChiSqrAlt`, `Intersection`, `Bhattacharyya`, `KullbackLeibler`), SIMD-accelerated via the `simd` feature; `equalize_hist` for global histogram equalization; and `Clahe` (Contrast Limited Adaptive Histogram Equalization) for `u8`/`u16` images. `calc_hist`, `calc_back_project`, `equalize_hist`, and `Clahe` are all parallelized via the `parallel` feature.
 
 ### `purecv-features2d`
@@ -103,7 +104,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-purecv = "0.12"
+purecv = "0.13"
 ```
 
 PureCV's minimum supported Rust version (MSRV) is **1.88**.
@@ -121,13 +122,13 @@ PureCV's minimum supported Rust version (MSRV) is **1.88**.
 ### `no_std` / embedded support
 
 Build with `--no-default-features` to run on bare-metal targets such as the
-ESP32 (`purecv = { version = "0.12", default-features = false }`). Only `core`
+ESP32 (`purecv = { version = "0.13", default-features = false }`). Only `core`
 and `alloc` are required (an allocator must be provided by the target).
 
 | Module | `no_std` | Notes |
 |--------|----------|-------|
 | `core` | ✅ | Full support. `get_tick_count`/`get_tick_frequency` and the thread-local RNG (`randu`/`randn`/`rand_shuffle`) require `std`. |
-| `imgproc` | ✅ | Scalar fallbacks. `hough_lines_p` requires `std` (uses the thread-local RNG); `hough_lines` works without. |
+| `imgproc` | ✅ | Scalar fallbacks. `hough_lines_p` seeds its own RNG like OpenCV, so it works without `std` too. |
 | `calib3d` | ✅ | Full support (RANSAC uses a self-contained PRNG). |
 | `video` | ✅ | Full support. Optical-flow pyramids are heap-heavy — size images for your device's RAM. |
 | `features2d` | ❌ | Requires `std` for now. |
@@ -137,7 +138,7 @@ features gives the scalar, single-threaded code paths.
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", default-features = false }
+purecv = { version = "0.13", default-features = false }
 ```
 
 ```rust
@@ -166,14 +167,14 @@ To enable the `ndarray` feature:
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", features = ["ndarray"] }
+purecv = { version = "0.13", features = ["ndarray"] }
 ```
 
 To enable SIMD + Parallel for maximum performance:
 
 ```toml
 [dependencies]
-purecv = { version = "0.12", features = ["parallel", "simd"] }
+purecv = { version = "0.13", features = ["parallel", "simd"] }
 ```
 
 ### Usage Example
@@ -432,8 +433,8 @@ Progress is tracked in [#268](https://github.com/webarkit/purecv/issues/268) (pa
 [parity milestone](https://github.com/webarkit/purecv/milestone/8).
 
 - [x] **Shared foundations** (v0.12.0): OpenCV-style saturation and rounding (`saturate_cast`, [#189](https://github.com/webarkit/purecv/issues/189)), the `cv::RNG` generator ([#225](https://github.com/webarkit/purecv/issues/225)), a Levenberg-Marquardt solver (`LmSolver`, [#135](https://github.com/webarkit/purecv/issues/135))
-- [ ] **core:** integer arithmetic and conversions, flags and edge cases, DFT output
-- [ ] **imgproc:** panics first, then rounding and fixed-point paths, filters, geometry, histograms, feature detection
+- [x] **core** (v0.13.0): integer arithmetic and conversions, flags and edge cases, DFT output
+- [x] **imgproc** (v0.13.0): panics first, then rounding and fixed-point paths, filters, geometry, histograms, feature detection
 - [ ] **features2d:** ORB pyramid and keypoint selection, ORB options, FAST, matching and drawing
 - [ ] **video:** input validation, pyramid storage
 - [ ] **calib3d:** wrong `solve_pnp` results first, then extrinsic guess, homography and RANSAC refinement, undistortion

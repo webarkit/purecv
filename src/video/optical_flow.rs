@@ -229,7 +229,7 @@ pub fn build_optical_flow_pyramid(
                 .to_string(),
         ));
     }
-    let levels = build_f32_pyramid(img.convert_to::<f32>()?, max_level, win_size)?;
+    let levels = build_f32_pyramid(img, max_level, win_size)?;
     let (dx, dy) = if with_derivatives {
         compute_derivatives(&levels)?
     } else {
@@ -270,23 +270,26 @@ fn validate_lk_matrix<T>(image: &Matrix<T>) -> Result<()> {
     Ok(())
 }
 
-/// Move the converted image into level zero and downsample while the next level
-/// would still be strictly larger than `win_size` in both dimensions.
+/// Build the levels on `u8` with [`pyr_down`] and convert each level to `f32`,
+/// downsampling while the next level would still be strictly larger than `win_size` in
+/// both dimensions.
 ///
-/// This is the level rule of `buildOpticalFlowPyramid`
-/// ([`lkpyramid.cpp` L811-L816](https://github.com/opencv/opencv/blob/4.10.0/modules/video/src/lkpyramid.cpp#L811-L816)):
-/// after building level `L`, it forms `(sz.width + 1) / 2, (sz.height + 1) / 2`
-/// and returns `L` when either value is `<= winSize`. The raw-image LK path
-/// therefore uses the same cutoff and produces the same levels.
+/// OpenCV builds the LK pyramid on the 8-bit image itself: `buildOpticalFlowPyramid`
+/// calls `pyrDown` on levels of the image's own type with its default `BORDER_REFLECT_101`
+/// ([`lkpyramid.cpp` L770-L816](https://github.com/opencv/opencv/blob/4.10.0/modules/video/src/lkpyramid.cpp#L770-L816)).
+/// This is also its level rule: after building level `L`, it forms
+/// `(sz.width + 1) / 2, (sz.height + 1) / 2` and returns `L` when either value is
+/// `<= winSize`. The raw-image LK path therefore uses the same cutoff and produces the
+/// same levels.
 fn build_f32_pyramid(
-    img: Matrix<f32>,
+    img: &Matrix<u8>,
     max_level: usize,
     win_size: Size2i,
 ) -> Result<Vec<Matrix<f32>>> {
     let mut levels = Vec::new();
-    levels.push(img);
-    for i in 0..max_level {
-        let prev = &levels[i];
+    levels.push(img.convert_to::<f32>()?);
+    let mut prev = Cow::Borrowed(img);
+    for _ in 0..max_level {
         let next_rows = prev.rows.div_ceil(2);
         let next_cols = prev.cols.div_ceil(2);
         if next_rows <= win_size.height as usize || next_cols <= win_size.width as usize {
@@ -294,8 +297,9 @@ fn build_f32_pyramid(
         }
         // OpenCV's generic pyrDown maps against the level's own dimensions
         // with its default Reflect101 border; pyrBorder only controls padding.
-        let next = pyr_down(prev, None, BorderTypes::Reflect101)?;
-        levels.push(next);
+        let next = pyr_down(prev.as_ref(), None, BorderTypes::Reflect101)?;
+        levels.push(next.convert_to::<f32>()?);
+        prev = Cow::Owned(next);
     }
     Ok(levels)
 }
@@ -950,11 +954,7 @@ pub fn calc_optical_flow_pyramid_lk(
     // [L1374-L1392](https://github.com/opencv/opencv/blob/4.10.0/modules/video/src/lkpyramid.cpp#L1374-L1392)).
     let build = |image: &Matrix<u8>| -> Result<OpticalFlowPyramid> {
         Ok(OpticalFlowPyramid {
-            levels: build_f32_pyramid(
-                image.convert_to::<f32>()?,
-                max_level.max(0) as usize,
-                win_size,
-            )?,
+            levels: build_f32_pyramid(image, max_level.max(0) as usize, win_size)?,
             dx: Vec::new(),
             dy: Vec::new(),
             pyr_border: BorderTypes::Reflect101,

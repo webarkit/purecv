@@ -34,7 +34,7 @@
  *
  */
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{format, string::ToString, vec::Vec};
 // `vec!` is only used by the SIMD-only separable kernel below.
 #[cfg(feature = "simd")]
 use alloc::vec;
@@ -43,10 +43,12 @@ use num_traits::Float;
 
 use crate::core::arithm;
 use crate::core::error::{PureCvError, Result};
+use crate::core::saturate::{SaturateCast, SaturatingOps};
 use crate::core::simd::SimdElement;
 use crate::core::types::{BorderTypes, Point, Size};
 use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
+use crate::imgproc::filter::reject_borders;
 use num_traits::{Bounded, FromPrimitive, Num, ToPrimitive};
 
 #[cfg(feature = "parallel")]
@@ -178,9 +180,12 @@ pub fn get_structuring_element(
             MorphShapes::Ellipse => {
                 let dy = ii - r;
                 if dy.abs() <= r {
-                    let dx = (c as f64
-                        * ((r as f64 * r as f64 - dy as f64 * dy as f64) * inv_r2).sqrt())
-                        as i32;
+                    // saturate_cast<int>: rounded half to even, as OpenCV. The radicand is
+                    // computed in i64: `r * r` overflows i32 once r > 46340.
+                    let (r64, dy64) = (i64::from(r), i64::from(dy));
+                    let dx = i32::saturate_from_f64(
+                        c as f64 * Float::sqrt(((r64 * r64 - dy64 * dy64) as f64) * inv_r2),
+                    );
                     let j1 = (c - dx).max(0);
                     let j2 = (c + dx + 1).min(ksize.width as i32);
                     (j1, j2)
@@ -362,8 +367,8 @@ where
     let row_stride = cols * channels;
 
     // Step 1: Horizontal min/max into `tmp`
-    // We pad each source row by kcols-1 elements using border interpolation,
-    // then run simd_row_min_max across the padded row.
+    // We pad each source row by kcols-1 pixels (`(kcols-1) * channels` elements) using
+    // border interpolation, then run simd_row_min_max across the padded row.
     let mut tmp = vec![
         if is_erode {
             T::max_value()
@@ -374,9 +379,11 @@ where
     ];
 
     let process_row_h = |row: usize, dst_row: &mut [T]| {
+        // Padding widths in pixels; the buffer is indexed in elements.
         let pad_left = ax as usize;
         let pad_right = (kcols as i32 - 1 - ax) as usize;
-        let padded_len = pad_left + cols * channels + pad_right;
+        let left_len = pad_left * channels;
+        let padded_len = (pad_left + cols + pad_right) * channels;
         let mut padded = vec![
             if is_erode {
                 T::max_value()
@@ -389,7 +396,7 @@ where
         // Fill padded buffer
         for col in 0..cols {
             for ch in 0..channels {
-                padded[pad_left + col * channels + ch] =
+                padded[left_len + col * channels + ch] =
                     *src.get(row, col, ch).unwrap_or(&T::default());
             }
         }
@@ -412,7 +419,7 @@ where
             for ch in 0..channels {
                 let bc = border_interpolate(src_col, cols as i32, border_type);
                 if bc >= 0 {
-                    padded[(pad_left + cols * channels) + i * channels + ch] =
+                    padded[left_len + cols * channels + i * channels + ch] =
                         *src.get(row, bc as usize, ch).unwrap_or(&T::default());
                 }
             }
@@ -535,6 +542,41 @@ where
 //  Erode & Dilate
 // ---------------------------------------------------------------------------
 
+/// OpenCV's substitute for an empty kernel in `morphOp`: a `(1 + 2 * iterations)`-square
+/// rectangle anchored at `(iterations, iterations)`, applied once.
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L960-L965>
+fn empty_kernel_substitute(iterations: usize) -> Result<(Matrix<u8>, Point<i32>)> {
+    // Checked before anything is allocated: the side must not overflow, the anchor must fit
+    // in i32 and the area in usize. Sizes that can be represented are not refused, as
+    // OpenCV would allocate them.
+    let too_large = || {
+        PureCvError::InvalidInput(format!(
+            "An empty kernel with {iterations} iterations needs a rectangle too large to represent"
+        ))
+    };
+    let anchor = i32::try_from(iterations).map_err(|_| too_large())?;
+    let side = iterations
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(too_large)?;
+    side.checked_mul(side).ok_or_else(too_large)?;
+    let kernel =
+        get_structuring_element(MorphShapes::Rect, Size::new(side, side), Point::new(-1, -1))?;
+    Ok((kernel, Point::new(anchor, anchor)))
+}
+
+/// Rejects Wrap and Transparent for `erode` and `dilate`, except with a 1x1 kernel.
+fn reject_morph_borders(name: &str, kernel: &Matrix<u8>, border_type: BorderTypes) -> Result<()> {
+    if kernel.rows == 1 && kernel.cols == 1 {
+        return Ok(());
+    }
+    reject_borders(
+        name,
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )
+}
+
 /// Erodes an image by using a specific structuring element.
 ///
 /// The function erodes the source image using the specified structuring
@@ -548,8 +590,23 @@ where
 /// * `iterations`  - Number of times erosion is applied.
 /// * `border_type` - Border extrapolation method.
 ///
+/// An empty `kernel` means a 3x3 rectangle: as OpenCV, `iterations` passes of it run as
+/// one pass of a `(1 + 2 * iterations)`-square rectangle anchored at its centre.
+///
 /// # Errors
-/// Returns an error if the kernel is empty.
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// Both borders are accepted when `iterations` is 0, where the source is returned, and when the
+/// kernel is 1x1: OpenCV copies the source in both cases, before any border is used
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L954-L958>).
+/// This function returns the source for a 1x1 kernel only when its value is not 0.
+///
+/// It also returns `InvalidInput` when `kernel` is empty and `iterations` needs a rectangle too
+/// large to represent.
 pub fn erode<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -560,13 +617,13 @@ pub fn erode<T>(
 where
     T: Default + Clone + Copy + PartialOrd + Send + Sync + Bounded + SimdElement + 'static,
 {
-    if kernel.data.is_empty() {
-        return Err(PureCvError::InvalidInput(
-            "Kernel must not be empty".to_string(),
-        ));
-    }
     if iterations == 0 {
         return Ok(src.clone());
+    }
+    reject_morph_borders("erode", kernel, border_type)?;
+    if kernel.data.is_empty() {
+        let (k, a) = empty_kernel_substitute(iterations)?;
+        return morph_op(src, &k, a, border_type, true);
     }
 
     let mut current = morph_op(src, kernel, anchor, border_type, true)?;
@@ -589,8 +646,21 @@ where
 /// * `iterations`  - Number of times dilation is applied.
 /// * `border_type` - Border extrapolation method.
 ///
+/// An empty `kernel` means a 3x3 rectangle, as in [`erode`].
+///
 /// # Errors
-/// Returns an error if the kernel is empty.
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// Both borders are accepted when `iterations` is 0, where the source is returned, and when the
+/// kernel is 1x1: OpenCV copies the source in both cases, before any border is used
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L954-L958>).
+/// This function returns the source for a 1x1 kernel only when its value is not 0.
+///
+/// It also returns `InvalidInput` as [`erode`] does for an empty kernel.
 pub fn dilate<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -601,13 +671,13 @@ pub fn dilate<T>(
 where
     T: Default + Clone + Copy + PartialOrd + Send + Sync + Bounded + SimdElement + 'static,
 {
-    if kernel.data.is_empty() {
-        return Err(PureCvError::InvalidInput(
-            "Kernel must not be empty".to_string(),
-        ));
-    }
     if iterations == 0 {
         return Ok(src.clone());
+    }
+    reject_morph_borders("dilate", kernel, border_type)?;
+    if kernel.data.is_empty() {
+        let (k, a) = empty_kernel_substitute(iterations)?;
+        return morph_op(src, &k, a, border_type, false);
     }
 
     let mut current = morph_op(src, kernel, anchor, border_type, false)?;
@@ -645,6 +715,12 @@ where
 /// | [`MorphTypes::Gradient`]   | dilate(src) − erode(src)   |
 /// | [`MorphTypes::TopHat`]     | src − open(src)            |
 /// | [`MorphTypes::BlackHat`]   | close(src) − src           |
+///
+/// # Errors
+///
+/// Every operation goes through [`erode`] and [`dilate`], so it returns their errors: see
+/// [`erode`] for the rejected borders and the two exceptions. The message names the function
+/// that rejected the call, `erode` or `dilate`.
 pub fn morphology_ex<T>(
     src: &Matrix<T>,
     op: MorphTypes,
@@ -665,6 +741,7 @@ where
         + ToPrimitive
         + FromPrimitive
         + SimdElement
+        + SaturatingOps
         + 'static,
 {
     match op {

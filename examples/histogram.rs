@@ -121,11 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bp_scale = if max_bin > 0.0 { 255.0 / max_bin } else { 1.0 };
     let back_projected =
         calc_back_project(&[&mat_gray], &[0], &hist_size, &hist, &ranges, bp_scale)?;
-    let mut bp_u8 = Matrix::<u8>::new(back_projected.rows, back_projected.cols, 1);
-    for (dst, &src) in bp_u8.data.iter_mut().zip(back_projected.data.iter()) {
-        *dst = src.clamp(0.0, 255.0) as u8;
-    }
-    save_matrix_gray(&bp_u8, "examples/data/out/output_back_project.png")?;
+    save_matrix_gray(&back_projected, "examples/data/out/output_back_project.png")?;
 
     // --- compare_hist ---
     //

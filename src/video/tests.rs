@@ -2791,4 +2791,108 @@ mod video_tests {
             }
         }
     }
+
+    // ------------------------------------------------------------------
+    // D5 (#238): the LK pyramid is built on u8 and must stay byte-identical
+    // ------------------------------------------------------------------
+
+    /// Dev's LK pyramid applied `pyr_down::<f32>` to the converted image, and that
+    /// `pyr_down` summed the 5x5 binomial in f64 and rounded `sum / 256` to an integer
+    /// (`f64::round`, Reflect101 borders). This is a test-local copy of that formula, so the
+    /// oracle does not depend on the library code that changed.
+    fn dev_rounded_f32_pyr_down(src: &Matrix<f32>) -> Matrix<f32> {
+        use crate::core::utils::border_interpolate;
+        let (rows, cols) = (src.rows, src.cols);
+        let (dst_rows, dst_cols) = (rows.div_ceil(2), cols.div_ceil(2));
+        let w = [1.0f64, 4.0, 6.0, 4.0, 1.0];
+        let at = |r: i32, c: i32| -> f64 {
+            let r = border_interpolate(r, rows as i32, BorderTypes::Reflect101) as usize;
+            let c = border_interpolate(c, cols as i32, BorderTypes::Reflect101) as usize;
+            f64::from(src.data[r * cols + c])
+        };
+        let mut data = Vec::with_capacity(dst_rows * dst_cols);
+        for dr in 0..dst_rows as i32 {
+            for dc in 0..dst_cols as i32 {
+                let mut sum = 0.0f64;
+                for (ky, wy) in w.iter().enumerate() {
+                    let mut h = 0.0f64;
+                    for (kx, wx) in w.iter().enumerate() {
+                        h += at(2 * dr + ky as i32 - 2, 2 * dc + kx as i32 - 2) * wx;
+                    }
+                    sum += h * wy;
+                }
+                data.push((sum / 256.0).round() as f32);
+            }
+        }
+        Matrix::from_vec(dst_rows, dst_cols, 1, data)
+    }
+
+    /// Levels the old way: convert to f32, then the rounded f32 `pyr_down` with the
+    /// `buildOpticalFlowPyramid` level cutoff.
+    fn dev_lk_levels(img: &Matrix<u8>, win: Size2i, max_level: usize) -> Vec<Matrix<f32>> {
+        let mut levels = vec![img.convert_to::<f32>().unwrap()];
+        for _ in 0..max_level {
+            let prev = levels.last().unwrap();
+            if prev.rows.div_ceil(2) <= win.height as usize
+                || prev.cols.div_ceil(2) <= win.width as usize
+            {
+                break;
+            }
+            let next = dev_rounded_f32_pyr_down(prev);
+            levels.push(next);
+        }
+        levels
+    }
+
+    #[test]
+    fn test_lk_pyramid_on_u8_is_byte_identical_to_the_rounded_f32_levels() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        };
+        for (rows, cols, win, max_level) in [
+            (37, 29, 3, 1),
+            (37, 29, 3, 4),
+            (29, 37, 3, 4),
+            (64, 48, 3, 5),
+            (64, 48, 7, 5),
+            (33, 33, 3, 0),
+            (33, 33, 3, 3),
+            (8, 9, 3, 2),
+        ] {
+            let data: Vec<u8> = (0..rows * cols).map(|_| next()).collect();
+            let img = Matrix::from_vec(rows, cols, 1, data);
+            let win = Size2i::new(win, win);
+            let pyr = build_optical_flow_pyramid(
+                &img,
+                win,
+                max_level,
+                false,
+                BorderTypes::Reflect101,
+                BorderTypes::Constant,
+            )
+            .unwrap();
+            let expected = dev_lk_levels(&img, win, max_level);
+            assert_eq!(
+                pyr.levels.len(),
+                expected.len(),
+                "{rows}x{cols} max_level {max_level}"
+            );
+            for (i, (got, want)) in pyr.levels.iter().zip(&expected).enumerate() {
+                assert_eq!((got.rows, got.cols), (want.rows, want.cols), "level {i}");
+                let same = got
+                    .data
+                    .iter()
+                    .zip(&want.data)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same,
+                    "{rows}x{cols} max_level {max_level}: level {i} differs"
+                );
+            }
+        }
+    }
 }

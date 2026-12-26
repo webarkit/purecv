@@ -110,6 +110,14 @@ pub struct Mat {
     inner: DynamicMatrix,
 }
 
+/// Internal helper: the error for an op that takes only `u8` and `f32` Mats.
+fn unsupported_depth(mat: &Mat, op_name: &str) -> JsError {
+    JsError::new(&format!(
+        "{op_name} requires u8 or f32 depth, but Mat has depth '{}'",
+        mat.inner.depth_name()
+    ))
+}
+
 /// Internal helper: require f32 depth, return `&Matrix<f32>` or a JsError.
 fn require_f32<'a>(mat: &'a Mat, op_name: &str) -> Result<&'a Matrix<f32>, JsError> {
     mat.inner.as_matrix_f32().ok_or_else(|| {
@@ -904,11 +912,13 @@ fn color_code_from_i32(code: i32) -> Result<ColorConversionCode, JsError> {
 /// Codes (integer):
 ///   0 = BGR2GRAY, 1 = RGB2GRAY, 2 = BGRA2GRAY, 3 = RGBA2GRAY,
 ///   4 = GRAY2RGB, 5 = GRAY2BGR, 6 = GRAY2RGBA, 7 = GRAY2BGRA.
+///
+/// Throws if the number of channels does not match the code or the image is empty.
 #[wasm_bindgen(js_name = "cvtColor")]
 pub fn convert_color(src: &Mat, code: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "cvtColor")?;
     let cc = color_code_from_i32(code)?;
-    let result = cvt_color(m, cc).map_err(JsError::new)?;
+    let result = cvt_color(m, cc).map_err(|e| JsError::new(&format!("{e}")))?;
     Ok(Mat {
         inner: DynamicMatrix {
             data: DynamicData::U8(result),
@@ -996,10 +1006,14 @@ fn border_type_from_i32(bt: i32) -> Result<BorderTypes, JsError> {
     }
 }
 
-/// Canny edge detection.  Input must be single-channel f32.
-/// Returns a u8 edge map.
+/// Canny edge detection, as OpenCV's `Canny` (and `cv.Canny` in opencv.js).
 ///
-/// * `aperture_size` – Sobel kernel size (default: 3).
+/// Input must be an 8-bit (u8) single-channel Mat; other depths are rejected, so convert an
+/// f32 Mat first with `convertTo("u8")`. Returns a u8 edge map (255 on edges, 0 elsewhere).
+///
+/// * `aperture_size` – Sobel kernel size: 3, 5, 7, or -1 for Scharr. For 7 the thresholds are
+///   divided by 16, as OpenCV does. As in OpenCV, -1 is only accepted with `l2_gradient`
+///   set to true.
 /// * `l2_gradient`   – Use L₂ norm (true) or L₁ norm (false).
 #[wasm_bindgen(js_name = "canny")]
 pub fn canny(
@@ -1009,7 +1023,7 @@ pub fn canny(
     aperture_size: i32,
     l2_gradient: bool,
 ) -> Result<Mat, JsError> {
-    let m = require_f32(src, "canny")?;
+    let m = require_u8(src, "canny")?;
     let result = edge::canny(m, threshold1, threshold2, aperture_size, l2_gradient)
         .map_err(|e| JsError::new(&format!("{e}")))?;
     Ok(Mat {
@@ -1096,7 +1110,25 @@ fn interpolation_flags_from_i32(val: i32) -> Result<purecv::imgproc::Interpolati
     }
 }
 
-/// Applies a generic geometrical transformation to an image.
+/// Applies a generic geometrical transformation to an image, as OpenCV's `remap` with two
+/// `CV_32FC1` maps: `dst(x, y) = src(map1(x, y), map2(x, y))`.
+///
+/// * `src`           – Image of u8, f32 or f64 depth, any number of channels.
+/// * `map1`, `map2`  – The x and the y source coordinate of each output pixel: two f32 Mats of one
+///   channel and of the same size, which is the size of the output. OpenCV's two-channel maps
+///   and relative maps (`WARP_RELATIVE_MAP`) are not supported here
+///   ([#307](https://github.com/webarkit/purecv/issues/307)), nor are its fixed-point maps
+///   ([#306](https://github.com/webarkit/purecv/issues/306)).
+/// * `interpolation` – Nearest (0) or linear (1); any other value is an error.
+/// * `border_mode`   – Border interpolation (integer). Transparent (5) leaves the pixels whose
+///   source point is outside the image at 0, whatever `border_value` is: there is no dst argument
+///   whose pixels could be kept.
+/// * `border_value`  – The value of a constant border (0). For a u8 image it is truncated to an
+///   integer, and one of 256 or more, or of -1 or less, becomes 0, where OpenCV rounds and
+///   saturates.
+///
+/// Returns a Mat of the depth and channels of `src`. The pixels are those of OpenCV, with linear
+/// coordinates quantised to 1/32 pixel.
 #[wasm_bindgen(js_name = "remap")]
 pub fn remap_wasm(
     src: &Mat,
@@ -1156,7 +1188,25 @@ pub fn remap_wasm(
     })
 }
 
-/// Applies a perspective transformation to an image.
+/// Applies a perspective transformation to an image, as OpenCV's `warpPerspective`.
+///
+/// * `src`          – Image of u8, f32 or f64 depth, any number of channels.
+/// * `m`            – The transformation from `src` to the output: a 3x3 Mat of f64 depth. It is
+///   inverted first; `WARP_INVERSE_MAP` (16) is not supported here.
+/// * `dsize_width`, `dsize_height` – Size of the output. If one of them is zero or negative, the
+///   output has the size of `src`, as in OpenCV.
+/// * `flags`        – Interpolation: nearest (0) or linear (1); any other value is an error.
+/// * `border_mode`  – Border interpolation (integer). Transparent (5) leaves the pixels whose
+///   source point is outside the image at 0, whatever `border_value` is: there is no dst argument
+///   whose pixels could be kept.
+/// * `border_value` – The value of a constant border (0). For a u8 image it is truncated to an
+///   integer, and one of 256 or more, or of -1 or less, becomes 0, where OpenCV rounds and
+///   saturates.
+///
+/// An output pixel whose homogeneous coordinate `W` is 0 takes the source point (0, 0), as in
+/// OpenCV, and not the border; with a singular `m` that is every pixel.
+///
+/// Returns a Mat of the depth and channels of `src`.
 #[wasm_bindgen(js_name = "warpPerspective")]
 pub fn warp_perspective_wasm(
     src: &Mat,
@@ -1266,25 +1316,33 @@ pub fn gaussian_blur(
     })
 }
 
-/// Median blur.
+/// Median blur, as OpenCV's `medianBlur` (replicated border).
 ///
-/// * `ksize` – Aperture size (must be odd and > 1).
+/// Accepts `u8` and `f32` Mats; other depths are rejected.
+///
+/// * `ksize` – Aperture size: odd and positive. `1` returns a copy of `src`. `u8` takes 3, 5
+///   and any larger odd size with 1, 3 or 4 channels; `f32` takes only 3 and 5 (and 1).
 #[wasm_bindgen(js_name = "medianBlur")]
 pub fn median_blur(src: &Mat, ksize: i32) -> Result<Mat, JsError> {
-    let m = require_f32(src, "medianBlur")?;
-    let result = filter::median_blur(m, ksize).map_err(|e| JsError::new(&format!("{e}")))?;
+    let err = |e: purecv::core::error::PureCvError| JsError::new(&format!("{e}"));
+    let data = match &src.inner.data {
+        DynamicData::U8(m) => DynamicData::U8(filter::median_blur(m, ksize).map_err(err)?),
+        DynamicData::F32(m) => DynamicData::F32(filter::median_blur(m, ksize).map_err(err)?),
+        _ => return Err(unsupported_depth(src, "medianBlur")),
+    };
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(result),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
-/// Bilateral filter.
+/// Bilateral filter, as OpenCV's `bilateralFilter`.
 ///
-/// * `d`           – Diameter of pixel neighbourhood (-1 = auto from sigma_space).
-/// * `sigma_color` – Filter sigma in the colour space.
-/// * `sigma_space` – Filter sigma in the coordinate space.
+/// Accepts `u8` and `f32` Mats with 1 or 3 channels; other depths and channel counts are
+/// rejected.
+///
+/// * `d`           – Diameter of pixel neighbourhood (<= 0: computed from sigma_space).
+/// * `sigma_color` – Filter sigma in the colour space (<= 0 is taken as 1).
+/// * `sigma_space` – Filter sigma in the coordinate space (<= 0 is taken as 1).
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "bilateralFilter")]
 pub fn bilateral_filter(
@@ -1294,14 +1352,19 @@ pub fn bilateral_filter(
     sigma_space: f64,
     border_type: i32,
 ) -> Result<Mat, JsError> {
-    let m = require_f32(src, "bilateralFilter")?;
     let bt = border_type_from_i32(border_type)?;
-    let result = filter::bilateral_filter(m, d, sigma_color, sigma_space, bt)
-        .map_err(|e| JsError::new(&format!("{e}")))?;
+    let err = |e: purecv::core::error::PureCvError| JsError::new(&format!("{e}"));
+    let data = match &src.inner.data {
+        DynamicData::U8(m) => DynamicData::U8(
+            filter::bilateral_filter(m, d, sigma_color, sigma_space, bt).map_err(err)?,
+        ),
+        DynamicData::F32(m) => DynamicData::F32(
+            filter::bilateral_filter(m, d, sigma_color, sigma_space, bt).map_err(err)?,
+        ),
+        _ => return Err(unsupported_depth(src, "bilateralFilter")),
+    };
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(result),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
@@ -1563,7 +1626,9 @@ pub fn wasm_morphology_ex(
 /// Output size is `((cols+1)/2, (rows+1)/2)`.
 ///
 /// * `src`         – Input image (u8 depth).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer): replicate (1), reflect (2), wrap (3) or
+///   reflect-101 (4). Constant (0), transparent (5) and isolated (16) are rejected, as in
+///   OpenCV's `pyrDown`.
 #[wasm_bindgen(js_name = "pyrDown")]
 pub fn wasm_pyr_down(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "pyrDown")?;
@@ -1581,7 +1646,8 @@ pub fn wasm_pyr_down(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
 /// Output size is `(cols*2, rows*2)`.
 ///
 /// * `src`         – Input image (u8 depth).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer): only reflect-101 (4), OpenCV's
+///   `BORDER_DEFAULT`, is accepted, as in OpenCV's `pyrUp`; any other value is an error.
 #[wasm_bindgen(js_name = "pyrUp")]
 pub fn wasm_pyr_up(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
     let m = require_u8(src, "pyrUp")?;
@@ -1598,7 +1664,8 @@ pub fn wasm_pyr_up(src: &Mat, border_type: i32) -> Result<Mat, JsError> {
 ///
 /// * `src`         – Input image (u8 depth).
 /// * `max_level`   – Maximum level (0-based).
-/// * `border_type` – Border interpolation (integer).
+/// * `border_type` – Border interpolation (integer), as for `pyrDown`: constant (0) is
+///   rejected even when `max_level` is 0, as in OpenCV's `buildPyramid`.
 ///
 /// Returns an array of Mats.
 #[wasm_bindgen(js_name = "buildPyramid")]
@@ -1630,13 +1697,15 @@ pub fn wasm_build_pyramid(
 ///
 /// Input must be a single-channel u8 binary image (e.g. Canny output).
 ///
-/// * `rho`       – Distance resolution of the accumulator in pixels.
-/// * `theta`     – Angle resolution of the accumulator in radians.
+/// * `rho`       – Distance resolution of the accumulator in pixels (finite and positive).
+/// * `theta`     – Angle resolution of the accumulator in radians (finite and positive).
 /// * `threshold` – Accumulator threshold; only lines with enough votes are returned.
 /// * `min_theta` – Minimum angle to check for lines (radians).
-/// * `max_theta` – Maximum angle to check for lines (radians).
+/// * `max_theta` – Maximum angle to check for lines (radians); not below `min_theta`.
 ///
-/// Returns a `Float32Array` of flattened `[rho, theta, rho, theta, ...]` pairs.
+/// Returns a `Float32Array` of flattened `[rho, theta, rho, theta, ...]` pairs, the same as
+/// OpenCV's `HoughLines`. A `rho` or `theta` that is not finite and positive, or
+/// `min_theta > max_theta`, throws (OpenCV does for some of these values only).
 #[wasm_bindgen(js_name = "houghLines")]
 pub fn wasm_hough_lines(
     src: &Mat,
@@ -1657,13 +1726,18 @@ pub fn wasm_hough_lines(
 ///
 /// Input must be a single-channel u8 binary image (e.g. Canny output).
 ///
-/// * `rho`             – Distance resolution of the accumulator in pixels.
-/// * `theta`           – Angle resolution of the accumulator in radians.
+/// * `rho`             – Distance resolution of the accumulator in pixels (finite and positive).
+/// * `theta`           – Angle resolution of the accumulator in radians (finite and positive).
 /// * `threshold`       – Accumulator threshold.
 /// * `min_line_length` – Minimum line length; shorter segments are rejected.
 /// * `max_line_gap`    – Maximum allowed gap between points on the same line.
 ///
-/// Returns an `Int32Array` of flattened `[x1, y1, x2, y2, ...]` quadruples.
+/// Returns an `Int32Array` of flattened `[x1, y1, x2, y2, ...]` quadruples. The result is
+/// deterministic and the same as OpenCV's `HoughLinesP` (the points are visited in the order
+/// of OpenCV's seeded `cv::RNG`, not of the library's random generator). A `rho` or `theta`
+/// that is not finite and positive throws (OpenCV does for some of these values only).
+/// A `rho` so large that there is no radius bin also throws on an image with a non-zero pixel
+/// (OpenCV's votes then write through a null pointer).
 #[wasm_bindgen(js_name = "houghLinesP")]
 pub fn wasm_hough_lines_p(
     src: &Mat,
@@ -1680,18 +1754,25 @@ pub fn wasm_hough_lines_p(
     Ok(segments.into_iter().flat_map(|s| s.into_iter()).collect())
 }
 
-/// Hough Circle Transform (gradient method).
+/// Hough Circle Transform (gradient method, OpenCV's `HOUGH_GRADIENT`).
 ///
 /// Input must be a single-channel u8 grayscale image.
 ///
-/// * `dp`         – Inverse ratio of the accumulator resolution to the image resolution.
+/// * `dp`         – Inverse ratio of the accumulator resolution to the image resolution
+///   (values below 1 are taken as 1).
 /// * `min_dist`   – Minimum distance between the centres of detected circles.
-/// * `param1`     – Higher Canny threshold (gradient magnitude threshold).
-/// * `param2`     – Accumulator threshold for circle centres.
-/// * `min_radius` – Minimum circle radius.
-/// * `max_radius` – Maximum circle radius.
+/// * `param1`     – Higher Canny threshold, rounded as `cvRound`; the lower one is
+///   `max(1, cvRound(param1) / 2)`.
+/// * `param2`     – Accumulator threshold for the circle centres, rounded as `cvRound`.
+/// * `min_radius` – Minimum circle radius (negative values are taken as 0).
+/// * `max_radius` – Maximum circle radius; 0 or less means the largest image dimension, a
+///   value not larger than `min_radius` means `min_radius + 2`, and a negative value returns
+///   only the centres (radius 0).
 ///
-/// Returns a `Float32Array` of flattened `[cx, cy, r, cx, cy, r, ...]` triples.
+/// Returns a `Float32Array` of flattened `[cx, cy, r, cx, cy, r, ...]` triples, the same as
+/// OpenCV's `HoughCircles` (centres at half pixels, sorted by decreasing support). It throws
+/// for an empty image, for `dp`, `min_dist`, `param1` or `param2` not positive, for a NaN `dp`,
+/// and for a number of radius bins outside `i32`, as OpenCV raises an error there.
 #[wasm_bindgen(js_name = "houghCircles")]
 pub fn wasm_hough_circles(
     src: &Mat,
@@ -1717,7 +1798,7 @@ pub fn wasm_hough_circles(
 ///
 /// Returns a 6-channel f32 Mat: (λ1, λ2, x1, y1, x2, y2) per pixel.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator (3, 5, or −1 for Scharr).
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "cornerEigenValsAndVecs")]
@@ -1742,7 +1823,7 @@ pub fn wasm_corner_eigen_vals_and_vecs(
 ///
 /// Returns a single-channel f32 Mat.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator.
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "cornerMinEigenVal")]
@@ -1767,7 +1848,7 @@ pub fn wasm_corner_min_eigen_val(
 ///
 /// Returns a single-channel f32 Mat with the Harris response.
 ///
-/// * `block_size`  – Neighbourhood size (positive odd integer).
+/// * `block_size`  – Neighbourhood size (positive, odd or even).
 /// * `ksize`       – Aperture size for the Sobel operator.
 /// * `k`           – Harris detector free parameter (typically 0.04–0.06).
 /// * `border_type` – Border interpolation (integer).
@@ -1794,7 +1875,7 @@ pub fn wasm_corner_harris(
 ///
 /// Returns a `Float32Array` of flattened `[x, y, x, y, ...]` pairs.
 ///
-/// * `max_corners`          – Maximum number of corners (≤ 0 = unlimited).
+/// * `max_corners`          – Maximum number of corners (0 = unlimited; a negative value is an error).
 /// * `quality_level`        – Fraction of best response below which corners are rejected.
 /// * `min_distance`         – Minimum Euclidean distance between returned corners.
 /// * `block_size`           – Neighbourhood size for the structure tensor.
@@ -1830,12 +1911,14 @@ pub fn wasm_good_features_to_track(
 /// Takes a `Float32Array` of corner coordinates `[x, y, x, y, ...]` and returns
 /// the refined coordinates in the same format.
 ///
+/// Every corner must be inside the image, and the image at least `2 * win + 5` pixels on each side.
+///
 /// * `corners`    – Flattened corner coordinates (must have even length).
 /// * `win_w`      – Half-width of the search window.
 /// * `win_h`      – Half-height of the search window.
 /// * `zero_w`     – Half-width of the dead zone (−1 to disable).
 /// * `zero_h`     – Half-height of the dead zone (−1 to disable).
-/// * `max_count`  – Maximum number of iterations.
+/// * `max_count`  – Maximum number of iterations, limited to 1..=100.
 /// * `epsilon`    – Convergence threshold.
 #[wasm_bindgen(js_name = "cornerSubPix")]
 #[allow(clippy::too_many_arguments)]
@@ -1879,11 +1962,73 @@ pub fn wasm_corner_sub_pix(
     Ok(pts.iter().flat_map(|p| [p.x, p.y]).collect())
 }
 
+/// Extracts a patch around a sub-pixel centre, with bilinear interpolation, as OpenCV's
+/// `getRectSubPix`. Pixels outside the image replicate its border.
+///
+/// * `image`        – Image of u8 or f32 depth, with 1 or 3 channels.
+/// * `patch_width`  – Width of the patch. A side of 0 gives an empty patch, a negative one an error.
+/// * `patch_height` – Height of the patch.
+/// * `center_x`     – Column of the centre of the patch in the image; it can be outside.
+/// * `center_y`     – Row of the centre of the patch in the image; it can be outside.
+/// * `patch_type`   – Depth of the patch: `CV_8U` (0) or `CV_32F` (5). Omitted or negative (-1 in
+///   OpenCV), it is the depth of the image. Only the depth of a type such as `CV_32FC3` (21) is
+///   used: the patch has the channels of the image.
+///
+/// The accepted pairs are u8 to u8 (halves round up: 0.5 gives 1), u8 to f32 and f32 to f32; any
+/// other one is an error, as in OpenCV. An empty image and a centre that is not finite or is
+/// too far away for an `i32` are errors too, where OpenCV's result is undefined.
+///
+/// ```js
+/// const patch  = getRectSubPix(gray, 11, 11, 20.5, 30.25);     // the depth of gray
+/// const patchF = getRectSubPix(gray, 11, 11, 20.5, 30.25, 5);  // f32
+/// ```
+#[wasm_bindgen(js_name = "getRectSubPix")]
+pub fn wasm_get_rect_sub_pix(
+    image: &Mat,
+    patch_width: i32,
+    patch_height: i32,
+    center_x: f32,
+    center_y: f32,
+    patch_type: Option<i32>,
+) -> Result<Mat, JsError> {
+    use purecv::core::types::Point2f;
+    use purecv::imgproc::get_rect_sub_pix;
+
+    let size = Size2i::new(patch_width, patch_height);
+    let center = Point2f::new(center_x, center_y);
+    // As OpenCV: a negative type is the depth of the image.
+    let ddepth = patch_type.filter(|&t| t >= 0).map(|t| MatType(t).depth());
+
+    let data = match (&image.inner.data, ddepth) {
+        (DynamicData::U8(m), None | Some(Depth::CV_8U)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::U8)
+        }
+        (DynamicData::U8(m), Some(Depth::CV_32F)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::F32)
+        }
+        (DynamicData::F32(m), None | Some(Depth::CV_32F)) => {
+            get_rect_sub_pix(m, size, center).map(DynamicData::F32)
+        }
+        _ => {
+            return Err(JsError::new(&format!(
+                "getRectSubPix supports only u8 to u8, u8 to f32 and f32 to f32, but Mat has depth \
+                 '{}' and patch_type is {}",
+                image.inner.depth_name(),
+                patch_type.unwrap_or(-1)
+            )))
+        }
+    }
+    .map_err(|e| JsError::new(&format!("{e}")))?;
+    Ok(Mat {
+        inner: DynamicMatrix { data },
+    })
+}
+
 /// Calculates a feature map for corner detection.
 ///
 /// Returns a single-channel f32 Mat.
 ///
-/// * `ksize`       – Aperture size for the Sobel operator.
+/// * `ksize`       – Aperture size for the Sobel operator: odd, from 1 to 31.
 /// * `border_type` – Border interpolation (integer).
 #[wasm_bindgen(js_name = "preCornerDetect")]
 pub fn wasm_pre_corner_detect(src: &Mat, ksize: i32, border_type: i32) -> Result<Mat, JsError> {
@@ -2834,26 +2979,32 @@ impl Default for MatVector {
 //  JS-side enum constants: Histogram comparison methods
 // ---------------------------------------------------------------------------
 
+/// OpenCV's `HISTCMP_CORREL` (0).
 #[wasm_bindgen(js_name = "HIST_CMP_CORREL")]
 pub fn hist_cmp_correl() -> i32 {
     0
 }
+/// OpenCV's `HISTCMP_CHISQR` (1).
 #[wasm_bindgen(js_name = "HIST_CMP_CHISQR")]
 pub fn hist_cmp_chisqr() -> i32 {
     1
 }
-#[wasm_bindgen(js_name = "HIST_CMP_CHISQR_ALT")]
-pub fn hist_cmp_chisqr_alt() -> i32 {
-    2
-}
+/// OpenCV's `HISTCMP_INTERSECT` (2).
 #[wasm_bindgen(js_name = "HIST_CMP_INTERSECT")]
 pub fn hist_cmp_intersect() -> i32 {
-    3
+    2
 }
+/// OpenCV's `HISTCMP_BHATTACHARYYA` (3), also `HISTCMP_HELLINGER`.
 #[wasm_bindgen(js_name = "HIST_CMP_BHATTACHARYYA")]
 pub fn hist_cmp_bhattacharyya() -> i32 {
+    3
+}
+/// OpenCV's `HISTCMP_CHISQR_ALT` (4).
+#[wasm_bindgen(js_name = "HIST_CMP_CHISQR_ALT")]
+pub fn hist_cmp_chisqr_alt() -> i32 {
     4
 }
+/// OpenCV's `HISTCMP_KL_DIV` (5).
 #[wasm_bindgen(js_name = "HIST_CMP_KL_DIV")]
 pub fn hist_cmp_kl_div() -> i32 {
     5
@@ -2863,9 +3014,9 @@ fn hist_comp_method_from_i32(m: i32) -> Result<HistCompMethods, JsError> {
     match m {
         0 => Ok(HistCompMethods::Correl),
         1 => Ok(HistCompMethods::ChiSqr),
-        2 => Ok(HistCompMethods::ChiSqrAlt),
-        3 => Ok(HistCompMethods::Intersection),
-        4 => Ok(HistCompMethods::Bhattacharyya),
+        2 => Ok(HistCompMethods::Intersection),
+        3 => Ok(HistCompMethods::Bhattacharyya),
+        4 => Ok(HistCompMethods::ChiSqrAlt),
         5 => Ok(HistCompMethods::KullbackLeibler),
         _ => Err(JsError::new(&format!("Unknown hist comp method: {m}"))),
     }
@@ -3108,7 +3259,11 @@ pub fn calc_hist_non_uniform(
 ///   histogram could be `[8]` or `[2, 4]`), so it must be supplied explicitly.
 /// * hist      - Input histogram Mat (CV_32FC1).
 /// * ranges    - Flat array of [min_0, max_0, min_1, max_1, ...] per dimension.
-/// * scale     - Optional scale factor for the output back projection image.
+/// * scale     - Scale factor for the output back projection image.
+///
+/// Returns a single-channel Mat of the images' depth, like OpenCV: u8 images give a u8 Mat
+/// (read it with `dataU8()`) with `hist * scale` rounded and clamped to 0..255, f32 images give
+/// an f32 Mat (`dataF32()`) with the plain product. Pixels outside the ranges are 0.
 #[wasm_bindgen(js_name = "calcBackProjectUniform")]
 pub fn calc_back_project_uniform(
     images: &MatVector,
@@ -3139,7 +3294,7 @@ pub fn calc_back_project_uniform(
     let h = require_f32(hist, "calc_back_project_uniform (hist)")?;
 
     let first = &images.inner[0];
-    let bp = match first {
+    let data = match first {
         DynamicMatrix {
             data: DynamicData::U8(_),
         } => {
@@ -3153,8 +3308,9 @@ pub fn calc_back_project_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::U8(bp)
         }
         DynamicMatrix {
             data: DynamicData::F32(_),
@@ -3169,8 +3325,9 @@ pub fn calc_back_project_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::F32(bp)
         }
         _ => {
             return Err(JsError::new(
@@ -3180,9 +3337,7 @@ pub fn calc_back_project_uniform(
     };
 
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(bp),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
@@ -3195,7 +3350,11 @@ pub fn calc_back_project_uniform(
 ///   histogram could be `[8]` or `[2, 4]`), so it must be supplied explicitly.
 /// * hist      - Input histogram Mat (CV_32FC1).
 /// * ranges    - Array of Float32Arrays containing bin boundaries.
-/// * scale     - Optional scale factor for the output back projection image.
+/// * scale     - Scale factor for the output back projection image.
+///
+/// Returns a single-channel Mat of the images' depth, like OpenCV: u8 images give a u8 Mat
+/// (read it with `dataU8()`) with `hist * scale` rounded and clamped to 0..255, f32 images give
+/// an f32 Mat (`dataF32()`) with the plain product. Pixels outside the ranges are 0.
 #[wasm_bindgen(js_name = "calcBackProjectNonUniform")]
 pub fn calc_back_project_non_uniform(
     images: &MatVector,
@@ -3230,7 +3389,7 @@ pub fn calc_back_project_non_uniform(
     let h = require_f32(hist, "calc_back_project_non_uniform (hist)")?;
 
     let first = &images.inner[0];
-    let bp = match first {
+    let data = match first {
         DynamicMatrix {
             data: DynamicData::U8(_),
         } => {
@@ -3244,8 +3403,9 @@ pub fn calc_back_project_non_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&u8_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::U8(bp)
         }
         DynamicMatrix {
             data: DynamicData::F32(_),
@@ -3260,8 +3420,9 @@ pub fn calc_back_project_non_uniform(
                     ));
                 }
             }
-            histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
-                .map_err(|e| JsError::new(&format!("{e}")))?
+            let bp = histogram::calc_back_project(&f32_mats, channels, hist_size, h, &specs, scale)
+                .map_err(|e| JsError::new(&format!("{e}")))?;
+            DynamicData::F32(bp)
         }
         _ => {
             return Err(JsError::new(
@@ -3271,9 +3432,7 @@ pub fn calc_back_project_non_uniform(
     };
 
     Ok(Mat {
-        inner: DynamicMatrix {
-            data: DynamicData::F32(bp),
-        },
+        inner: DynamicMatrix { data },
     })
 }
 
@@ -3281,7 +3440,8 @@ pub fn calc_back_project_non_uniform(
 ///
 /// * h1     - First input histogram (CV_32FC1).
 /// * h2     - Second input histogram of the same size as h1 (CV_32FC1).
-/// * method - Comparison method: HIST_CMP_CORREL, HIST_CMP_CHISQR, etc.
+/// * method - Comparison method, one of the `HIST_CMP_*` constants, which carry OpenCV's
+///   `HISTCMP_*` values (0 = correlation ... 5 = KL divergence). Any other value is an error.
 #[wasm_bindgen(js_name = "compareHist")]
 pub fn compare_hist(h1: &Mat, h2: &Mat, method: i32) -> Result<f64, JsError> {
     let m1 = require_f32(h1, "compareHist (h1)")?;

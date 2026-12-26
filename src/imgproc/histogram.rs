@@ -35,6 +35,7 @@
  */
 
 use core::cmp::Ordering;
+use core::ops::Shl;
 
 use alloc::{vec, vec::Vec};
 #[allow(unused_imports)]
@@ -45,9 +46,11 @@ use crate::core::error::Result;
 use crate::core::logging::tags;
 use crate::core::types::{BorderTypes, Size2i};
 use crate::core::utils::border_interpolate;
-use crate::core::Matrix;
+use crate::core::{Matrix, SaturateCast};
 use crate::cv_bail;
 use crate::cv_err;
+use crate::imgproc::depth::{depth_of, Depth};
+use crate::imgproc::geometric::cv_round_f32;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -58,14 +61,21 @@ use rayon::prelude::*;
 
 /// Comparison method for `compare_hist`.
 ///
-/// Mirrors OpenCV's `HistCompMethods`.
+/// Mirrors OpenCV's `HistCompMethods`
+/// ([imgproc.hpp L505-L530](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/include/opencv2/imgproc.hpp#L505-L530)),
+/// and the discriminants are OpenCV's: `Correl` = `HISTCMP_CORREL` = 0,
+/// `ChiSqr` = `HISTCMP_CHISQR` = 1, `Intersection` = `HISTCMP_INTERSECT` = 2,
+/// `Bhattacharyya` = `HISTCMP_BHATTACHARYYA` = 3, `ChiSqrAlt` = `HISTCMP_CHISQR_ALT` = 4
+/// and `KullbackLeibler` = `HISTCMP_KL_DIV` = 5. Up to 0.12.0 `ChiSqrAlt`, `Intersection`
+/// and `Bhattacharyya` were 2, 3 and 4. OpenCV's `HISTCMP_HELLINGER` synonym of
+/// `Bhattacharyya` has no variant of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistCompMethods {
     Correl = 0,
     ChiSqr = 1,
-    ChiSqrAlt = 2,
-    Intersection = 3,
-    Bhattacharyya = 4,
+    Intersection = 2,
+    Bhattacharyya = 3,
+    ChiSqrAlt = 4,
     KullbackLeibler = 5,
 }
 
@@ -465,16 +475,54 @@ pub fn calc_hist<T: ToPrimitive + Clone + Default + Send + Sync>(
 /// * `ranges` - One `RangeSpec` per dimension.
 /// * `scale` - Scale factor for the output values.
 ///
-/// Returns a single-channel `Matrix<f32>` of the same size as `images[0]`.
-/// Values are scaled and clamped to `[0.0, 255.0]` matching OpenCV's u8 output range.
-pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
+/// Returns a single-channel matrix of the size and the depth of the images, like
+/// `cv::calcBackProject`
+/// ([histogram.cpp L1610-L1641](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/histogram.cpp#L1610-L1641)).
+/// Each pixel is `saturate_cast<T>(h * scale)`, where `h` is the value of the pixel's bin and
+/// the product is taken in `f32`, or 0 when the pixel is outside `ranges`:
+///
+/// - `u8`, `u16`: rounded to nearest with ties to even, then clamped to the range of the type;
+/// - `f32`: the plain product, neither rounded nor clamped.
+///
+/// One result differs from OpenCV: for `u8` and `u16`, a product of 2³¹ or more gives the
+/// maximum of the type here and 0 in OpenCV on x86, whose `cvRound` overflows `int` (see
+/// [`SaturateCast`]).
+///
+/// # Errors
+///
+/// [`PureCvError::InvalidInput`](crate::core::PureCvError::InvalidInput) for any other depth
+/// (OpenCV: error -210, `StsUnsupportedFormat`), and when the arguments do not describe a
+/// histogram of `hist_size` bins over images of one size.
+///
+/// # Example
+/// ```
+/// use purecv::core::Matrix;
+/// use purecv::imgproc::{calc_back_project, RangeSpec};
+///
+/// let img = Matrix::from_vec(1, 4, 1, vec![0u8, 1, 2, 3]);
+/// let hist = Matrix::from_vec(3, 1, 1, vec![2.5f32, 3.5, 300.0]);
+/// let range = [RangeSpec::Uniform(0.0, 3.0)];
+/// let bp = calc_back_project(&[&img], &[0], &[3], &hist, &range, 1.0).unwrap();
+/// assert_eq!(bp.data, vec![2u8, 4, 255, 0]);
+/// ```
+pub fn calc_back_project<T>(
     images: &[&Matrix<T>],
     channels: &[usize],
     hist_size: &[usize],
     hist: &Matrix<f32>,
     ranges: &[RangeSpec],
     scale: f32,
-) -> Result<Matrix<f32>> {
+) -> Result<Matrix<T>>
+where
+    T: ToPrimitive + SaturateCast + Default + Send + Sync + 'static,
+{
+    if !matches!(depth_of::<T>(), Some(Depth::U8 | Depth::U16 | Depth::F32)) {
+        cv_bail!(
+            tags::IMGPROC,
+            InvalidInput,
+            "calc_back_project: images must be u8, u16 or f32"
+        );
+    }
     let dims = channels.len();
     if dims == 0 {
         cv_bail!(
@@ -523,10 +571,11 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         }
     }
 
-    // Validate channel indices
-    for &ch in channels {
-        let _ = resolve_channel(ch, images)?;
-    }
+    // Resolved once per call, not per pixel: the image and the local channel of each dimension.
+    let sources = channels
+        .iter()
+        .map(|&ch| resolve_channel(ch, images).map(|(img, local_ch)| (images[img], local_ch)))
+        .collect::<Result<Vec<_>>>()?;
 
     let total_bins: usize = hist_size.iter().product();
     if total_bins == 0 {
@@ -552,7 +601,7 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         strides[i] = strides[i + 1] * hist_size[i + 1];
     }
 
-    let mut dst = Matrix::<f32>::new(rows, cols, 1);
+    let mut dst = Matrix::<T>::new(rows, cols, 1);
 
     // `chunks_mut`/`par_chunks_mut` panic on a zero chunk size regardless of
     // slice length, so a zero-width input must bail out before reaching them.
@@ -560,46 +609,38 @@ pub fn calc_back_project<T: ToPrimitive + Clone + Default + Send + Sync>(
         return Ok(dst);
     }
 
-    let process_row = |y: usize, dst_row: &mut [f32]| {
-        for (x, out_pixel) in dst_row.iter_mut().enumerate() {
-            let mut bin_idx = 0usize;
-            let mut out_of_range = false;
+    let project = |h: f32| T::saturate_from_f32(h * scale);
+    // Rounding costs more than a load, so each bin is converted once, as OpenCV does for `u8`
+    // (`matH` in `calcBackProj_8u`), unless the histogram has more bins than the image pixels.
+    let table: Option<Vec<T>> =
+        (total_bins <= dst.data.len()).then(|| hist.data.iter().map(|&h| project(h)).collect());
 
-            for d in 0..dims {
-                let val = read_pixel_f32(images, channels[d], y, x).unwrap_or(0.0);
+    let process_row = |(y, dst_row): (usize, &mut [T])| {
+        'pixels: for (x, out_pixel) in dst_row.iter_mut().enumerate() {
+            let mut bin_idx = 0usize;
+            for (d, &(img, ch)) in sources.iter().enumerate() {
+                let val = img.get(y, x, ch).and_then(T::to_f32).unwrap_or(0.0);
                 match map_bin(val, &ranges[d], hist_size[d]) {
-                    Some(b) => bin_idx += b * strides[d],
-                    None => {
-                        out_of_range = true;
-                        break;
-                    }
+                    Some(bin) => bin_idx += bin * strides[d],
+                    // out of range: `dst` is already 0
+                    None => continue 'pixels,
                 }
             }
-
-            *out_pixel = if out_of_range {
-                0.0f32
-            } else {
-                (hist.data[bin_idx] * scale).clamp(0.0, 255.0)
+            *out_pixel = match &table {
+                Some(table) => table[bin_idx],
+                None => project(hist.data[bin_idx]),
             };
         }
     };
 
     #[cfg(feature = "parallel")]
-    {
-        dst.data
-            .par_chunks_mut(cols)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                process_row(y, dst_row);
-            });
-    }
+    dst.data
+        .par_chunks_mut(cols)
+        .enumerate()
+        .for_each(process_row);
 
     #[cfg(not(feature = "parallel"))]
-    {
-        for (y, dst_row) in dst.data.chunks_mut(cols).enumerate() {
-            process_row(y, dst_row);
-        }
-    }
+    dst.data.chunks_mut(cols).enumerate().for_each(process_row);
 
     Ok(dst)
 }
@@ -751,7 +792,12 @@ pub fn compare_hist(h1: &Matrix<f32>, h2: &Matrix<f32>, method: HistCompMethods)
 //  equalize_hist
 // ---------------------------------------------------------------------------
 
-/// Equalizes the histogram of a grayscale image.
+/// Equalizes the histogram of a grayscale image, as OpenCV's `equalizeHist`
+/// ([`histogram.cpp` L3436-L3495](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/histogram.cpp#L3436-L3495)).
+///
+/// The scale `255 / (total - hist[first])` and the product with the cumulative count are `f32`,
+/// and the result is rounded half to even. An image of a single value is returned unchanged.
+/// An empty image gives an empty image.
 ///
 /// * `src` - Source 8-bit single-channel image.
 pub fn equalize_hist(src: &Matrix<u8>) -> Result<Matrix<u8>> {
@@ -789,7 +835,7 @@ pub fn equalize_hist(src: &Matrix<u8>) -> Result<Matrix<u8>> {
         return Ok(dst);
     }
 
-    let scale = (HIST_SZ as f64 - 1.0) / (total as f64 - hist[i] as f64);
+    let scale = (HIST_SZ as f32 - 1.0) / (total as i64 - i64::from(hist[i])) as f32;
     let mut lut = [0u8; HIST_SZ];
     let mut sum = 0u32;
 
@@ -797,7 +843,7 @@ pub fn equalize_hist(src: &Matrix<u8>) -> Result<Matrix<u8>> {
     i += 1;
     for j in i..HIST_SZ {
         sum += hist[j];
-        lut[j] = (sum as f64 * scale).round().clamp(0.0, 255.0) as u8;
+        lut[j] = u8::saturate_from_f32(sum as f32 * scale);
     }
 
     let mut dst = Matrix::<u8>::new(src.rows, src.cols, 1);
@@ -826,7 +872,18 @@ pub fn equalize_hist(src: &Matrix<u8>) -> Result<Matrix<u8>> {
 //  CLAHE
 // ---------------------------------------------------------------------------
 
-/// Contrast Limited Adaptive Histogram Equalization.
+/// Contrast Limited Adaptive Histogram Equalization, as OpenCV's `cv::CLAHE`
+/// ([`clahe.cpp` L118-L446](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/clahe.cpp#L118-L446)).
+///
+/// The tables and the blend between tiles are computed in `f32`, in OpenCV's order, and rounded
+/// half to even. As in OpenCV, an image whose sides are not both multiples of the tile grid is
+/// padded at the bottom and the right with `BORDER_REFLECT_101` before the tables are built, and
+/// a side that is a multiple of the grid then gets a whole extra tile (#241).
+///
+/// Differences from OpenCV:
+/// * [`Clahe::set_bit_shift`] is a purecv extension, for both depths: the histogram has
+///   `2^bits >> bit_shift` bins and the blended value is shifted back after it is rounded. The
+///   default, 0, is OpenCV's behaviour.
 #[derive(Debug, Clone)]
 pub struct Clahe {
     clip_limit: f64,
@@ -936,16 +993,8 @@ impl Clahe {
             );
         }
 
-        // OpenCV parity: pad bottom/right with BORDER_REFLECT_101 so dimensions become divisible
-        let pad_bottom = (self.tiles_y - src.rows % self.tiles_y) % self.tiles_y;
-        let pad_right = (self.tiles_x - src.cols % self.tiles_x) % self.tiles_x;
-        let need_pad = pad_bottom > 0 || pad_right > 0;
-
-        let padded = if need_pad {
-            pad_reflect101(src, pad_bottom, pad_right)
-        } else {
-            src.clone()
-        };
+        let padded = pad_for_tiles(src, self.tiles_x, self.tiles_y);
+        let padded = padded.as_ref().unwrap_or(src);
 
         let tile_rows = padded.rows / self.tiles_y;
         let tile_cols = padded.cols / self.tiles_x;
@@ -966,7 +1015,7 @@ impl Clahe {
         }
         let tile_size_total = tile_rows * tile_cols;
 
-        let lut_scale = (hist_size as f64 - 1.0) / tile_size_total as f64;
+        let lut_scale = (hist_size - 1) as f32 / tile_size_total as f32;
 
         let mut clip_limit = 0i32;
         if self.clip_limit > 0.0 {
@@ -1014,7 +1063,7 @@ impl Clahe {
             let mut sum = 0i32;
             for bin in 0..hist_size {
                 sum += tile_hist[bin];
-                tile_lut[bin] = (sum as f64 * lut_scale).round().clamp(0.0, 255.0) as u8;
+                tile_lut[bin] = round_to_u8(sum as f32 * lut_scale);
             }
         };
 
@@ -1035,7 +1084,7 @@ impl Clahe {
         }
 
         let mut dst = Matrix::<u8>::new(src.rows, src.cols, 1);
-        interpolate_tiles_u8(
+        interpolate_tiles(
             src,
             &mut dst,
             &lut,
@@ -1045,6 +1094,7 @@ impl Clahe {
             self.tiles_x,
             self.tiles_y,
             hist_size,
+            round_to_u8,
         );
         Ok(dst)
     }
@@ -1085,15 +1135,8 @@ impl Clahe {
             );
         }
 
-        let pad_bottom = (self.tiles_y - src.rows % self.tiles_y) % self.tiles_y;
-        let pad_right = (self.tiles_x - src.cols % self.tiles_x) % self.tiles_x;
-        let need_pad = pad_bottom > 0 || pad_right > 0;
-
-        let padded = if need_pad {
-            pad_reflect101(src, pad_bottom, pad_right)
-        } else {
-            src.clone()
-        };
+        let padded = pad_for_tiles(src, self.tiles_x, self.tiles_y);
+        let padded = padded.as_ref().unwrap_or(src);
 
         let tile_rows = padded.rows / self.tiles_y;
         let tile_cols = padded.cols / self.tiles_x;
@@ -1114,7 +1157,7 @@ impl Clahe {
         }
         let tile_size_total = tile_rows * tile_cols;
 
-        let lut_scale = (hist_size as f64 - 1.0) / tile_size_total as f64;
+        let lut_scale = (hist_size - 1) as f32 / tile_size_total as f32;
 
         let mut clip_limit = 0i32;
         if self.clip_limit > 0.0 {
@@ -1162,7 +1205,7 @@ impl Clahe {
             let mut sum = 0i32;
             for bin in 0..hist_size {
                 sum += tile_hist[bin];
-                tile_lut[bin] = (sum as f64 * lut_scale).round().clamp(0.0, 65535.0) as u16;
+                tile_lut[bin] = round_to_u16(sum as f32 * lut_scale);
             }
         };
 
@@ -1183,7 +1226,7 @@ impl Clahe {
         }
 
         let mut dst = Matrix::<u16>::new(src.rows, src.cols, 1);
-        interpolate_tiles_u16(
+        interpolate_tiles(
             src,
             &mut dst,
             &lut,
@@ -1193,9 +1236,23 @@ impl Clahe {
             self.tiles_x,
             self.tiles_y,
             hist_size,
+            round_to_u16,
         );
         Ok(dst)
     }
+}
+
+/// `saturate_cast<uchar>(v)`. Only called on finite values far below 2^31, where it equals
+/// [`SaturateCast::saturate_from_f32`]; it is cheaper per pixel.
+#[inline(always)]
+fn round_to_u8(v: f32) -> u8 {
+    cv_round_f32(v).clamp(0, i32::from(u8::MAX)) as u8
+}
+
+/// `saturate_cast<ushort>(v)`, see [`round_to_u8`].
+#[inline(always)]
+fn round_to_u16(v: f32) -> u16 {
+    cv_round_f32(v).clamp(0, i32::from(u16::MAX)) as u16
 }
 
 fn clip_and_redistribute(tile_hist: &mut [i32], clip_limit: i32, hist_size: usize) {
@@ -1236,7 +1293,7 @@ fn clip_and_redistribute(tile_hist: &mut [i32], clip_limit: i32, hist_size: usiz
 ///
 /// `coord_f` is the pixel's tile-space coordinate, already offset by -0.5 so
 /// tile centers land on integers. Returns `(idx1, idx2, weight1, weight2)`
-/// where `weight1 + weight2 == 1.0` and both weights are in `[0, 1]`.
+/// where `weight1 + weight2` is 1 up to `f32` rounding and both weights are in `[0, 1]`.
 ///
 /// The fraction is derived from the *unclamped* floor of `coord_f` so it
 /// always lands in `[0, 1)` - a genuine convex blend. Only the indices used
@@ -1245,9 +1302,9 @@ fn clip_and_redistribute(tile_hist: &mut [i32], clip_limit: i32, hist_size: usiz
 /// produces fractions outside `[0, 1]` at the first/last tile, extrapolating
 /// beyond that tile's LUT instead of blending within it.
 #[inline(always)]
-pub(crate) fn tile_interp_weights(coord_f: f64, num_tiles: usize) -> (usize, usize, f64, f64) {
+pub(crate) fn tile_interp_weights(coord_f: f32, num_tiles: usize) -> (usize, usize, f32, f32) {
     let idx1_raw = coord_f.floor() as i32;
-    let weight2 = coord_f - idx1_raw as f64;
+    let weight2 = coord_f - idx1_raw as f32;
     let weight1 = 1.0 - weight2;
     let max_idx = num_tiles as i32 - 1;
     let idx1 = idx1_raw.clamp(0, max_idx) as usize;
@@ -1255,137 +1312,106 @@ pub(crate) fn tile_interp_weights(coord_f: f64, num_tiles: usize) -> (usize, usi
     (idx1, idx2, weight1, weight2)
 }
 
+/// Blends the tables of the four tiles around every pixel, as `CLAHE_Interpolation_Body`
+/// ([`clahe.cpp` L228-L313](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/clahe.cpp#L228-L313)):
+/// every weight and sum is `f32`, and `round` converts the sum to the depth before the shift.
 #[allow(clippy::too_many_arguments)]
-fn interpolate_tiles_u8(
-    src: &Matrix<u8>,
-    dst: &mut Matrix<u8>,
-    lut: &[u8],
-    tile_rows: usize,
-    tile_cols: usize,
-    bit_shift: i32,
-    tiles_x: usize,
-    tiles_y: usize,
-    hist_size: usize,
-) {
-    let inv_tw = 1.0f64 / tile_cols as f64;
-    let inv_th = 1.0f64 / tile_rows as f64;
-    let lut_idx =
-        |ty: usize, tx: usize, bin: usize| ty * tiles_x * hist_size + tx * hist_size + bin;
-    let cols = src.cols;
-
-    let process_row = |y: usize, dst_row: &mut [u8]| {
-        let tyf = y as f64 * inv_th - 0.5;
-        let (ty1, ty2, ya1, ya) = tile_interp_weights(tyf, tiles_y);
-
-        for (x, out_pixel) in dst_row.iter_mut().enumerate() {
-            let txf = x as f64 * inv_tw - 0.5;
-            let (tx1, tx2, xa1, xa) = tile_interp_weights(txf, tiles_x);
-
-            let src_val = *src.get(y, x, 0).unwrap_or(&0) as usize;
-            let bin = (src_val >> bit_shift).min(hist_size - 1);
-
-            let v00 = lut[lut_idx(ty1, tx1, bin)] as f64;
-            let v01 = lut[lut_idx(ty1, tx2, bin)] as f64;
-            let v10 = lut[lut_idx(ty2, tx1, bin)] as f64;
-            let v11 = lut[lut_idx(ty2, tx2, bin)] as f64;
-
-            let val = (v00 * xa1 + v01 * xa) * ya1 + (v10 * xa1 + v11 * xa) * ya;
-            *out_pixel = (val.round() as u8) << bit_shift;
-        }
-    };
-
-    #[cfg(feature = "parallel")]
-    {
-        dst.data
-            .par_chunks_mut(cols)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                process_row(y, dst_row);
-            });
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    {
-        for (y, dst_row) in dst.data.chunks_mut(cols).enumerate() {
-            process_row(y, dst_row);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn interpolate_tiles_u16(
-    src: &Matrix<u16>,
-    dst: &mut Matrix<u16>,
-    lut: &[u16],
-    tile_rows: usize,
-    tile_cols: usize,
-    bit_shift: i32,
-    tiles_x: usize,
-    tiles_y: usize,
-    hist_size: usize,
-) {
-    let inv_tw = 1.0f64 / tile_cols as f64;
-    let inv_th = 1.0f64 / tile_rows as f64;
-    let lut_idx =
-        |ty: usize, tx: usize, bin: usize| ty * tiles_x * hist_size + tx * hist_size + bin;
-    let cols = src.cols;
-
-    let process_row = |y: usize, dst_row: &mut [u16]| {
-        let tyf = y as f64 * inv_th - 0.5;
-        let (ty1, ty2, ya1, ya) = tile_interp_weights(tyf, tiles_y);
-
-        for (x, out_pixel) in dst_row.iter_mut().enumerate() {
-            let txf = x as f64 * inv_tw - 0.5;
-            let (tx1, tx2, xa1, xa) = tile_interp_weights(txf, tiles_x);
-
-            let src_val = *src.get(y, x, 0).unwrap_or(&0) as usize;
-            let bin = (src_val >> bit_shift).min(hist_size - 1);
-
-            let v00 = lut[lut_idx(ty1, tx1, bin)] as f64;
-            let v01 = lut[lut_idx(ty1, tx2, bin)] as f64;
-            let v10 = lut[lut_idx(ty2, tx1, bin)] as f64;
-            let v11 = lut[lut_idx(ty2, tx2, bin)] as f64;
-
-            let val = (v00 * xa1 + v01 * xa) * ya1 + (v10 * xa1 + v11 * xa) * ya;
-            *out_pixel = (val.round() as u16) << bit_shift;
-        }
-    };
-
-    #[cfg(feature = "parallel")]
-    {
-        dst.data
-            .par_chunks_mut(cols)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                process_row(y, dst_row);
-            });
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    {
-        for (y, dst_row) in dst.data.chunks_mut(cols).enumerate() {
-            process_row(y, dst_row);
-        }
-    }
-}
-
-fn pad_reflect101<T: Copy + Default>(
+fn interpolate_tiles<T>(
     src: &Matrix<T>,
-    pad_bottom: usize,
-    pad_right: usize,
-) -> Matrix<T> {
-    let new_rows = src.rows + pad_bottom;
-    let new_cols = src.cols + pad_right;
-    let mut dst = Matrix::<T>::new(new_rows, new_cols, 1);
-    for y in 0..new_rows {
-        let sy = border_interpolate(y as i32, src.rows as i32, BorderTypes::Reflect101) as usize;
-        for x in 0..new_cols {
-            let sx =
-                border_interpolate(x as i32, src.cols as i32, BorderTypes::Reflect101) as usize;
-            dst.set(y, x, 0, *src.get(sy, sx, 0).unwrap_or(&T::default()));
+    dst: &mut Matrix<T>,
+    lut: &[T],
+    tile_rows: usize,
+    tile_cols: usize,
+    bit_shift: i32,
+    tiles_x: usize,
+    tiles_y: usize,
+    hist_size: usize,
+    round: impl Fn(f32) -> T + Sync + Send,
+) where
+    T: Copy + Send + Sync + Into<f32> + Into<usize> + Shl<i32, Output = T>,
+{
+    let inv_tw = 1.0f32 / tile_cols as f32;
+    let inv_th = 1.0f32 / tile_rows as f32;
+    let cols = src.cols;
+    let plane_len = tiles_x * hist_size;
+
+    // Per column: the offsets of both tiles in a row of tables, and their weights.
+    let columns: Vec<(usize, usize, f32, f32)> = (0..cols)
+        .map(|x| {
+            let (tx1, tx2, xa1, xa) = tile_interp_weights(x as f32 * inv_tw - 0.5, tiles_x);
+            (tx1 * hist_size, tx2 * hist_size, xa1, xa)
+        })
+        .collect();
+
+    let process_row = |y: usize, dst_row: &mut [T]| {
+        let (ty1, ty2, ya1, ya) = tile_interp_weights(y as f32 * inv_th - 0.5, tiles_y);
+        let plane1 = &lut[ty1 * plane_len..(ty1 + 1) * plane_len];
+        let plane2 = &lut[ty2 * plane_len..(ty2 + 1) * plane_len];
+        let at = |plane: &[T], i: usize| -> f32 { plane[i].into() };
+        let src_row = src.data.get(y * cols..(y + 1) * cols).unwrap_or(&[]);
+
+        for ((out_pixel, &s), &(off1, off2, xa1, xa)) in
+            dst_row.iter_mut().zip(src_row).zip(&columns)
+        {
+            let s: usize = s.into();
+            let bin = s >> bit_shift;
+            let (i1, i2) = (off1 + bin, off2 + bin);
+            let val = (at(plane1, i1) * xa1 + at(plane1, i2) * xa) * ya1
+                + (at(plane2, i1) * xa1 + at(plane2, i2) * xa) * ya;
+            *out_pixel = round(val) << bit_shift;
+        }
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        dst.data
+            .par_chunks_mut(cols)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                process_row(y, dst_row);
+            });
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    {
+        for (y, dst_row) in dst.data.chunks_mut(cols).enumerate() {
+            process_row(y, dst_row);
         }
     }
-    dst
+}
+
+/// OpenCV's padding before the tables are built
+/// ([`clahe.cpp` L364-L385](https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/clahe.cpp#L364-L385)):
+/// none if both sides are multiples of the grid; otherwise `tiles_y - rows % tiles_y` rows at the
+/// bottom and `tiles_x - cols % tiles_x` columns on the right, `BORDER_REFLECT_101`. A side that
+/// is a multiple of the grid then gets a whole extra tile of `tiles` pixels. The padding can be
+/// larger than the image; the reflection then folds as `cv::borderInterpolate` does.
+fn pad_for_tiles<T: Copy + Default>(
+    src: &Matrix<T>,
+    tiles_x: usize,
+    tiles_y: usize,
+) -> Option<Matrix<T>> {
+    if src.cols.is_multiple_of(tiles_x) && src.rows.is_multiple_of(tiles_y) {
+        return None;
+    }
+    let new_rows = src.rows + tiles_y - src.rows % tiles_y;
+    let new_cols = src.cols + tiles_x - src.cols % tiles_x;
+    // The source column of each destination column, interpolated once.
+    let cols: Vec<usize> = (0..new_cols)
+        .map(|x| border_interpolate(x as i32, src.cols as i32, BorderTypes::Reflect101) as usize)
+        .collect();
+    let mut dst = Matrix::<T>::new(new_rows, new_cols, 1);
+    for (y, dst_row) in dst.data.chunks_mut(new_cols).enumerate() {
+        let sy = border_interpolate(y as i32, src.rows as i32, BorderTypes::Reflect101) as usize;
+        let src_row = src
+            .data
+            .get(sy * src.cols..(sy + 1) * src.cols)
+            .unwrap_or(&[]);
+        for (d, &sx) in dst_row.iter_mut().zip(&cols) {
+            *d = src_row.get(sx).copied().unwrap_or_default();
+        }
+    }
+    Some(dst)
 }
 
 pub fn create_clahe(clip_limit: f64, tile_grid_size: Size2i) -> Clahe {

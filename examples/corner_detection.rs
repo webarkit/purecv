@@ -97,7 +97,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let harris_vis = normalize_f32_to_u8(&harris_response)?;
     save_matrix_gray(&harris_vis, "examples/data/out/corner_harris.png")?;
 
-    // Count strong corners (response > 50% of max).
+    // Count strong corners (response > 1% of max). As in OpenCV, the response of a u8 image is
+    // on the scale of intensities in [0, 1], so the values are small.
     let harris_max = harris_response
         .data
         .iter()
@@ -110,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|&&v| v > harris_threshold)
         .count();
     println!(
-        "  Max response: {:.2}, threshold (1%): {:.2}, strong pixels: {}",
+        "  Max response: {:.3e}, threshold (1%): {:.3e}, strong pixels: {}",
         harris_max, harris_threshold, harris_count
     );
     println!("  Saved: examples/data/out/corner_harris.png");
@@ -136,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|&&v| v > shi_threshold)
         .count();
     println!(
-        "  Max response: {:.2}, threshold (1%): {:.2}, strong pixels: {}",
+        "  Max response: {:.3e}, threshold (1%): {:.3e}, strong pixels: {}",
         shi_max, shi_threshold, shi_count
     );
     println!("  Saved: examples/data/out/corner_shi_tomasi.png");

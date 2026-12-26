@@ -44,16 +44,20 @@ use num_traits::Float;
 use crate::core::constants::CV_2PI;
 use crate::core::error::Result;
 use crate::core::logging::tags;
+use crate::core::matrix::Depth;
 use crate::core::types::{CmpTypes, NormTypes, ReduceTypes, Scalar};
 use crate::core::{DataType, Matrix};
+use crate::cv_bail;
 use crate::cv_log_warning;
-use crate::{cv_bail, cv_err};
 use core::ops::{BitAnd, BitOr, BitXor, Not, Sub};
-use num_traits::{Bounded, FromPrimitive, Num, SaturatingAdd, SaturatingSub, ToPrimitive};
+use num_traits::{Bounded, FromPrimitive, Num, ToPrimitive};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::core::saturate::{
+    SaturateCast, SaturatingOps, ScalarOps, TransformOps, TransformWork, WeightedOps,
+};
 use crate::core::simd::SimdElement;
 
 /// Internal macro to handle feature-gated loop execution for binary operations.
@@ -183,9 +187,22 @@ macro_rules! binary_op {
 }
 
 /// Internal macro to handle feature-gated loop execution for unary operations.
+///
+/// A `Scalar` has four values, so a source with more than four channels returns an error
+/// (`IncompatibleChannels`) from the calling function: OpenCV 4.10.0 gives error -209 for
+/// every scalar function on 5 channels (`core_misc.py`, `scalar_5_channels`), and its one-value
+/// form that succeeds for some of them has no purecv equivalent.
 macro_rules! binary_op_scalar {
     ($dst:expr, $src:expr, $scalar:expr, $t_dst:ty, $t_src:ty, |$d:ident, $s:ident, $sc:ident| $body:expr) => {
         let channels = $src.channels as usize;
+        if channels > 4 {
+            cv_bail!(
+                tags::CORE,
+                IncompatibleChannels,
+                "a scalar operand has four values, the source has {} channels",
+                channels
+            );
+        }
         let scalar_data = $scalar.v;
 
         #[cfg(feature = "parallel")]
@@ -325,71 +342,66 @@ macro_rules! unary_op {
 }
 
 /// Adds a scalar value to a matrix: dst = src1 + scalar
+///
+/// Channel `c` uses `scalar.v[c]`. For the integer depths the scalar is first
+/// converted to `i32` with `saturate_cast` (round half to even, so `10.7` adds
+/// 11 and `10.5` adds 10) and the sum is saturated to the depth of `src1`; see
+/// [`ScalarOps`] for the working type of every depth.
+///
+/// A `Scalar` has four values, so a source with more than four channels returns an error,
+/// like OpenCV (error -209). The same holds for every `*_scalar` function below.
 pub fn add_scalar<T>(src1: &Matrix<T>, scalar: Scalar<f64>) -> Result<Matrix<T>>
 where
-    T: DataType
-        + SaturatingAdd
-        + FromPrimitive
-        + ToPrimitive
-        + Send
-        + Sync
-        + 'static
-        + Default
-        + Copy,
+    T: DataType + ScalarOps + Send + Sync + 'static + Default + Copy,
 {
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
     binary_op_scalar!(&mut dst, src1, scalar, T, T, |d, s, sc| {
-        *d = s.saturating_add(&T::from_f64(sc).unwrap_or_default());
+        *d = s.add_scalar_op(sc);
     });
     Ok(dst)
 }
 
 /// Subtracts a scalar value from a matrix: dst = src1 - scalar
+///
+/// The scalar is converted like in [`add_scalar`].
 pub fn subtract_scalar<T>(src1: &Matrix<T>, scalar: Scalar<f64>) -> Result<Matrix<T>>
 where
-    T: DataType
-        + SaturatingSub
-        + FromPrimitive
-        + ToPrimitive
-        + Send
-        + Sync
-        + 'static
-        + Default
-        + Copy,
+    T: DataType + ScalarOps + Send + Sync + 'static + Default + Copy,
 {
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
     binary_op_scalar!(&mut dst, src1, scalar, T, T, |d, s, sc| {
-        *d = s.saturating_sub(&T::from_f64(sc).unwrap_or_default());
+        *d = s.sub_scalar_op(sc);
     });
     Ok(dst)
 }
 
 /// Multiplies a matrix by a scalar value: dst = src1 * scalar
+///
+/// The product is computed in `f64` and converted once to the depth of `src1`
+/// with `saturate_cast` (`9 * 0.3` gives 3 for `u8`).
 pub fn multiply_scalar<T>(src1: &Matrix<T>, scalar: Scalar<f64>) -> Result<Matrix<T>>
 where
-    T: DataType + FromPrimitive + ToPrimitive + Send + Sync + 'static + Default + Copy,
+    T: DataType + ScalarOps + Send + Sync + 'static + Default + Copy,
 {
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
     binary_op_scalar!(&mut dst, src1, scalar, T, T, |d, s, sc| {
-        let val = s.to_f64().unwrap_or_default() * sc;
-        *d = T::from_f64(val).unwrap_or_default();
+        *d = s.mul_scalar_op(sc);
     });
     Ok(dst)
 }
 
 /// Divides a matrix by a scalar value: dst = src1 / scalar
+///
+/// The quotient is computed in `f64` and converted once to the depth of `src1`
+/// with `saturate_cast` (`128 / 3` gives 43 for `u8`). Integer matrices
+/// divided by `0` give `0`; `f32` and `f64` follow IEEE (`inf`, `NaN`).
 pub fn divide_scalar<T>(src1: &Matrix<T>, scalar: Scalar<f64>) -> Result<Matrix<T>>
 where
-    T: DataType + FromPrimitive + ToPrimitive + Send + Sync + 'static + Default + Copy,
+    T: DataType + ScalarOps + Send + Sync + 'static + Default + Copy,
 {
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
     binary_op_scalar!(&mut dst, src1, scalar, T, T, |d, s, sc| {
-        if sc != 0.0 {
-            let val = s.to_f64().unwrap_or_default() / sc;
-            *d = T::from_f64(val).unwrap_or_default();
-        } else {
-            *d = T::default();
-        }
+        *d = s.div_scalar_op(sc);
     });
     Ok(dst)
 }
@@ -399,7 +411,16 @@ where
 /// dst = src1 + src2
 pub fn add<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Bounded + Default + SimdElement + 'static,
+    T: Num
+        + Copy
+        + Send
+        + Sync
+        + PartialOrd
+        + Bounded
+        + Default
+        + SimdElement
+        + SaturatingOps
+        + 'static,
 {
     if src1.rows != src2.rows || src1.cols != src2.cols || src1.channels != src2.channels {
         cv_bail!(
@@ -417,7 +438,7 @@ where
 
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
-    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1 + s2, simd: simd_add);
+    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1.sat_add(s2), simd: simd_add);
 
     Ok(dst)
 }
@@ -427,7 +448,16 @@ where
 /// dst = src1 - src2
 pub fn subtract<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Bounded + Default + SimdElement + 'static,
+    T: Num
+        + Copy
+        + Send
+        + Sync
+        + PartialOrd
+        + Bounded
+        + Default
+        + SimdElement
+        + SaturatingOps
+        + 'static,
 {
     if src1.rows != src2.rows || src1.cols != src2.cols || src1.channels != src2.channels {
         cv_bail!(
@@ -445,7 +475,7 @@ where
 
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
-    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1 - s2, simd: simd_sub);
+    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1.sat_sub(s2), simd: simd_sub);
 
     Ok(dst)
 }
@@ -455,7 +485,16 @@ where
 /// dst = src1 * src2
 pub fn multiply<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Bounded + Default + SimdElement + 'static,
+    T: Num
+        + Copy
+        + Send
+        + Sync
+        + PartialOrd
+        + Bounded
+        + Default
+        + SimdElement
+        + SaturatingOps
+        + 'static,
 {
     if src1.rows != src2.rows || src1.cols != src2.cols || src1.channels != src2.channels {
         cv_bail!(
@@ -473,7 +512,7 @@ where
 
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
-    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1 * s2, simd: simd_mul);
+    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1.sat_mul(s2), simd: simd_mul);
 
     Ok(dst)
 }
@@ -481,9 +520,34 @@ where
 /// Calculates the per-element quotient of two matrices.
 ///
 /// dst = src1 / src2
+///
+/// Follows `cv::divide(src1, src2, dst)` with `scale = 1`
+/// ([`op_div_scale`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/arithm.simd.hpp#L1573-L1601)):
+///
+/// - `u8`, `i8`, `u16`, `i16`, `i32`: the quotient is computed in `f32`,
+///   rounded half to even and clamped (`7 / 2` is `4`, `250 / 7` is `36`),
+///   and a zero divisor gives `0`. `i32` operands above 2²⁴ lose low bits
+///   in that `f32`, as in OpenCV.
+/// - `f32`, `f64`: IEEE division, `1 / 0` is `inf` and `0 / 0` is NaN.
+/// - `u32`, `u64`, `i64` have no OpenCV depth: the quotient is exact, rounded
+///   half to even and clamped, and `x / 0` is `0`.
+///
+/// See [`SaturatingOps`] for the one value OpenCV produces through the x86
+/// conversion (an `i32` quotient of exactly 2³¹), which clamps here.
+///
+/// The `scale` argument and `divide(scale, src2)` of OpenCV are not available.
 pub fn divide<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Bounded + Default + SimdElement + 'static,
+    T: Num
+        + Copy
+        + Send
+        + Sync
+        + PartialOrd
+        + Bounded
+        + Default
+        + SimdElement
+        + SaturatingOps
+        + 'static,
 {
     if src1.rows != src2.rows || src1.cols != src2.cols || src1.channels != src2.channels {
         cv_bail!(
@@ -501,13 +565,7 @@ where
 
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
-    binary_op!(dst, src1, src2, T, T, |d, s1, s2| {
-        if !s2.is_zero() {
-            *d = s1 / s2;
-        } else {
-            *d = T::zero();
-        }
-    }, simd: simd_div);
+    binary_op!(dst, src1, src2, T, T, |d, s1, s2| *d = s1.sat_div(s2), simd: simd_div);
 
     Ok(dst)
 }
@@ -699,7 +757,7 @@ where
 /// Calculates the per-element absolute difference between two matrices.
 pub fn abs_diff<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Default + SimdElement + 'static,
+    T: Num + Copy + Send + Sync + PartialOrd + Default + SimdElement + SaturatingOps + 'static,
 {
     if !src1.dims_match(src2) {
         cv_bail!(
@@ -718,7 +776,7 @@ where
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
     binary_op!(dst, src1, src2, T, T, |d, s1, s2| {
-        *d = if s1 > s2 { s1 - s2 } else { s2 - s1 };
+        *d = s1.sat_absdiff(s2);
     }, simd: simd_absdiff);
 
     Ok(dst)
@@ -751,11 +809,11 @@ where
 /// Calculates the per-element absolute difference between a matrix and a scalar.
 pub fn abs_diff_scalar<T>(src1: &Matrix<T>, scalar: Scalar<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Default + 'static,
+    T: Num + Copy + Send + Sync + PartialOrd + Default + SaturatingOps + 'static,
 {
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
     binary_op_scalar!(&mut dst, src1, scalar, T, T, |d, s, sc| {
-        *d = if s > sc { s - sc } else { sc - s };
+        *d = s.sat_absdiff(sc);
     });
     Ok(dst)
 }
@@ -977,7 +1035,16 @@ where
 /// dst = |src1 - src2|
 pub fn absdiff<T>(src1: &Matrix<T>, src2: &Matrix<T>) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + PartialOrd + Sub<Output = T> + Default + SimdElement + 'static,
+    T: Num
+        + Copy
+        + Send
+        + Sync
+        + PartialOrd
+        + Sub<Output = T>
+        + Default
+        + SimdElement
+        + SaturatingOps
+        + 'static,
 {
     if !src1.dims_match(src2) {
         cv_bail!(
@@ -996,7 +1063,7 @@ where
     let mut dst = Matrix::<T>::new(src1.rows, src1.cols, src1.channels);
 
     binary_op!(dst, src1, src2, T, T, |d, s1, s2| {
-        *d = if s1 > s2 { s1 - s2 } else { s2 - s1 };
+        *d = s1.sat_absdiff(s2);
     }, simd: simd_absdiff);
 
     Ok(dst)
@@ -1005,7 +1072,29 @@ where
 /// Calculates the sum of array elements.
 ///
 /// Returns a Scalar with the sum of each channel.
-pub fn sum<T>(src: &Matrix<T>) -> Scalar<f64>
+///
+/// # Errors
+/// Returns `PureCvError::InvalidInput` when `src` has more than four channels, where OpenCV's
+/// [`cv::sum`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/sum.dispatch.cpp#L184-L203)
+/// asserts `cn <= 4`.
+pub fn sum<T>(src: &Matrix<T>) -> Result<Scalar<f64>>
+where
+    T: Num + ToPrimitive + Copy + Send + Sync + SimdElement + 'static,
+{
+    if src.channels > 4 {
+        cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "sum: at most 4 channels are supported, got {}",
+            src.channels
+        );
+    }
+    Ok(sum_first_four(src))
+}
+
+/// The sum of the first four channels, without the channel-count check. `mean_std_dev` keeps
+/// its first-four-channels behaviour through this.
+fn sum_first_four<T>(src: &Matrix<T>) -> Scalar<f64>
 where
     T: Num + ToPrimitive + Copy + Send + Sync + SimdElement + 'static,
 {
@@ -1062,12 +1151,35 @@ where
 
 /// Calculates the mean of matrix elements.
 ///
-/// Returns a Scalar with the mean of each channel.
-pub fn mean<T>(src: &Matrix<T>) -> Scalar<f64>
+/// Returns a Scalar with the mean of each channel, zero on an empty matrix as in OpenCV.
+///
+/// # Errors
+/// Returns `PureCvError::InvalidInput` when `src` has more than four channels, where OpenCV's
+/// [`cv::mean`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/mean.dispatch.cpp#L125-L139)
+/// asserts `cn <= 4`.
+pub fn mean<T>(src: &Matrix<T>) -> Result<Scalar<f64>>
 where
     T: DataType + Num + ToPrimitive + Copy + Send + Sync + SimdElement + 'static,
 {
-    let s = sum(src);
+    if src.channels > 4 {
+        cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "mean: at most 4 channels are supported, got {}",
+            src.channels
+        );
+    }
+    if src.rows * src.cols == 0 {
+        return Ok(Scalar::new(0.0, 0.0, 0.0, 0.0));
+    }
+    Ok(mean_first_four(src))
+}
+
+fn mean_first_four<T>(src: &Matrix<T>) -> Scalar<f64>
+where
+    T: Num + ToPrimitive + Copy + Send + Sync + SimdElement + 'static,
+{
+    let s = sum_first_four(src);
     let total_pixels = (src.rows * src.cols) as f64;
     Scalar::new(
         s.v[0] / total_pixels,
@@ -1082,7 +1194,7 @@ pub fn mean_std_dev<T>(src: &Matrix<T>) -> (Scalar<f64>, Scalar<f64>)
 where
     T: DataType + Num + ToPrimitive + Copy + Send + Sync + SimdElement + 'static,
 {
-    let m = mean(src);
+    let m = mean_first_four(src);
     let mut sq_sum = [0.0f64; 4];
     let total_pixels = (src.rows * src.cols) as f64;
 
@@ -1105,431 +1217,816 @@ where
     (m, std_dev)
 }
 
-/// Calculates an absolute array norm.
+/// Checks that `norm_type` is a norm `cv::norm` accepts for a `T` source with `channels`:
+/// `Inf`, `L1`, `L2`, `L2Sqr` on every depth, `Hamming` and `Hamming2` only on one `u8`
+/// channel (OpenCV asserts `type() == CV_8U`). `Relative` and `MinMax` are flags, not norms.
+fn check_norm_type<T: DataType>(func: &str, norm_type: NormTypes, channels: usize) -> Result<()> {
+    match norm_type {
+        NormTypes::Inf | NormTypes::L1 | NormTypes::L2 | NormTypes::L2Sqr => Ok(()),
+        NormTypes::Hamming | NormTypes::Hamming2 if T::depth() == Depth::CV_8U && channels == 1 => {
+            Ok(())
+        }
+        NormTypes::Hamming | NormTypes::Hamming2 => cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "{}: {:?} needs a single-channel u8 source, got depth {:?} with {} channels",
+            func,
+            norm_type,
+            T::depth(),
+            channels
+        ),
+        NormTypes::Relative => cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "{}: {:?} is not a norm type (use norm_relative for NORM_RELATIVE)",
+            func,
+            norm_type
+        ),
+        _ => cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "{}: {:?} is not a norm type",
+            func,
+            norm_type
+        ),
+    }
+}
+
+/// Checks that `mask` is one 8-bit channel of `rows`x`cols`, as OpenCV asserts, and returns
+/// its bytes. A mask without elements is no mask, as OpenCV's `mask.empty()` tests.
+fn norm_mask<'a>(
+    func: &str,
+    rows: usize,
+    cols: usize,
+    mask: Option<&'a Matrix<u8>>,
+) -> Result<Option<&'a [u8]>> {
+    let Some(m) = mask.filter(|m| !m.data.is_empty()) else {
+        return Ok(None);
+    };
+    if m.rows != rows || m.cols != cols || m.channels != 1 {
+        cv_bail!(
+            tags::CORE,
+            InvalidDimensions,
+            "{}: mask must be a single-channel {}×{} matrix, got {}×{}×{}",
+            func,
+            rows,
+            cols,
+            m.rows,
+            m.cols,
+            m.channels
+        );
+    }
+    Ok(Some(m.data.as_slice()))
+}
+
+#[inline]
+fn add_f64(a: f64, b: f64) -> f64 {
+    a + b
+}
+
+/// Folds `f(x)` over the elements of `data` with `combine` (`f64::max` for `Inf`, a sum
+/// otherwise). A `mask` holds one byte per pixel of `cn` elements and selects the whole
+/// pixel when non-zero, as the masked loops of OpenCV's `normInf_`/`normL1_`/`normL2_` do
+/// ([norm.cpp](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L218-L282)).
+fn fold_norm<T, C, F>(data: &[T], cn: usize, mask: Option<&[u8]>, combine: C, f: F) -> f64
+where
+    T: Copy + Send + Sync,
+    C: Fn(f64, f64) -> f64 + Copy + Send + Sync,
+    F: Fn(T) -> f64 + Send + Sync,
+{
+    let cn = cn.max(1);
+    #[cfg(feature = "parallel")]
+    {
+        match mask {
+            None => data.par_iter().map(|&x| f(x)).reduce(|| 0.0, combine),
+            Some(m) => data
+                .par_chunks_exact(cn)
+                .zip(m.par_iter())
+                .filter(|(_, &sel)| sel != 0)
+                .map(|(px, _)| px.iter().fold(0.0, |s, &x| combine(s, f(x))))
+                .reduce(|| 0.0, combine),
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        match mask {
+            None => data.iter().fold(0.0, |s, &x| combine(s, f(x))),
+            Some(m) => data
+                .chunks_exact(cn)
+                .zip(m)
+                .filter(|(_, &sel)| sel != 0)
+                .fold(0.0, |s, (px, _)| {
+                    px.iter().fold(s, |s, &x| combine(s, f(x)))
+                }),
+        }
+    }
+}
+
+/// [`fold_norm`] over the element pairs of `a` and `b`, as OpenCV's `normDiff*_`
+/// ([norm.cpp](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L284-L348)).
+fn fold_norm_diff<T, C, F>(
+    a: &[T],
+    b: &[T],
+    cn: usize,
+    mask: Option<&[u8]>,
+    combine: C,
+    f: F,
+) -> f64
+where
+    T: Copy + Send + Sync,
+    C: Fn(f64, f64) -> f64 + Copy + Send + Sync,
+    F: Fn(T, T) -> f64 + Send + Sync,
+{
+    let cn = cn.max(1);
+    #[cfg(feature = "parallel")]
+    {
+        match mask {
+            None => a
+                .par_iter()
+                .zip(b.par_iter())
+                .map(|(&x, &y)| f(x, y))
+                .reduce(|| 0.0, combine),
+            Some(m) => a
+                .par_chunks_exact(cn)
+                .zip(b.par_chunks_exact(cn))
+                .zip(m.par_iter())
+                .filter(|(_, &sel)| sel != 0)
+                .map(|((pa, pb), _)| {
+                    pa.iter()
+                        .zip(pb)
+                        .fold(0.0, |s, (&x, &y)| combine(s, f(x, y)))
+                })
+                .reduce(|| 0.0, combine),
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        match mask {
+            None => a.iter().zip(b).fold(0.0, |s, (&x, &y)| combine(s, f(x, y))),
+            Some(m) => a
+                .chunks_exact(cn)
+                .zip(b.chunks_exact(cn))
+                .zip(m)
+                .filter(|(_, &sel)| sel != 0)
+                .fold(0.0, |s, ((pa, pb), _)| {
+                    pa.iter().zip(pb).fold(s, |s, (&x, &y)| combine(s, f(x, y)))
+                }),
+        }
+    }
+}
+
+/// `a - b` as OpenCV's `normDiff*_` take it: in `float` for `f32` (then widened), exactly
+/// for the other depths, so `u8` 0 - 255 is -255 and never wraps. OpenCV subtracts `i32` in
+/// `int`, which wraps on x86 when the difference leaves the `int` range; purecv keeps the
+/// exact difference there.
+#[inline]
+fn norm_diff_value<T: DataType + ToPrimitive>(a: T, b: T) -> f64 {
+    if T::depth() == Depth::CV_32F {
+        (a.to_f32().unwrap_or(0.0) - b.to_f32().unwrap_or(0.0)) as f64
+    } else {
+        a.to_f64().unwrap_or(0.0) - b.to_f64().unwrap_or(0.0)
+    }
+}
+
+/// `NORM_HAMMING` (`two_bit` false: set bits) or `NORM_HAMMING2` (`two_bit` true: non-zero
+/// 2-bit cells, OpenCV's `cellSize` 2) of the bytes of `a`, xor-ed with `b` when given.
+/// A mask is applied as OpenCV does, with `bitwise_and`: its bytes are bit masks.
+/// Source: [`normHamming`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L53-L100)
+/// and the Hamming branches of `cv::norm`
+/// ([one array](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L679-L701),
+/// [two arrays](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L1145-L1168)).
+fn hamming_norm<T: ToPrimitive>(
+    a: &[T],
+    b: Option<&[T]>,
+    mask: Option<&[u8]>,
+    two_bit: bool,
+) -> f64 {
+    let byte = |x: &T| x.to_u8().unwrap_or(0);
+    let mut total = 0u64;
+    for (i, x) in a.iter().enumerate() {
+        let mut v = byte(x);
+        if let Some(b) = b {
+            v ^= byte(&b[i]);
+        }
+        if let Some(m) = mask {
+            v &= m[i];
+        }
+        total += if two_bit {
+            ((v | (v >> 1)) & 0x55).count_ones()
+        } else {
+            v.count_ones()
+        } as u64;
+    }
+    total as f64
+}
+
+/// Calculates an absolute array norm, like
+/// [`cv::norm(src, normType, mask)`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L603-L791).
 ///
-/// Returns the norm value as f64.
+/// `norm_type` is [`NormTypes::Inf`], [`NormTypes::L1`], [`NormTypes::L2`],
+/// [`NormTypes::L2Sqr`] (the square of `L2`), or, for a single-channel `u8` source,
+/// [`NormTypes::Hamming`] (set bits) and [`NormTypes::Hamming2`] (non-zero 2-bit cells).
+/// Every channel takes part. A `mask` is a single-channel `u8` matrix of the source's
+/// rows and columns: a non-zero byte selects every channel of its pixel. For the Hamming
+/// norms OpenCV ANDs the mask into the bytes instead, so a mask byte of 1 keeps only bit 0;
+/// purecv does the same. A mask without elements (0x0) is no mask, as in OpenCV. An empty
+/// source has norm 0.
+///
+/// On `i32`, OpenCV takes absolute values in `int`, which wraps on x86: `abs(i32::MIN)`
+/// stays `i32::MIN`, so that element never becomes the `Inf` maximum and its `L1` can come
+/// out negative. `[i32::MIN]` gives `Inf` 0 and `L1` -2147483648 in OpenCV, and
+/// `[i32::MIN, 5, 0]` gives `Inf` 5 and `L1` -2147483643; here they are 2147483648 and
+/// 2147483648, and 2147483648 and 2147483653. `[i32::MIN, i32::MAX, 0]` gives `Inf`
+/// 2147483647 and `L1` -1 in OpenCV, 2147483648 and 4294967295 here. purecv computes
+/// these exactly and does not port the wrap.
+///
+/// # Errors
+/// `InvalidInput` for `Hamming`/`Hamming2` on anything but one `u8` channel and for
+/// `Relative` or `MinMax` (see [`norm_relative`]); `InvalidDimensions` for a mask of the
+/// wrong shape.
+///
+/// # Example
+/// ```
+/// use purecv::core::{norm, Matrix, NormTypes};
+///
+/// let src = Matrix::from_vec(1, 2, 1, vec![3.0f32, -4.0]);
+/// assert_eq!(norm(&src, NormTypes::L2, None).unwrap(), 5.0);
+/// assert_eq!(norm(&src, NormTypes::L2Sqr, None).unwrap(), 25.0);
+/// ```
 pub fn norm<T>(src: &Matrix<T>, norm_type: NormTypes, mask: Option<&Matrix<u8>>) -> Result<f64>
 where
     T: DataType + ToPrimitive + Default + Copy + Sync + Send + SimdElement,
 {
+    check_norm_type::<T>("norm", norm_type, src.channels)?;
+    let m = norm_mask("norm", src.rows, src.cols, mask)?;
+    let cn = src.channels;
     match norm_type {
-        NormTypes::Inf => {
-            #[cfg(feature = "parallel")]
-            {
-                if let Some(m) = mask {
-                    Ok(src
-                        .data
-                        .par_iter()
-                        .zip(m.data.par_iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| x.to_f64().unwrap_or(0.0).abs())
-                        .reduce(|| 0.0, f64::max))
-                } else {
-                    Ok(src
-                        .data
-                        .par_iter()
-                        .map(|&x| x.to_f64().unwrap_or(0.0).abs())
-                        .reduce(|| 0.0, f64::max))
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                if let Some(m) = mask {
-                    Ok(src
-                        .data
-                        .iter()
-                        .zip(m.data.iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| x.to_f64().unwrap_or(0.0).abs())
-                        .fold(0.0, f64::max))
-                } else {
-                    Ok(src
-                        .data
-                        .iter()
-                        .map(|&x| x.to_f64().unwrap_or(0.0).abs())
-                        .fold(0.0, f64::max))
-                }
-            }
+        NormTypes::Inf => Ok(fold_norm(&src.data, cn, m, f64::max, |x: T| {
+            x.to_f64().unwrap_or(0.0).abs()
+        })),
+        NormTypes::L1 => Ok(fold_norm(&src.data, cn, m, add_f64, |x: T| {
+            x.to_f64().unwrap_or(0.0).abs()
+        })),
+        NormTypes::L2 | NormTypes::L2Sqr => {
+            let sq_sum = norm_l2_sq(src, m);
+            Ok(if norm_type == NormTypes::L2 {
+                sq_sum.sqrt()
+            } else {
+                sq_sum
+            })
         }
-        NormTypes::L1 => {
-            #[cfg(feature = "parallel")]
-            {
-                if let Some(m) = mask {
-                    Ok(src
-                        .data
-                        .par_iter()
-                        .zip(m.data.par_iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| x.to_f64().unwrap_or(0.0).abs())
-                        .sum::<f64>())
-                } else {
-                    Ok(src
-                        .data
-                        .par_iter()
-                        .map(|&x| x.to_f64().unwrap_or(0.0).abs())
-                        .sum::<f64>())
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                if let Some(m) = mask {
-                    Ok(src
-                        .data
-                        .iter()
-                        .zip(m.data.iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| x.to_f64().unwrap_or(0.0).abs())
-                        .sum::<f64>())
-                } else {
-                    Ok(src
-                        .data
-                        .iter()
-                        .map(|&x| x.to_f64().unwrap_or(0.0).abs())
-                        .sum::<f64>())
-                }
-            }
-        }
-        NormTypes::L2 => {
-            // SIMD fast-path for L2 norm without mask
-            #[cfg(feature = "simd")]
-            {
-                if mask.is_none() && T::has_simd() {
-                    if let Some(sq_sum) = T::simd_norm_l2_sq(&src.data) {
-                        return Ok(sq_sum.sqrt());
-                    }
-                }
-            }
-
-            #[cfg(feature = "parallel")]
-            {
-                let sq_sum = if let Some(m) = mask {
-                    src.data
-                        .par_iter()
-                        .zip(m.data.par_iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| {
-                            let val = x.to_f64().unwrap_or(0.0);
-                            val * val
-                        })
-                        .sum::<f64>()
-                } else {
-                    src.data
-                        .par_iter()
-                        .map(|&x| {
-                            let val = x.to_f64().unwrap_or(0.0);
-                            val * val
-                        })
-                        .sum::<f64>()
-                };
-                Ok(sq_sum.sqrt())
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                let sq_sum = if let Some(m) = mask {
-                    src.data
-                        .iter()
-                        .zip(m.data.iter())
-                        .filter(|(_, &mask_val)| mask_val != 0)
-                        .map(|(&x, _)| {
-                            let val = x.to_f64().unwrap_or(0.0);
-                            val * val
-                        })
-                        .sum::<f64>()
-                } else {
-                    src.data
-                        .iter()
-                        .map(|&x| {
-                            let val = x.to_f64().unwrap_or(0.0);
-                            val * val
-                        })
-                        .sum::<f64>()
-                };
-                Ok(sq_sum.sqrt())
-            }
-        }
-        _ => Err(cv_err!(
-            tags::CORE,
-            NotImplemented,
-            "norm: norm type {:?} is not implemented",
-            norm_type
+        // check_norm_type admits only Hamming and Hamming2 here
+        _ => Ok(hamming_norm(
+            &src.data,
+            None,
+            m,
+            norm_type == NormTypes::Hamming2,
         )),
     }
 }
 
-/// Normalizes the norm or value range of an array.
+/// The sum of squares behind `L2` and `L2Sqr`, with the SIMD fast path when unmasked.
+fn norm_l2_sq<T>(src: &Matrix<T>, mask: Option<&[u8]>) -> f64
+where
+    T: ToPrimitive + Copy + Sync + Send + SimdElement,
+{
+    #[cfg(feature = "simd")]
+    {
+        if mask.is_none() && T::has_simd() {
+            if let Some(sq_sum) = T::simd_norm_l2_sq(&src.data) {
+                return sq_sum;
+            }
+        }
+    }
+    fold_norm(&src.data, src.channels, mask, add_f64, |x: T| {
+        let v = x.to_f64().unwrap_or(0.0);
+        v * v
+    })
+}
+
+/// Calculates the norm of the difference of two arrays, like
+/// [`cv::norm(src1, src2, normType, mask)`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L1073-L1263)
+/// without `NORM_RELATIVE` (see [`norm_relative`]).
 ///
-/// For MINMAX normalization, alpha is the lower bound and beta is the upper bound.
-/// For other norms, alpha is the norm value to reach.
+/// Norm types and the mask follow [`norm`]; Hamming counts the bits of `src1 ^ src2`.
+/// Differences never overflow: `u8` 0 and 255 differ by 255. For `f32` the difference is
+/// rounded to `f32` first, as OpenCV subtracts in `float`.
+///
+/// On `i32`, OpenCV subtracts and takes absolute values in `int`, which wraps on x86 when
+/// the difference leaves the `int` range: `[i32::MIN, i32::MAX, 0]` against
+/// `[i32::MAX, i32::MIN, 0]` gives `Inf` 1 and `L1` 2 in OpenCV. purecv computes the exact
+/// difference (`Inf` 4294967295 there) and does not port the wrap; see also [`norm`].
+///
+/// # Errors
+/// `InvalidDimensions` when the sources differ in rows or columns (OpenCV's `sameSize`)
+/// or the mask has the wrong shape; `IncompatibleChannels` when their channel counts differ
+/// (OpenCV's type check); `InvalidInput` as for [`norm`].
+///
+/// # Example
+/// ```
+/// use purecv::core::{norm_diff, Matrix, NormTypes};
+///
+/// let a = Matrix::from_vec(1, 2, 1, vec![0u8, 255]);
+/// let b = Matrix::from_vec(1, 2, 1, vec![255u8, 0]);
+/// assert_eq!(norm_diff(&a, &b, NormTypes::L1, None).unwrap(), 510.0);
+/// ```
+pub fn norm_diff<T>(
+    src1: &Matrix<T>,
+    src2: &Matrix<T>,
+    norm_type: NormTypes,
+    mask: Option<&Matrix<u8>>,
+) -> Result<f64>
+where
+    T: DataType + ToPrimitive + Default + Copy + Sync + Send + SimdElement,
+{
+    if src1.channels != src2.channels {
+        cv_bail!(
+            tags::CORE,
+            IncompatibleChannels,
+            "norm_diff: sources have {} and {} channels",
+            src1.channels,
+            src2.channels
+        );
+    }
+    if src1.rows != src2.rows || src1.cols != src2.cols {
+        cv_bail!(
+            tags::CORE,
+            InvalidDimensions,
+            "norm_diff: sources are {}×{} and {}×{}",
+            src1.rows,
+            src1.cols,
+            src2.rows,
+            src2.cols
+        );
+    }
+    check_norm_type::<T>("norm_diff", norm_type, src1.channels)?;
+    let m = norm_mask("norm_diff", src1.rows, src1.cols, mask)?;
+    let (a, b, cn) = (&src1.data, &src2.data, src1.channels);
+    match norm_type {
+        NormTypes::Inf => Ok(fold_norm_diff(a, b, cn, m, f64::max, |x: T, y: T| {
+            norm_diff_value(x, y).abs()
+        })),
+        NormTypes::L1 => Ok(fold_norm_diff(a, b, cn, m, add_f64, |x: T, y: T| {
+            norm_diff_value(x, y).abs()
+        })),
+        NormTypes::L2 | NormTypes::L2Sqr => {
+            let sq_sum = fold_norm_diff(a, b, cn, m, add_f64, |x: T, y: T| {
+                let d = norm_diff_value(x, y);
+                d * d
+            });
+            Ok(if norm_type == NormTypes::L2 {
+                sq_sum.sqrt()
+            } else {
+                sq_sum
+            })
+        }
+        _ => Ok(hamming_norm(
+            a,
+            Some(b),
+            m,
+            norm_type == NormTypes::Hamming2,
+        )),
+    }
+}
+
+/// Calculates the relative difference norm `norm_diff(src1, src2) / (norm(src2) + DBL_EPSILON)`,
+/// which is `cv::norm(src1, src2, normType | NORM_RELATIVE, mask)`
+/// ([norm.cpp](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L1092-L1095)).
+/// The mask applies to both norms. `src2` all zero divides by `f64::EPSILON`; both zero
+/// gives 0. `norm_type` is the plain norm (`L2`, not `L2 | Relative`), since [`NormTypes`]
+/// cannot hold a combination.
+///
+/// # Errors
+/// As [`norm_diff`].
+pub fn norm_relative<T>(
+    src1: &Matrix<T>,
+    src2: &Matrix<T>,
+    norm_type: NormTypes,
+    mask: Option<&Matrix<u8>>,
+) -> Result<f64>
+where
+    T: DataType + ToPrimitive + Default + Copy + Sync + Send + SimdElement,
+{
+    let diff = norm_diff(src1, src2, norm_type, mask)?;
+    Ok(diff / (norm(src2, norm_type, mask)? + f64::EPSILON))
+}
+
+/// Normalizes the norm or value range of an array, keeping the element type.
+///
+/// For [`NormTypes::MinMax`], `alpha` and `beta` are the bounds of the output range;
+/// they are sorted first, so `(255, 0)` equals `(0, 255)`. For `L1`, `L2` and `Inf`,
+/// `alpha` is the norm the output reaches and `beta` is ignored. A constant
+/// source (range or norm not above `f64::EPSILON`) maps to `min(alpha, beta)` for `MinMax`
+/// and to 0 for the norms.
+///
+/// `dtype` follows OpenCV's `rtype`: `-1` or a type code with the depth of `T` is accepted
+/// (`CV_MAT_DEPTH`, so `CV_32FC3` is fine for `f32`), and any other depth returns an error
+/// because `dst` is a `Matrix<T>`. Use [`normalize_to`] to write a different element type.
+///
+/// With a `mask`, only the selected pixels of `dst` are written and the others are kept;
+/// without a mask `dst` is replaced. `MinMax` measures the range over the selected pixels.
+/// `L1`, `L2` and `Inf` measure the norm of the selected pixels with [`norm`].
+///
+/// This is [`cv::normalize`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L1369-L1414);
+/// the output is `saturate_cast<T>(x * scale + shift)` through
+/// [`Matrix::convert_to_scaled`], so integer outputs round to nearest, ties to even.
 pub fn normalize<T>(
     src: &Matrix<T>,
     dst: &mut Matrix<T>,
     alpha: f64,
     beta: f64,
     norm_type: NormTypes,
-    _dtype: i32,
+    dtype: i32,
     mask: Option<&Matrix<u8>>,
 ) -> Result<()>
 where
-    T: DataType + Send + Sync + FromPrimitive + Default + Copy + ToPrimitive + SimdElement,
+    T: DataType + Send + Sync + Default + Copy + ToPrimitive + SimdElement + SaturateCast + 'static,
 {
-    // If dtype is negative, we keep source type. Currently we don't support converting here yet,
-    // so we just ignore it if it equals T's depth.
+    // `CV_MAT_DEPTH(rtype)`: the channel bits of a full type code do not count.
+    if dtype >= 0 && (dtype & 7) != T::depth() as i32 {
+        cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "normalize: dtype {} does not match the destination depth {}, use normalize_to to change the element type",
+            dtype,
+            T::depth() as i32
+        );
+    }
+    normalize_to(src, dst, alpha, beta, norm_type, mask)
+}
 
-    match norm_type {
+/// Normalizes the norm or value range of an array into a destination of another element
+/// type, like `cv::normalize` with `rtype` set to the depth of `U`.
+///
+/// Scale and shift are computed in `f64` as in
+/// [`cv::normalize`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/norm.cpp#L1369-L1414)
+/// (for an `f32` destination `scale` and `shift` are rounded to `f32` first, which is why the
+/// 0..1 range ends at 1.0000001), then applied with [`Matrix::convert_to_scaled`]: the
+/// output is `saturate_cast<U>(x * scale + shift)`. See [`normalize`] for the parameters.
+///
+/// Without a mask `dst` is replaced by the result. With a mask `dst` must already have
+/// the shape of `src` and only the selected elements are written. A mask without elements
+/// (0x0) is no mask, as in OpenCV. A destination
+/// type OpenCV has no depth for (`u32`, `u64`, `i64`) is handled like the others: values
+/// saturate to its range and nothing panics.
+///
+/// # Example
+/// ```
+/// use purecv::core::{normalize_to, Matrix, NormTypes};
+///
+/// let src = Matrix::from_vec(1, 4, 1, vec![10u8, 20, 30, 250]);
+/// let mut dst = Matrix::<f32>::new(1, 4, 1);
+/// normalize_to(&src, &mut dst, 0.0, 255.0, NormTypes::MinMax, None).unwrap();
+/// assert_eq!(dst.data, vec![0.0, 10.625, 21.25, 255.0]);
+/// ```
+pub fn normalize_to<T, U>(
+    src: &Matrix<T>,
+    dst: &mut Matrix<U>,
+    alpha: f64,
+    beta: f64,
+    norm_type: NormTypes,
+    mask: Option<&Matrix<u8>>,
+) -> Result<()>
+where
+    T: DataType + Send + Sync + Default + Copy + ToPrimitive + SimdElement + 'static,
+    U: SaturateCast + Default + Clone + Send,
+{
+    // A mask without elements is no mask, as OpenCV's `mask.empty()` tests.
+    let mask = mask.filter(|m| !m.data.is_empty());
+    if let Some(m) = mask {
+        if m.rows != src.rows || m.cols != src.cols || m.channels != 1 {
+            cv_bail!(
+                tags::CORE,
+                InvalidDimensions,
+                "normalize: mask must be a single-channel {}×{} matrix, got {}×{}×{}",
+                src.rows,
+                src.cols,
+                m.rows,
+                m.cols,
+                m.channels
+            );
+        }
+        if dst.rows != src.rows || dst.cols != src.cols || dst.channels != src.channels {
+            cv_bail!(
+                tags::CORE,
+                InvalidDimensions,
+                "normalize: a masked destination must have the shape of src ({}×{}×{}), got {}×{}×{}",
+                src.rows,
+                src.cols,
+                src.channels,
+                dst.rows,
+                dst.cols,
+                dst.channels
+            );
+        }
+    }
+    let channels = src.channels.max(1);
+    let selected = |i: usize| mask.is_none_or(|m| m.data[i / channels] != 0);
+
+    let (scale, shift) = match norm_type {
         NormTypes::MinMax => {
-            let mut min_val = f64::MAX;
-            let mut max_val = f64::MIN;
-
-            if let Some(m) = mask {
-                for (&val, &mask_val) in src.data.iter().zip(m.data.iter()) {
-                    if mask_val != 0 {
-                        let v = val.to_f64().unwrap_or(0.0);
-                        if v < min_val {
-                            min_val = v;
-                        }
-                        if v > max_val {
-                            max_val = v;
-                        }
-                    }
+            let (mut smin, mut smax) = (f64::INFINITY, f64::NEG_INFINITY);
+            // NaN fails both comparisons, so it never becomes a bound.
+            let mut widen = |x: T| {
+                let v = x.to_f64().unwrap_or(0.0);
+                if v < smin {
+                    smin = v;
                 }
-            } else {
-                for &val in src.data.iter() {
-                    let v = val.to_f64().unwrap_or(0.0);
-                    if v < min_val {
-                        min_val = v;
-                    }
-                    if v > max_val {
-                        max_val = v;
-                    }
+                if v > smax {
+                    smax = v;
                 }
-            }
-
-            let scale = if max_val != min_val {
-                (beta - alpha) / (max_val - min_val)
-            } else {
-                0.0
             };
-
-            #[cfg(feature = "parallel")]
-            {
-                if let Some(m) = mask {
-                    dst.data
-                        .par_iter_mut()
-                        .zip(src.data.par_iter())
-                        .zip(m.data.par_iter())
-                        .for_each(|((d, &s), &mask_val)| {
-                            if mask_val != 0 {
-                                let v = s.to_f64().unwrap_or(0.0);
-                                let res = (v - min_val) * scale + alpha;
-                                *d = T::from_f64(res).unwrap_or(T::default());
-                            }
-                        });
-                } else {
-                    dst.data
-                        .par_iter_mut()
-                        .zip(src.data.par_iter())
-                        .for_each(|(d, &s)| {
-                            let v = s.to_f64().unwrap_or(0.0);
-                            let res = (v - min_val) * scale + alpha;
-                            *d = T::from_f64(res).unwrap_or(T::default());
-                        });
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                if let Some(m) = mask {
-                    for (i, &mask_val) in m.data.iter().enumerate() {
-                        if mask_val != 0 {
-                            let v = src.data[i].to_f64().unwrap_or(0.0);
-                            let res = (v - min_val) * scale + alpha;
-                            dst.data[i] = T::from_f64(res).unwrap_or(T::default());
-                        }
-                    }
-                } else {
-                    for (d, s) in dst.data.iter_mut().zip(src.data.iter()) {
-                        let v = s.to_f64().unwrap_or(0.0);
-                        let res = (v - min_val) * scale + alpha;
-                        *d = T::from_f64(res).unwrap_or(T::default());
+            // The unmasked loop is the hot path: no per-element mask test.
+            if mask.is_none() {
+                src.data.iter().for_each(|&x| widen(x));
+            } else {
+                for (i, &x) in src.data.iter().enumerate() {
+                    if selected(i) {
+                        widen(x);
                     }
                 }
             }
+            if smin > smax {
+                // nothing selected: OpenCV reports 0 for both
+                (smin, smax) = (0.0, 0.0);
+            }
+            let (dmin, dmax) = (alpha.min(beta), alpha.max(beta));
+            let mut scale = (dmax - dmin)
+                * if smax - smin > f64::EPSILON {
+                    1.0 / (smax - smin)
+                } else {
+                    0.0
+                };
+            let shift = if U::IS_FLOAT && core::mem::size_of::<U>() == 4 {
+                scale = scale as f32 as f64;
+                (dmin as f32 - (smin * scale) as f32) as f64
+            } else {
+                dmin - smin * scale
+            };
+            (scale, shift)
         }
         NormTypes::L1 | NormTypes::L2 | NormTypes::Inf => {
             let n = norm(src, norm_type, mask)?;
-            let scale = if n != 0.0 { alpha / n } else { 0.0 };
-
-            #[cfg(feature = "parallel")]
-            {
-                if let Some(m) = mask {
-                    dst.data
-                        .par_iter_mut()
-                        .zip(src.data.par_iter())
-                        .zip(m.data.par_iter())
-                        .for_each(|((d, &s), &mask_val)| {
-                            if mask_val != 0 {
-                                let res = s.to_f64().unwrap_or(0.0) * scale;
-                                *d = T::from_f64(res).unwrap_or(T::default());
-                            }
-                        });
-                } else {
-                    dst.data
-                        .par_iter_mut()
-                        .zip(src.data.par_iter())
-                        .for_each(|(d, &s)| {
-                            let res = s.to_f64().unwrap_or(0.0) * scale;
-                            *d = T::from_f64(res).unwrap_or(T::default());
-                        });
-                }
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                if let Some(m) = mask {
-                    for (i, &mask_val) in m.data.iter().enumerate() {
-                        if mask_val != 0 {
-                            let res = src.data[i].to_f64().unwrap_or(0.0) * scale;
-                            dst.data[i] = T::from_f64(res).unwrap_or(T::default());
-                        }
-                    }
-                } else {
-                    for (d, s) in dst.data.iter_mut().zip(src.data.iter()) {
-                        let res = s.to_f64().unwrap_or(0.0) * scale;
-                        *d = T::from_f64(res).unwrap_or(T::default());
-                    }
-                }
-            }
+            (if n > f64::EPSILON { alpha / n } else { 0.0 }, 0.0)
         }
         _ => cv_bail!(
             tags::CORE,
             NotImplemented,
-            "normalize: requested normalization type is not implemented yet"
+            "normalize: norm type {:?} is not supported, as in OpenCV only MinMax, L1, L2 and Inf are",
+            norm_type
         ),
+    };
+
+    // Without a mask every element is written; only the shape can need a new buffer.
+    if mask.is_none() {
+        dst.create(src.rows, src.cols, src.channels);
     }
+    src.convert_scaled_into(&mut dst.data, scale, shift, selected);
     Ok(())
 }
 
-/// Reduces a matrix to a vector.
+/// The type `cv::reduce` accumulates a sum in, see `reduceR_`/`reduceC_`.
+#[derive(Clone, Copy, PartialEq)]
+enum ReduceAcc {
+    /// `int`: sums of `u8` sources, wrapping like the C++ `int`.
+    Int,
+    F32,
+    F64,
+}
+
+/// The sums `cv::reduce` knows (`REDUCE_SUM`, `REDUCE_SUM2` and `REDUCE_AVG` after its
+/// promotion): `8U` to `32S`/`32F`/`64F`, `16U`/`16S`/`32F` to `32F`/`64F`, `64F` to `64F`.
+/// Source: [`cv::reduce`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/matrix_operations.cpp#L765-L850).
+fn reduce_sum_acc(src: Depth, dst: Depth) -> Option<ReduceAcc> {
+    use Depth::*;
+    match (src, dst) {
+        (CV_8U, CV_32S | CV_32F | CV_64F) => Some(ReduceAcc::Int),
+        (CV_16U | CV_16S | CV_32F, CV_32F) => Some(ReduceAcc::F32),
+        (CV_16U | CV_16S | CV_32F, CV_64F) | (CV_64F, CV_64F) => Some(ReduceAcc::F64),
+        _ => None,
+    }
+}
+
+/// Reduces a matrix to a vector, keeping the element type.
 ///
-/// dim 0: reduced to 1 row.
-/// dim 1: reduced to 1 column.
+/// `dim` 0 reduces to one row, `dim` 1 to one column. This is
+/// [`reduce_to`] with the destination type `T`, so it accepts the (source, destination)
+/// pairs `cv::reduce` accepts with `dtype` equal to the source depth: [`ReduceTypes::Max`]
+/// and [`ReduceTypes::Min`] on `u8`, `u16`, `i16`, `f32` and `f64`, and the sums
+/// ([`ReduceTypes::Sum`], [`ReduceTypes::Avg`], [`ReduceTypes::Sum2`]) on `f32` and `f64`,
+/// plus [`ReduceTypes::Avg`] on `u8`, which is summed in `i32` and converted back
+/// once, rounding ties to even (1.5 becomes 2, 2.5 becomes 2). Everything else, for
+/// example a `u8` sum into `u8` (OpenCV asks for a `dtype`) or any `i32` reduction, returns
+/// an error; use [`reduce_to`] for a wider destination.
+///
+/// # Example
+/// ```
+/// use purecv::core::types::ReduceTypes;
+/// use purecv::core::{reduce, Matrix};
+///
+/// let m = Matrix::from_vec(2, 2, 1, vec![1u8, 2, 2, 3]);
+/// assert_eq!(reduce(&m, 0, ReduceTypes::Avg).unwrap().data, vec![2, 2]);
+/// assert!(reduce(&m, 0, ReduceTypes::Sum).is_err());
+/// ```
 pub fn reduce<T>(src: &Matrix<T>, dim: i32, reduce_op: ReduceTypes) -> Result<Matrix<T>>
 where
-    T: DataType
-        + Num
-        + ToPrimitive
-        + FromPrimitive
-        + Copy
-        + Send
-        + Sync
-        + PartialOrd
-        + Default
-        + 'static,
+    T: DataType + ToPrimitive + SaturateCast + Default + Clone + Send + Sync + 'static,
 {
-    let (rows, cols) = if dim == 0 {
-        (1, src.cols)
-    } else if dim == 1 {
-        (src.rows, 1)
-    } else {
-        cv_bail!(
+    reduce_to::<T, T>(src, dim, reduce_op)
+}
+
+/// Reduces a matrix to a vector of another element type, like `cv::reduce` with `dtype`
+/// set to the depth of `U`.
+///
+/// `dim` 0 reduces to one row, `dim` 1 to one column. The accepted (source, destination)
+/// pairs are those of
+/// [`cv::reduce`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/matrix_operations.cpp#L765-L850);
+/// any other pair returns [`PureCvError::NotImplemented`] where OpenCV raises
+/// `StsUnsupportedFormat`:
+///
+/// | operation | source to destination |
+/// |---|---|
+/// | `Sum`, `Sum2` | `u8` to `i32`/`f32`/`f64`; `u16`, `i16` to `f32`/`f64`; `f32` to `f32`/`f64`; `f64` to `f64` |
+/// | `Max`, `Min` | `u8`, `u16`, `i16`, `f32`, `f64` to the same type |
+/// | `Avg` | the `Sum` pairs, after a destination narrower than `i32` is promoted to `i32` |
+///
+/// The sum is accumulated in OpenCV's type for the pair (`i32` for a `u8` source, else the
+/// destination type; `i32` sums wrap as the C++ `int` does). `Avg` is the sum in the
+/// promoted destination type followed by one conversion with the scale `1/n`, so a `u8`
+/// average into `u8` is rounded to even and saturated once. `Sum2` adds the squares.
+///
+/// An empty source returns an error. The element types OpenCV has no depth for (`u32`,
+/// `u64`, `i64`) are not [`DataType`], so they cannot be named here; `i8` has a depth but
+/// no pair, so it is rejected like `i32`.
+///
+/// # Example
+/// ```
+/// use purecv::core::types::ReduceTypes;
+/// use purecv::core::{reduce_to, Matrix};
+///
+/// let m = Matrix::from_vec(2, 2, 1, vec![200u8, 1, 100, 2]);
+/// let sum: Matrix<i32> = reduce_to(&m, 0, ReduceTypes::Sum).unwrap();
+/// assert_eq!(sum.data, vec![300, 3]); // does not fit in u8
+/// ```
+pub fn reduce_to<T, U>(src: &Matrix<T>, dim: i32, reduce_op: ReduceTypes) -> Result<Matrix<U>>
+where
+    T: DataType + ToPrimitive + Copy + Send + Sync + 'static,
+    U: DataType + SaturateCast + Default + Clone + Send + Sync + 'static,
+{
+    let (rows, cols) = match dim {
+        0 => (1, src.cols),
+        1 => (src.rows, 1),
+        _ => cv_bail!(
             tags::CORE,
             InvalidInput,
             "reduce: dim must be 0 or 1, got {}",
             dim
+        ),
+    };
+    if src.rows == 0 || src.cols == 0 {
+        cv_bail!(tags::CORE, InvalidInput, "reduce: the source is empty");
+    }
+
+    let (sdepth, ddepth) = (T::depth(), U::depth());
+    let avg = reduce_op == ReduceTypes::Avg;
+    // `REDUCE_AVG` sums into 32S when both depths are narrower than that.
+    let wdepth = if avg
+        && (sdepth as i32) < Depth::CV_32S as i32
+        && (ddepth as i32) < Depth::CV_32S as i32
+    {
+        Depth::CV_32S
+    } else {
+        ddepth
+    };
+    let acc = match reduce_op {
+        ReduceTypes::Max | ReduceTypes::Min => {
+            if sdepth != ddepth
+                || !matches!(
+                    sdepth,
+                    Depth::CV_8U | Depth::CV_16U | Depth::CV_16S | Depth::CV_32F | Depth::CV_64F
+                )
+            {
+                None
+            } else {
+                Some(ReduceAcc::F64)
+            }
+        }
+        ReduceTypes::Sum | ReduceTypes::Avg | ReduceTypes::Sum2 => reduce_sum_acc(sdepth, wdepth),
+    };
+    let Some(acc) = acc else {
+        cv_bail!(
+            tags::CORE,
+            NotImplemented,
+            "reduce: unsupported combination of input and output array formats ({:?} into {:?} for {:?})",
+            sdepth,
+            ddepth,
+            reduce_op
         );
     };
 
-    let mut dst_data = vec![T::default(); rows * cols * src.channels];
     let channels = src.channels;
-    let src_rows = src.rows;
-    let src_cols = src.cols;
-
-    #[cfg(feature = "parallel")]
-    {
-        dst_data.par_iter_mut().enumerate().for_each(|(idx, d)| {
-            let channel = idx % channels;
-            let pos = idx / channels;
-
-            let count = if dim == 0 { src_rows } else { src_cols };
-            let mut accum: f64 = match reduce_op {
-                ReduceTypes::Sum | ReduceTypes::Avg => 0.0,
-                ReduceTypes::Max => f64::MIN,
-                ReduceTypes::Min => f64::MAX,
-            };
-
-            for i in 0..count {
-                let (r, c) = if dim == 0 { (i, pos) } else { (pos, i) };
-                if let Some(val) = src.get(r, c, channel).and_then(|v| v.to_f64()) {
-                    match reduce_op {
-                        ReduceTypes::Sum | ReduceTypes::Avg => accum += val,
-                        ReduceTypes::Max => {
-                            if val > accum {
-                                accum = val;
+    let count = if dim == 0 { src.rows } else { src.cols };
+    let at = |idx: usize, i: usize| -> f64 {
+        let (channel, pos) = (idx % channels, idx / channels);
+        let (r, c) = if dim == 0 { (i, pos) } else { (pos, i) };
+        src.data[(r * src.cols + c) * channels + channel]
+            .to_f64()
+            .unwrap_or(0.0)
+    };
+    let value = |idx: usize| -> f64 {
+        match reduce_op {
+            // std::max(a, b) and std::min(a, b)
+            ReduceTypes::Max => (1..count).fold(at(idx, 0), |a, i| {
+                let b = at(idx, i);
+                if a < b {
+                    b
+                } else {
+                    a
+                }
+            }),
+            ReduceTypes::Min => (1..count).fold(at(idx, 0), |a, i| {
+                let b = at(idx, i);
+                if b < a {
+                    b
+                } else {
+                    a
+                }
+            }),
+            _ => {
+                let sq = reduce_op == ReduceTypes::Sum2;
+                match acc {
+                    ReduceAcc::Int => {
+                        let term = |i: usize| {
+                            let x = at(idx, i) as i32;
+                            if sq {
+                                x.wrapping_mul(x)
+                            } else {
+                                x
                             }
-                        }
-                        ReduceTypes::Min => {
-                            if val < accum {
-                                accum = val;
+                        };
+                        (1..count).fold(term(0), |a, i| a.wrapping_add(term(i))) as f64
+                    }
+                    ReduceAcc::F32 => {
+                        let term = |i: usize| {
+                            let x = at(idx, i) as f32;
+                            if sq {
+                                x * x
+                            } else {
+                                x
                             }
-                        }
+                        };
+                        (1..count).fold(term(0), |a, i| a + term(i)) as f64
+                    }
+                    ReduceAcc::F64 => {
+                        let term = |i: usize| {
+                            let x = at(idx, i);
+                            if sq {
+                                x * x
+                            } else {
+                                x
+                            }
+                        };
+                        (1..count).fold(term(0), |a, i| a + term(i))
                     }
                 }
             }
-
-            let res = if reduce_op == ReduceTypes::Avg {
-                accum / count as f64
-            } else {
-                accum
-            };
-            *d = T::from_f64(res).unwrap_or_default();
-        });
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    {
-        for (idx, d) in dst_data.iter_mut().enumerate() {
-            let channel = idx % channels;
-            let pos = idx / channels;
-
-            let count = if dim == 0 { src_rows } else { src_cols };
-            let mut accum: f64 = match reduce_op {
-                ReduceTypes::Sum | ReduceTypes::Avg => 0.0,
-                ReduceTypes::Max => f64::MIN,
-                ReduceTypes::Min => f64::MAX,
-            };
-
-            for i in 0..count {
-                let (r, c) = if dim == 0 { (i, pos) } else { (pos, i) };
-                if let Some(val) = src.get(r, c, channel).and_then(|v| v.to_f64()) {
-                    match reduce_op {
-                        ReduceTypes::Sum | ReduceTypes::Avg => accum += val,
-                        ReduceTypes::Max => {
-                            if val > accum {
-                                accum = val;
-                            }
-                        }
-                        ReduceTypes::Min => {
-                            if val < accum {
-                                accum = val;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let res = if reduce_op == ReduceTypes::Avg {
-                accum / count as f64
-            } else {
-                accum
-            };
-            *d = T::from_f64(res).unwrap_or_default();
         }
-    }
+    };
 
-    Ok(Matrix {
-        rows,
-        cols,
-        channels,
-        data: dst_data,
-    })
+    let n = rows * cols * channels;
+    #[cfg(feature = "parallel")]
+    let values: Vec<f64> = (0..n).into_par_iter().map(value).collect();
+    #[cfg(not(feature = "parallel"))]
+    let values: Vec<f64> = (0..n).map(value).collect();
+
+    if !avg {
+        let data: Vec<U> = values.into_iter().map(U::saturate_from_f64).collect();
+        return Ok(Matrix::from_vec(rows, cols, channels, data));
+    }
+    // The sum is exact in the working type; `convertTo(dst, type, 1./n)` then converts it
+    // once, with the arithmetic precision that conversion selects for the pair.
+    let scale = 1.0 / count as f64;
+    match wdepth {
+        Depth::CV_32S => {
+            let w = Matrix::from_vec(
+                rows,
+                cols,
+                channels,
+                values.into_iter().map(|v| v as i32).collect::<Vec<i32>>(),
+            );
+            w.convert_to_scaled::<U>(scale, 0.0)
+        }
+        Depth::CV_32F => {
+            let w = Matrix::from_vec(
+                rows,
+                cols,
+                channels,
+                values.into_iter().map(|v| v as f32).collect::<Vec<f32>>(),
+            );
+            w.convert_to_scaled::<U>(scale, 0.0)
+        }
+        _ => Matrix::from_vec(rows, cols, channels, values).convert_to_scaled::<U>(scale, 0.0),
+    }
 }
 
 /// Counts non-zero array elements.
@@ -1557,10 +2054,40 @@ where
     }
 }
 
+/// Checks whether any array element is non-zero (OpenCV `hasNonZero`).
+///
+/// The input matrix must be single-channel (OpenCV asserts `cn == 1`). An empty
+/// matrix has no non-zero element, so the result is `false`.
+///
+/// # Errors
+///
+/// Returns an error if `src` has more than one channel.
+pub fn has_non_zero<T>(src: &Matrix<T>) -> Result<bool>
+where
+    T: Num + Copy + Send + Sync + 'static,
+{
+    if src.channels != 1 {
+        cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "has_non_zero: requires a single-channel matrix, got {} channels",
+            src.channels
+        );
+    }
+    #[cfg(feature = "parallel")]
+    {
+        Ok(src.data.par_iter().any(|&x| !x.is_zero()))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        Ok(src.data.iter().any(|&x| !x.is_zero()))
+    }
+}
+
 /// Checks if the array contains no zero elements.
 ///
-/// This provides rapid evaluation checking if no exact 'zero' value exists throughout
-/// the matrix structure natively mapping to OpenCV's iteration check mechanisms without relying on FFI bindings.
+/// This is a purecv-only predicate: OpenCV has no counterpart, and it is not
+/// the negation of [`has_non_zero`] (which asks whether *any* element is non-zero).
 ///
 /// Returns true if all elements are non-zero (i.e. it does not contain any zero), false otherwise.
 ///
@@ -1618,7 +2145,16 @@ where
 
 /// Calculates the weighted sum of two matrices.
 ///
-/// dst = src1*alpha + src2*beta + gamma
+/// dst = saturate_cast(src1*alpha + src2*beta + gamma)
+///
+/// Follows `cv::addWeighted`: the sum is rounded half to even and clamped to the
+/// range of the element type, so `u8` `51.5` gives `52` and `910` gives `255`.
+/// The working precision depends on the depth, see [`WeightedOps`]: `f32` for
+/// `u8`, `i8`, `u16` and `i16`, `f64` for `i32`, `f32` and `f64`.
+///
+/// `u32`, `u64` and `i64` have no OpenCV depth; they are computed in `f64`,
+/// rounded and clamped like the depths above (no panic, no wrapping). An `i32`
+/// sum outside the `i32` range clamps, where OpenCV returns `INT_MIN`.
 pub fn add_weighted<T>(
     src1: &Matrix<T>,
     alpha: f64,
@@ -1634,7 +2170,7 @@ where
         + PartialOrd
         + Bounded
         + ToPrimitive
-        + FromPrimitive
+        + WeightedOps
         + Default
         + SimdElement
         + 'static,
@@ -1657,7 +2193,8 @@ where
 
     #[cfg(feature = "simd")]
     {
-        // Only f32/f64 have simd_add_weighted; u8 and others use the scalar fallback.
+        // Only f32/f64 have simd_add_weighted (the same `f64` working type as the
+        // scalar path below); the other depths use the scalar fallback.
         if (core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
             || core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>())
             && <T as SimdElement>::has_simd()
@@ -1668,13 +2205,12 @@ where
     }
 
     binary_op!(dst, src1, src2, T, T, |d, s1, s2| {
-        let val = s1.to_f64().unwrap_or(0.0) * alpha + s2.to_f64().unwrap_or(0.0) * beta + gamma;
-        *d = T::from_f64(val).unwrap_or(T::zero());
+        *d = s1.weighted_sum_op(s2, alpha, beta, gamma);
     });
 
     Ok(dst)
 }
-///
+
 /// dst = sqrt(src)
 pub fn sqrt<T>(src: &Matrix<T>) -> Result<Matrix<T>>
 where
@@ -1779,6 +2315,15 @@ where
 /// Scales, calculates absolute values, and converts the result to 8-bit.
 ///
 /// dst(I) = saturate_cast<u8>(|src(I)*alpha + beta|)
+///
+/// Follows `cvtabs_32f` in `convert_scale.simd.hpp`
+/// ([source](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/convert_scale.simd.hpp#L220-L226)):
+/// every source depth, `f64` included, is converted to `f32`, scaled there, and the
+/// absolute value is rounded half to even and clamped to `u8` (NaN gives `0`). The
+/// product and the sum are not fused, unlike OpenCV's vector loop. OpenCV's scalar tail
+/// (rows narrower than one vector) multiplies `f64` input in `f64`; purecv follows the
+/// vector loop. Where the scaled value passes `i32::MAX`, OpenCV on x86 returns `0` and
+/// purecv clamps to `255`.
 pub fn convert_scale_abs<T>(src: &Matrix<T>, alpha: f64, beta: f64) -> Result<Matrix<u8>>
 where
     T: Num + Copy + Send + Sync + ToPrimitive + Default + SimdElement + 'static,
@@ -1797,9 +2342,10 @@ where
         }
     }
 
+    let (alpha_f32, beta_f32) = (alpha as f32, beta as f32);
     unary_op!(dst, src, u8, T, |d, s| {
-        let val = (s.to_f64().unwrap_or(0.0) * alpha + beta).abs();
-        *d = val.clamp(0.0, 255.0).round() as u8;
+        let val = (s.to_f64().unwrap_or(0.0) as f32 * alpha_f32 + beta_f32).abs();
+        *d = u8::saturate_from_f32(val);
     });
 
     Ok(dst)
@@ -1813,6 +2359,11 @@ pub const GEMM_3_T: i32 = 4;
 ///
 /// dst = alpha * op(src1) * op(src2) + beta * op(src3)
 /// where op(X) is X or X^T based on flags.
+///
+/// The sum is accumulated in `f64` and written with `saturate_cast`, so an
+/// integer output rounds half to even and clamps to the range of `T`. OpenCV
+/// accepts only `f32` and `f64` (and complex) here, so the integer outputs are
+/// purecv's own choice.
 pub fn gemm<T>(
     src1: &Matrix<T>,
     src2: &Matrix<T>,
@@ -1822,7 +2373,7 @@ pub fn gemm<T>(
     flags: i32,
 ) -> Result<Matrix<T>>
 where
-    T: Num + Copy + Send + Sync + ToPrimitive + FromPrimitive + Default + 'static,
+    T: Num + Copy + Send + Sync + ToPrimitive + SaturateCast + Default + 'static,
 {
     let trans1 = (flags & GEMM_1_T) != 0;
     let trans2 = (flags & GEMM_2_T) != 0;
@@ -1889,8 +2440,7 @@ where
                         };
 
                         let final_val = alpha * sum + beta * v3;
-                        row_slice[j * src1.channels + c] =
-                            T::from_f64(final_val).unwrap_or(T::zero());
+                        row_slice[j * src1.channels + c] = T::saturate_from_f64(final_val);
                     }
                 }
             });
@@ -1928,7 +2478,7 @@ where
                     };
 
                     let final_val = alpha * sum + beta * v3;
-                    dst.set(i, j, c, T::from_f64(final_val).unwrap_or(T::zero()));
+                    dst.set(i, j, c, T::saturate_from_f64(final_val));
                 }
             }
         }
@@ -1977,13 +2527,26 @@ where
 
 /// Checks if array elements lie within a specified range.
 ///
-/// The function checks if every element of the input matrix is within the range `[min_val, max_val]`.
+/// Follows OpenCV's
+/// [`checkRange`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/mathfuncs.cpp#L1508-L1622):
+///
+/// * On `f32` and `f64` the range is `[min_val, max_val)`, ordered like
+///   [`f64::total_cmp`]: `-0.0` sorts below `0.0`, NaN elements are out of range against
+///   finite bounds, and a positive NaN bound sorts above `+inf`. `f32` first clamps its bounds
+///   to `+-f32::MAX` and rounds them to `f32`, so infinite elements and `f32::MAX` always fail.
+/// * On `u8`, `i8`, `u16`, `i16` and `i32` the range is `[floor(min_val), ceil(max_val) - 1]`,
+///   inclusive at both ends, so a fractional lower bound rounds down. Rounded bounds that are
+///   empty, or that lie outside the element type, answer `false` even on an empty matrix. A
+///   bound that does not fit an `i32` saturates to the `i32` range and NaN converts to `0`,
+///   like `SaturateCast`; OpenCV's result there is a build-dependent signed overflow, not
+///   ported.
+/// * Any other element type has no OpenCV depth and is treated like `f64`.
 ///
 /// # Arguments
 ///
 /// * `src` - Input matrix.
-/// * `min_val` - Lower boundary of the range (inclusive).
-/// * `max_val` - Upper boundary of the range (inclusive).
+/// * `min_val` - Lower boundary of the range.
+/// * `max_val` - Upper boundary of the range.
 ///
 /// # Example
 ///
@@ -1998,10 +2561,81 @@ pub fn check_range<T>(src: &Matrix<T>, min_val: f64, max_val: f64) -> bool
 where
     T: Num + Copy + Send + Sync + ToPrimitive + Default + 'static,
 {
+    if let Some(depth_limits) = integer_depth_limits::<T>() {
+        return check_integer_range(src, depth_limits, min_val, max_val);
+    }
+    let (lower, upper) = if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>() {
+        // `std::max` and `std::min` keep a NaN first operand, unlike `f64::max` and `f64::min`.
+        let flt_max = f64::from(f32::MAX);
+        let lower = if min_val < -flt_max {
+            -flt_max
+        } else {
+            min_val
+        };
+        let upper = if max_val > flt_max { flt_max } else { max_val };
+        (round_bound_to_f32(lower), round_bound_to_f32(upper))
+    } else {
+        (min_val, max_val)
+    };
+    // `total_cmp` is the order of OpenCV's `CV_TOGGLE_FLT` and `CV_TOGGLE_DBL`, and widening an
+    // `f32` to `f64` preserves it.
     src.data.iter().all(|&val| {
         let v = val.to_f64().unwrap_or(0.0);
-        v >= min_val && v <= max_val
+        v.total_cmp(&lower).is_ge() && v.total_cmp(&upper).is_lt()
     })
+}
+
+/// The `(min, max)` of an element type with an OpenCV integer depth, else `None`.
+fn integer_depth_limits<T: 'static>() -> Option<(i32, i32)> {
+    let id = core::any::TypeId::of::<T>();
+    if id == core::any::TypeId::of::<u8>() {
+        Some((u8::MIN.into(), u8::MAX.into()))
+    } else if id == core::any::TypeId::of::<i8>() {
+        Some((i8::MIN.into(), i8::MAX.into()))
+    } else if id == core::any::TypeId::of::<u16>() {
+        Some((u16::MIN.into(), u16::MAX.into()))
+    } else if id == core::any::TypeId::of::<i16>() {
+        Some((i16::MIN.into(), i16::MAX.into()))
+    } else if id == core::any::TypeId::of::<i32>() {
+        Some((i32::MIN, i32::MAX))
+    } else {
+        None
+    }
+}
+
+/// `checkRange` on an integer depth, with its `int` conversions of the bounds.
+fn check_integer_range<T>(
+    src: &Matrix<T>,
+    (depth_min, depth_max): (i32, i32),
+    min_val: f64,
+    max_val: f64,
+) -> bool
+where
+    T: ToPrimitive + Copy,
+{
+    // `as` saturates and maps NaN to 0, like `SaturateCast`; OpenCV's conversions of a bound
+    // outside the `int` range are build-dependent and not ported.
+    let lower = min_val.floor() as i32;
+    let upper = if max_val > f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        (max_val.ceil() as i32).saturating_sub(1)
+    };
+    if lower > depth_max || upper < depth_min || upper < lower {
+        return false;
+    }
+    src.data
+        .iter()
+        .all(|val| val.to_i32().is_some_and(|v| lower <= v && v <= upper))
+}
+
+/// `(float)bound` as an `f64`. A NaN stays as it is: an `as` cast does not pin its sign.
+fn round_bound_to_f32(bound: f64) -> f64 {
+    if bound.is_nan() {
+        bound
+    } else {
+        f64::from(bound as f32)
+    }
 }
 
 /// Computes the scalar dot product of two matrices (vectors).
@@ -2174,27 +2808,43 @@ where
 ///
 /// * `src` - Input square single-channel matrix.
 ///
+/// # Errors
+/// Returns `PureCvError::InvalidInput` for an empty, non-square or multi-channel matrix, where
+/// [`cv::determinant`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/lapack.cpp#L715-L781)
+/// asserts.
+///
 /// # Example
 ///
 /// ```rust
 /// use purecv::core::{Matrix, determinant};
 ///
 /// let mat = Matrix::from_vec(2, 2, 1, vec![1.0, 2.0, 3.0, 4.0]);
-/// let det = determinant(&mat);
+/// let det = determinant(&mat).unwrap();
 /// assert_eq!(det, -2.0); // 1*4 - 2*3 = -2
 /// ```
-pub fn determinant<T>(src: &Matrix<T>) -> f64
+pub fn determinant<T>(src: &Matrix<T>) -> Result<f64>
 where
     T: Num + Copy + Send + Sync + ToPrimitive + Default + 'static,
 {
-    if src.rows != src.cols || src.channels != 1 {
-        return 0.0;
+    if src.rows == 0 || src.rows != src.cols || src.channels != 1 {
+        cv_bail!(
+            tags::CORE,
+            InvalidInput,
+            "determinant: expected a non-empty square single-channel matrix, got {}×{}×{}",
+            src.rows,
+            src.cols,
+            src.channels
+        );
     }
+    Ok(determinant_square(src))
+}
 
+/// The determinant of a non-empty square single-channel matrix (checked by [`determinant`]).
+fn determinant_square<T>(src: &Matrix<T>) -> f64
+where
+    T: Num + Copy + Send + Sync + ToPrimitive + Default + 'static,
+{
     let n = src.rows;
-    if n == 0 {
-        return 0.0;
-    }
 
     match n {
         1 => src.data[0].to_f64().unwrap_or(0.0),
@@ -2296,7 +2946,9 @@ pub enum DecompTypes {
 ///
 /// # Returns
 ///
-/// Returns the determinant of `src`.
+/// Returns `1.0` when the matrix was inverted and `0.0` when it is singular, in which case `dst`
+/// is filled with zeros. As in OpenCV's `DECOMP_LU`, the value is a flag, not the determinant;
+/// call [`determinant`] for that.
 ///
 /// # Example
 ///
@@ -2305,7 +2957,8 @@ pub enum DecompTypes {
 ///
 /// let a = Matrix::from_vec(2, 2, 1, vec![4.0, 7.0, 2.0, 6.0]);
 /// let mut inv_a = Matrix::<f64>::new(2, 2, 1);
-/// let det = invert(&a, &mut inv_a, DecompTypes::DECOMP_LU).unwrap();
+/// let ok = invert(&a, &mut inv_a, DecompTypes::DECOMP_LU).unwrap();
+/// assert_eq!(ok, 1.0);
 /// ```
 pub fn invert<T>(src: &Matrix<T>, dst: &mut Matrix<f64>, flags: DecompTypes) -> Result<f64>
 where
@@ -2327,9 +2980,14 @@ where
     set_identity(&mut identity, Scalar::new(1.0, 0.0, 0.0, 0.0));
 
     if solve(src, &identity, dst, flags)? {
-        Ok(determinant(src))
+        Ok(1.0)
     } else {
-        dst.data.fill(0.0);
+        // OpenCV creates `dst` as n x n before it decomposes, so it is n x n even when singular.
+        dst.rows = n;
+        dst.cols = n;
+        dst.channels = 1;
+        dst.data.clear();
+        dst.data.resize(n * n, 0.0);
         Ok(0.0)
     }
 }
@@ -2811,6 +3469,34 @@ where
 ///
 /// Mirrors OpenCV's `cv::transform`.
 ///
+/// The arithmetic runs in the working type of the depth, see [`TransformOps`]:
+/// the matrix is narrowed to `f32` for `u8`, `i8`, `u16`, `i16` and `f32`, and
+/// kept in `f64` for `i32` and `f64`. Integer outputs are rounded half to even
+/// and clamped to the range of the type (`saturate_cast`), so
+/// `(10 + 20 + 33) * 0.3 = 18.9` is `19` and `300` is `255` for `u8`.
+/// `u32`, `u64` and `i64` have no OpenCV depth and use `f64`. The summation
+/// order follows the kernels of
+/// [`matmul.simd.hpp`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/matmul.simd.hpp#L1380-L1448):
+/// the bias is added last for the 2→2, 3→3, 3→1 and 4→4 shapes and first
+/// otherwise, and a square `m` whose off-diagonal entries are all within
+/// `FLT_EPSILON` (`DBL_EPSILON` for the `f64` working type) of zero is applied
+/// per channel.
+///
+/// `u8` with three source and three destination channels and a non-diagonal `m`
+/// runs in 10-bit fixed point instead, like
+/// [`transform_8u`](https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/matmul.simd.hpp#L1442-L1522),
+/// when on every row the first two coefficients are below 32 and the third and the
+/// bias below 8192 in magnitude. Coefficients are rounded to 1/1024, the bias gets
+/// `+0.5`, and the sum is shifted right by 10, so ties round up: with BT.601 luma
+/// weights a pixel can differ by one from the `f32` result. The sum is computed in
+/// `i32` and wraps. The bias is `round((m[3] + 0.5f) * 1024)` as in OpenCV's scalar
+/// tail; its vector lanes use `round(m[3] * 1024) + 512`, which differs only for a
+/// bias within a float step of a tie
+/// (`scripts/opencv_ref/core_transform_fixed_point.py`, key `bias_near_tie`).
+///
+/// The fused multiply-add SIMD kernels of the reference build are not reproduced;
+/// they can differ on a rounding tie.
+///
 /// # Arguments
 /// * `src` - Input matrix with `scn` channels.
 /// * `dst` - Output matrix; will be (re)allocated with `dcn` channels.
@@ -2819,11 +3505,10 @@ where
 ///
 /// # Errors
 /// Returns `PureCvError::InvalidDimensions` if `m` dimensions are
-/// incompatible with the source channel count.
-#[allow(clippy::needless_range_loop)]
+/// incompatible with the source channel count, or if `m` has no rows.
 pub fn transform<T>(src: &Matrix<T>, dst: &mut Matrix<T>, m: &Matrix<f64>) -> Result<()>
 where
-    T: Default + Clone + Copy + FromPrimitive + ToPrimitive + Send + Sync + 'static,
+    T: TransformOps + Default + Clone + Send + Sync + 'static,
 {
     if m.channels != 1 {
         cv_bail!(
@@ -2838,6 +3523,16 @@ where
     let dcn = m.rows;
     let m_cols = m.cols;
 
+    if scn == 0 || dcn == 0 {
+        cv_bail!(
+            tags::CORE,
+            InvalidDimensions,
+            "transform: source channels ({}) and matrix rows ({}) must be non-zero",
+            scn,
+            dcn
+        );
+    }
+
     // m must be dcn × scn  OR  dcn × (scn + 1)  (affine)
     if m_cols != scn && m_cols != scn + 1 {
         cv_bail!(
@@ -2851,51 +3546,145 @@ where
         );
     }
 
-    let affine = m_cols == scn + 1;
+    // `m` as a `dcn × (scn + 1)` matrix of the working type; a missing bias column is zero
+    // (`matmul.dispatch.cpp`, the `tmp` matrix converted with `convertTo`).
+    let stride = scn + 1;
+    let mut coef = vec![<T::Work as TransformWork>::from_coefficient(0.0); dcn * stride];
+    for r in 0..dcn {
+        for c in 0..m_cols {
+            coef[r * stride + c] =
+                <T::Work as TransformWork>::from_coefficient(m.data[r * m_cols + c]);
+        }
+    }
+
+    // scn == dcn > 1 with every off-diagonal entry within epsilon of zero: per-channel kernel.
+    let diag = scn == dcn
+        && scn > 1
+        && (0..dcn).all(|i| {
+            (0..scn).all(|j| i == j || coef[i * stride + j].to_f64().abs() <= T::Work::EPSILON)
+        });
+    // The shapes `transform_` unrolls add the bias last.
+    let bias_last = matches!((scn, dcn), (2, 2) | (3, 3) | (3, 1) | (4, 4));
+    // `transform_8u`: only reached by a non-diagonal `m`, `scn == dcn == 1` and the diagonal
+    // case have their own kernels.
+    let fixed = if core::any::TypeId::of::<T>() == core::any::TypeId::of::<u8>()
+        && scn == 3
+        && dcn == 3
+        && !diag
+    {
+        fixed_point_3to3::<T>(&coef)
+    } else {
+        None
+    };
 
     dst.create(src.rows, src.cols, dcn);
+
+    let apply = |d_chunk: &mut [T], s_chunk: &[T]| match &fixed {
+        Some(k) => fixed_point_pixel(s_chunk, d_chunk, k),
+        None => transform_pixel(s_chunk, d_chunk, &coef, diag, bias_last),
+    };
 
     #[cfg(feature = "parallel")]
     {
         dst.data
             .par_chunks_exact_mut(dcn)
             .zip(src.data.par_chunks_exact(scn))
-            .for_each(|(d_chunk, s_chunk)| {
-                for r in 0..dcn {
-                    let row_base = r * m_cols;
-                    let mut val = 0.0;
-                    for c in 0..scn {
-                        val += m.data[row_base + c] * s_chunk[c].to_f64().unwrap_or(0.0);
-                    }
-                    if affine {
-                        val += m.data[row_base + scn];
-                    }
-                    d_chunk[r] = T::from_f64(val).unwrap_or_default();
-                }
-            });
+            .for_each(|(d_chunk, s_chunk)| apply(d_chunk, s_chunk));
     }
 
     #[cfg(not(feature = "parallel"))]
     {
-        let pixel_count = src.rows * src.cols;
-        for p in 0..pixel_count {
-            let s_off = p * scn;
-            let d_off = p * dcn;
-            for r in 0..dcn {
-                let row_base = r * m_cols;
-                let mut val = 0.0;
-                for c in 0..scn {
-                    val += m.data[row_base + c] * src.data[s_off + c].to_f64().unwrap_or(0.0);
-                }
-                if affine {
-                    val += m.data[row_base + scn];
-                }
-                dst.data[d_off + r] = T::from_f64(val).unwrap_or_default();
-            }
-        }
+        dst.data
+            .chunks_exact_mut(dcn)
+            .zip(src.data.chunks_exact(scn))
+            .for_each(|(d_chunk, s_chunk)| apply(d_chunk, s_chunk));
     }
 
     Ok(())
+}
+
+/// The fixed-point form of a `3 × 4` matrix for [`fixed_point_pixel`], or `None` when a
+/// coefficient is out of the range of `transform_8u`, which includes NaN.
+fn fixed_point_3to3<T: TransformOps>(coef: &[T::Work]) -> Option<[[i32; 4]; 3]> {
+    const SCALE: f32 = 1024.0;
+    const MAX_M: f32 = 32.0;
+    let mut fixed = [[0i32; 4]; 3];
+    for (out, row) in fixed.iter_mut().zip(coef.as_chunks::<4>().0) {
+        // `u8` works in `f32`, so going through `f64` here is exact.
+        let m = [
+            row[0].to_f64() as f32,
+            row[1].to_f64() as f32,
+            row[2].to_f64() as f32,
+            row[3].to_f64() as f32,
+        ];
+        let in_range = m[0].abs() < MAX_M
+            && m[1].abs() < MAX_M
+            && m[2].abs() < MAX_M * 256.0
+            && m[3].abs() < MAX_M * 256.0;
+        if !in_range {
+            return None;
+        }
+        *out = [
+            i16::saturate_from_f32(m[0] * SCALE) as i32,
+            i16::saturate_from_f32(m[1] * SCALE) as i32,
+            i32::saturate_from_f32(m[2] * SCALE),
+            i32::saturate_from_f32((m[3] + 0.5) * SCALE),
+        ];
+    }
+    Some(fixed)
+}
+
+/// One pixel of the fixed-point kernel of [`transform`]: `(c0*v0 + c1*v1 + c2*v2 + b) >> 10`,
+/// wrapping in `i32`, then clamped to the element type.
+#[inline]
+fn fixed_point_pixel<T: TransformOps>(src: &[T], dst: &mut [T], fixed: &[[i32; 4]; 3]) {
+    let v = [
+        src[0].to_work().to_f64() as i32,
+        src[1].to_work().to_f64() as i32,
+        src[2].to_work().to_f64() as i32,
+    ];
+    for (out, c) in dst.iter_mut().zip(fixed) {
+        let sum = c[0]
+            .wrapping_mul(v[0])
+            .wrapping_add(c[1].wrapping_mul(v[1]))
+            .wrapping_add(c[2].wrapping_mul(v[2]))
+            .wrapping_add(c[3]);
+        *out = T::saturate_from_i64((sum >> 10) as i64);
+    }
+}
+
+/// One pixel of [`transform`]: `coef` is the `dcn × (scn + 1)` matrix in the working type.
+///
+/// `diag` is `diagtransform_`, `bias_last` the unrolled shapes of `transform_` and the
+/// rest its generic loop (`s = bias; s += m[k] * src[k]`).
+#[inline]
+fn transform_pixel<T: TransformOps>(
+    src: &[T],
+    dst: &mut [T],
+    coef: &[T::Work],
+    diag: bool,
+    bias_last: bool,
+) {
+    let stride = src.len() + 1;
+    for (j, out) in dst.iter_mut().enumerate() {
+        let row = &coef[j * stride..(j + 1) * stride];
+        let s = if diag {
+            src[j].to_work() * row[j] + row[src.len()]
+        } else if bias_last {
+            let mut s = row[0] * src[0].to_work();
+            for k in 1..src.len() {
+                s = s + row[k] * src[k].to_work();
+            }
+            s + row[src.len()]
+        } else {
+            let mut s = row[src.len()];
+            for (k, v) in src.iter().enumerate() {
+                s = s + row[k] * v.to_work();
+            }
+            s
+        };
+        *out = s.saturate_to();
+    }
 }
 
 /// Performs the perspective matrix transformation of vectors.
@@ -3323,7 +4112,29 @@ where
 /// # Returns
 /// The compactness of the best clustering.
 ///
-/// Mirrors OpenCV's `cv::kmeans`.
+/// Mirrors OpenCV's `cv::kmeans`: centers and distances are computed in `f32`,
+/// `criteria.max_count` is clamped to `[2, 100]` (100 without `COUNT`), the
+/// iteration stops when no center moves by more than `epsilon` (a squared
+/// Euclidean comparison; `f32::EPSILON` without `EPS`), and `K = 1` runs one
+/// attempt of two iterations. Random and kmeans++ centers draw from the
+/// calling thread's generator in OpenCV's order, so after
+/// [`set_rng_seed`](crate::core::set_rng_seed) the result is the one OpenCV
+/// gives after `cv::setRNGSeed` with the same seed. That guarantee holds for
+/// [`RngGenerator::CvRng`](crate::core::RngGenerator), the default; under
+/// `Xoshiro256StarStar` the draws come from a `cv::RNG` seeded by one xoshiro
+/// draw, so the result is reproducible but is not OpenCV's. Without the `std`
+/// feature each call starts from the default state of `cv::RNG`.
+///
+/// # Errors
+/// `InvalidInput` if `k` is outside `[1, rows]`, or with
+/// `KMEANS_USE_INITIAL_LABELS` if `best_labels` does not hold one label in
+/// `[0, k)` per sample; `InvalidDimensions` if `data` is malformed;
+/// `InternalError` if an empty cluster cannot be repaired or kmeans++ finds no
+/// candidate center (OpenCV's "can't update cluster center", from huge or NaN
+/// values); `InternalError` if no attempt yields a finite compactness, for
+/// example when samples near `f32::MAX` overflow the `f32` center sums. That
+/// last case is a deliberate divergence: OpenCV returns `DBL_MAX` and leaves
+/// `best_labels` and `centers` unwritten.
 pub fn kmeans(
     data: &Matrix<f32>,
     k: i32,
@@ -3334,6 +4145,8 @@ pub fn kmeans(
     centers: &mut Option<Matrix<f32>>,
 ) -> Result<f64> {
     use crate::core::types::{TermType, KMEANS_PP_CENTERS, KMEANS_USE_INITIAL_LABELS};
+    /// `SPP_TRIALS`: candidate centers per kmeans++ step.
+    const SPP_TRIALS: usize = 3;
 
     let n = data.rows; // number of samples
     let dims = data.cols * data.channels; // dimensionality
@@ -3348,100 +4161,181 @@ pub fn kmeans(
         );
     }
     let k = k as usize;
-
-    let max_iter = if criteria.max_count > 0 {
-        criteria.max_count as usize
-    } else {
-        100
-    };
-    let eps = if criteria.epsilon > 0.0 {
-        criteria.epsilon
-    } else {
-        1e-6
-    };
-    let check_eps = matches!(criteria.type_, TermType::Eps | TermType::Both);
-    let check_count = matches!(criteria.type_, TermType::Count | TermType::Both);
-
-    let attempts = if attempts < 1 { 1 } else { attempts as usize };
+    if dims == 0 || data.data.len() != n * dims {
+        cv_bail!(
+            tags::CORE,
+            InvalidDimensions,
+            "kmeans: {} elements do not form {} samples of {} values",
+            data.data.len(),
+            n,
+            dims
+        );
+    }
+    let samples = &data.data[..];
     let use_initial = (flags & KMEANS_USE_INITIAL_LABELS) != 0;
     let pp_centers = (flags & KMEANS_PP_CENTERS) != 0;
 
-    // Flatten data to f64 for computation
-    let samples: Vec<f64> = data.data.iter().map(|&v| v as f64).collect();
+    let mut labels = vec![0i32; n];
+    if use_initial {
+        if best_labels.data.len() != n {
+            cv_bail!(
+                tags::CORE,
+                InvalidInput,
+                "kmeans: KMEANS_USE_INITIAL_LABELS needs {} labels, got {}",
+                n,
+                best_labels.data.len()
+            );
+        }
+        for (dst, &l) in labels.iter_mut().zip(&best_labels.data) {
+            if l < 0 || l as usize >= k {
+                cv_bail!(
+                    tags::CORE,
+                    InvalidInput,
+                    "kmeans: initial label {} is outside [0, {})",
+                    l,
+                    k
+                );
+            }
+            *dst = l;
+        }
+    }
 
+    // Criteria as OpenCV normalises them: the squared epsilon (FLT_EPSILON without EPS)
+    // and maxCount clamped to [2, 100] (100 without COUNT).
+    let has_eps = matches!(criteria.type_, TermType::Eps | TermType::Both);
+    let has_count = matches!(criteria.type_, TermType::Count | TermType::Both);
+    let mut eps = if has_eps {
+        criteria.epsilon.max(0.0)
+    } else {
+        f32::EPSILON as f64
+    };
+    eps *= eps;
+    let mut max_count = if has_count {
+        criteria.max_count.clamp(2, 100) as usize
+    } else {
+        100
+    };
+    let mut attempts = attempts.max(1) as usize;
+    if k == 1 {
+        attempts = 1;
+        max_count = 2;
+    }
+
+    // Bounding box of the samples, for the random centers.
+    let mut bounds = vec![(0.0f32, 0.0f32); dims];
+    if !pp_centers {
+        for (b, &v) in bounds.iter_mut().zip(&samples[..dims]) {
+            *b = (v, v);
+        }
+        for sample in samples.chunks_exact(dims).skip(1) {
+            for (b, &v) in bounds.iter_mut().zip(sample) {
+                if v < b.0 {
+                    b.0 = v;
+                }
+                if b.1 < v {
+                    b.1 = v;
+                }
+            }
+        }
+    }
+
+    let mut ctr = vec![0.0f32; k * dims];
+    let mut old_ctr = vec![0.0f32; k * dims];
+    let mut counters = vec![0usize; k];
+    let mut dists = vec![0.0f64; n];
     let mut best_compactness = f64::MAX;
-    let mut best_lab: Vec<i32> = vec![0; n];
-    let mut best_ctr: Vec<f64> = vec![0.0; k * dims];
+    let mut best_lab = vec![0i32; n];
+    let mut best_ctr = vec![0.0f32; k * dims];
 
-    // Use the RNG from crate::core::rng
-    // We use a simple thread-local seeded approach via the existing PRNG.
-    // For each attempt we re-seed to get different initial centers.
+    crate::core::rng::with_the_rng(|rng| -> Result<()> {
+        for a in 0..attempts {
+            let compactness;
+            let mut iter = 0usize;
+            loop {
+                let mut max_center_shift = if iter == 0 { f64::MAX } else { 0.0 };
+                core::mem::swap(&mut ctr, &mut old_ctr);
 
-    for attempt in 0..attempts {
-        // ---- Initialise labels/centers ----
-        let mut labels: Vec<i32> = vec![0; n];
-        let mut ctr = vec![0.0f64; k * dims]; // k × dims
-
-        if use_initial && attempt == 0 {
-            // Use user-supplied labels (first attempt only)
-            if best_labels.data.len() == n {
-                labels.copy_from_slice(&best_labels.data);
-                // Clamp to valid range
-                for l in labels.iter_mut() {
-                    if *l < 0 || (*l as usize) >= k {
-                        *l = 0;
+                if iter == 0 && (a > 0 || !use_initial) {
+                    if pp_centers {
+                        kmeans_pp_centers(samples, &mut ctr, dims, k, rng, SPP_TRIALS)?;
+                    } else {
+                        // generateRandomCenter
+                        let margin = 1.0f32 / dims as f32;
+                        for center in ctr.chunks_exact_mut(dims) {
+                            for (c, &(lo, hi)) in center.iter_mut().zip(&bounds) {
+                                *c = (rng.next_f32() * (1.0 + margin * 2.0) - margin) * (hi - lo)
+                                    + lo;
+                            }
+                        }
+                    }
+                } else {
+                    kmeans_update_centers(samples, &mut labels, &mut ctr, &mut counters, dims)?;
+                    if iter > 0 {
+                        for (center, old) in ctr.chunks_exact(dims).zip(old_ctr.chunks_exact(dims))
+                        {
+                            let mut dist = 0.0f64;
+                            for (&c, &o) in center.iter().zip(old) {
+                                let t = (c - o) as f64;
+                                dist += t * t;
+                            }
+                            if max_center_shift < dist {
+                                max_center_shift = dist;
+                            }
+                        }
                     }
                 }
-            }
-            // Compute centers from labels
-            kmeans_compute_centers(&samples, &labels, &mut ctr, n, dims, k);
-        } else if pp_centers {
-            kmeans_pp_init(&samples, &mut ctr, n, dims, k, attempt as u64);
-            // Assign labels from centers
-            kmeans_assign(&samples, &ctr, &mut labels, n, dims, k);
-        } else {
-            // Random centers: pick k distinct sample indices
-            kmeans_random_init(&samples, &mut ctr, n, dims, k, attempt as u64);
-            kmeans_assign(&samples, &ctr, &mut labels, n, dims, k);
-        }
 
-        // ---- Lloyd iterations ----
-        for iter in 0..max_iter {
-            let old_ctr = ctr.clone();
-
-            // Update centers
-            kmeans_compute_centers(&samples, &labels, &mut ctr, n, dims, k);
-
-            // Handle empty clusters: steal farthest point from largest cluster
-            kmeans_handle_empty(&samples, &mut labels, &mut ctr, n, dims, k);
-
-            // Re-assign
-            kmeans_assign(&samples, &ctr, &mut labels, n, dims, k);
-
-            // Check convergence (max center movement)
-            if check_eps {
-                let mut max_shift = 0.0f64;
-                for i in 0..k * dims {
-                    let d = ctr[i] - old_ctr[i];
-                    max_shift = max_shift.max(d * d);
-                }
-                if max_shift.sqrt() < eps {
+                iter += 1;
+                if iter == max_count.max(2) || max_center_shift <= eps {
+                    // The last iteration keeps the labels, so no cluster becomes empty.
+                    for ((d, sample), &l) in dists
+                        .iter_mut()
+                        .zip(samples.chunks_exact(dims))
+                        .zip(&labels)
+                    {
+                        let l = l as usize;
+                        *d = kmeans_norm_l2_sqr(sample, &ctr[l * dims..(l + 1) * dims]) as f64;
+                    }
+                    compactness = kmeans_sum(&dists);
                     break;
                 }
+                // Assign every sample to its nearest center (the first one on ties).
+                for ((d, sample), l) in dists
+                    .iter_mut()
+                    .zip(samples.chunks_exact(dims))
+                    .zip(labels.iter_mut())
+                {
+                    let mut k_best = 0;
+                    let mut min_dist = f64::MAX;
+                    for (j, center) in ctr.chunks_exact(dims).enumerate() {
+                        let dist = kmeans_norm_l2_sqr(sample, center) as f64;
+                        if min_dist > dist {
+                            min_dist = dist;
+                            k_best = j;
+                        }
+                    }
+                    *d = min_dist;
+                    *l = k_best as i32;
+                }
             }
-            if check_count && iter + 1 >= max_iter {
-                break;
+
+            if compactness < best_compactness {
+                best_compactness = compactness;
+                best_lab.copy_from_slice(&labels);
+                best_ctr.copy_from_slice(&ctr);
             }
         }
+        Ok(())
+    })?;
 
-        // Compute compactness
-        let compactness = kmeans_compactness(&samples, &ctr, &labels, n, dims);
-
-        if compactness < best_compactness {
-            best_compactness = compactness;
-            best_lab.copy_from_slice(&labels);
-            best_ctr.copy_from_slice(&ctr);
-        }
+    // No attempt beat the initial DBL_MAX (the f32 center sums overflowed). OpenCV returns
+    // DBL_MAX with unwritten labels and centers; purecv reports an error instead.
+    if best_compactness == f64::MAX {
+        cv_bail!(
+            tags::CORE,
+            InternalError,
+            "kmeans: no attempt produced a finite compactness (check input for huge values)"
+        );
     }
 
     // Write outputs
@@ -3454,263 +4348,180 @@ pub fn kmeans(
         c.rows = k;
         c.cols = data.cols;
         c.channels = data.channels;
-        c.data = best_ctr.iter().map(|&v| v as f32).collect();
+        c.data = best_ctr;
     }
 
     Ok(best_compactness)
 }
 
-/// Assign each sample to its nearest center.
-fn kmeans_assign(
-    samples: &[f64],
-    centers: &[f64],
+/// `hal::normL2Sqr_` on `f32`: the squared distance, accumulated in `f32` in order (the
+/// generic path; OpenCV's SIMD build sums blocks of 16 lanes first when `dims >= 16`).
+fn kmeans_norm_l2_sqr(a: &[f32], b: &[f32]) -> f32 {
+    let mut d = 0.0f32;
+    for (&x, &y) in a.iter().zip(b) {
+        let t = x - y;
+        d += t * t;
+    }
+    d
+}
+
+/// `cv::sum` of a one-channel `CV_64F` row: four values per step, then the tail.
+fn kmeans_sum(v: &[f64]) -> f64 {
+    let (quads, tail) = v.as_chunks::<4>();
+    let mut s = 0.0f64;
+    for q in quads {
+        s += q[0] + q[1] + q[2] + q[3];
+    }
+    for &x in tail {
+        s += x;
+    }
+    s
+}
+
+/// The "compute centers" step of `cv::kmeans`: sums each cluster in `f32`, moves the
+/// farthest sample of the largest cluster into every empty cluster, then scales by the
+/// reciprocal of the cluster size.
+fn kmeans_update_centers(
+    samples: &[f32],
     labels: &mut [i32],
-    n: usize,
+    ctr: &mut [f32],
+    counters: &mut [usize],
     dims: usize,
-    k: usize,
-) {
-    for i in 0..n {
-        let s = &samples[i * dims..(i + 1) * dims];
-        let mut best_dist = f64::MAX;
-        let mut best_k = 0usize;
-        for j in 0..k {
-            let c = &centers[j * dims..(j + 1) * dims];
-            let mut dist = 0.0f64;
-            for d in 0..dims {
-                let diff = s[d] - c[d];
-                dist += diff * diff;
-            }
-            if dist < best_dist {
-                best_dist = dist;
-                best_k = j;
+) -> Result<()> {
+    let k = counters.len();
+    ctr.fill(0.0);
+    counters.fill(0);
+    for (sample, &l) in samples.chunks_exact(dims).zip(labels.iter()) {
+        let l = l as usize;
+        for (c, &s) in ctr[l * dims..(l + 1) * dims].iter_mut().zip(sample) {
+            *c += s;
+        }
+        counters[l] += 1;
+    }
+
+    let mut base = vec![0.0f32; dims];
+    for kk in 0..k {
+        if counters[kk] != 0 {
+            continue;
+        }
+        let mut max_k = 0;
+        for k1 in 1..k {
+            if counters[max_k] < counters[k1] {
+                max_k = k1;
             }
         }
-        labels[i] = best_k as i32;
+        let scale = 1.0f32 / counters[max_k] as f32;
+        for (b, &c) in base.iter_mut().zip(&ctr[max_k * dims..(max_k + 1) * dims]) {
+            *b = c * scale;
+        }
+        let mut max_dist = 0.0f64;
+        let mut farthest = None;
+        for (i, (sample, &l)) in samples.chunks_exact(dims).zip(labels.iter()).enumerate() {
+            if l as usize != max_k {
+                continue;
+            }
+            let dist = kmeans_norm_l2_sqr(sample, &base) as f64;
+            if max_dist <= dist {
+                max_dist = dist;
+                farthest = Some(i);
+            }
+        }
+        let Some(fi) = farthest else {
+            cv_bail!(
+                tags::CORE,
+                InternalError,
+                "kmeans: can't update cluster center (check input for huge or NaN values)"
+            );
+        };
+        counters[max_k] -= 1;
+        counters[kk] += 1;
+        labels[fi] = kk as i32;
+        for j in 0..dims {
+            let s = samples[fi * dims + j];
+            ctr[max_k * dims + j] -= s;
+            ctr[kk * dims + j] += s;
+        }
     }
+
+    for (center, &count) in ctr.chunks_exact_mut(dims).zip(counters.iter()) {
+        if count == 0 {
+            cv_bail!(tags::CORE, InternalError, "kmeans: a cluster is empty");
+        }
+        let scale = 1.0f32 / count as f32;
+        for c in center.iter_mut() {
+            *c *= scale;
+        }
+    }
+    Ok(())
 }
 
-/// Compute cluster centers from current labels.
-fn kmeans_compute_centers(
-    samples: &[f64],
-    labels: &[i32],
-    centers: &mut [f64],
-    n: usize,
+/// `generateCentersPP`: kmeans++ (Arthur & Vassilvitskii, 2007) with `trials` candidates
+/// per center, drawing from `rng` in OpenCV's order.
+fn kmeans_pp_centers(
+    samples: &[f32],
+    out: &mut [f32],
     dims: usize,
     k: usize,
-) {
-    centers.iter_mut().for_each(|v| *v = 0.0);
-    let mut counts = vec![0usize; k];
-    for i in 0..n {
-        let lbl = labels[i] as usize;
-        counts[lbl] += 1;
-        let s = &samples[i * dims..(i + 1) * dims];
-        let c = &mut centers[lbl * dims..(lbl + 1) * dims];
-        for d in 0..dims {
-            c[d] += s[d];
-        }
-    }
-    for j in 0..k {
-        if counts[j] > 0 {
-            let c = &mut centers[j * dims..(j + 1) * dims];
-            let cnt = counts[j] as f64;
-            for val in c.iter_mut().take(dims) {
-                *val /= cnt;
-            }
-        }
-    }
-}
+    rng: &mut crate::core::rng::Rng,
+    trials: usize,
+) -> Result<()> {
+    let n = samples.len() / dims;
+    let row = |i: usize| &samples[i * dims..(i + 1) * dims];
+    let mut centers = vec![0usize; k];
+    let mut dist = vec![0.0f32; n];
+    let mut tdist = vec![0.0f32; n];
+    let mut tdist2 = vec![0.0f32; n];
+    let mut sum0 = 0.0f64;
 
-/// Handle empty clusters by stealing the farthest point from the largest cluster.
-fn kmeans_handle_empty(
-    samples: &[f64],
-    labels: &mut [i32],
-    centers: &mut [f64],
-    n: usize,
-    dims: usize,
-    k: usize,
-) {
-    let mut counts = vec![0usize; k];
-    for l in labels.iter() {
-        counts[*l as usize] += 1;
+    centers[0] = (rng.next_u32() % n as u32) as usize;
+    for (i, d) in dist.iter_mut().enumerate() {
+        *d = kmeans_norm_l2_sqr(row(i), row(centers[0]));
+        sum0 += *d as f64;
     }
 
-    for j in 0..k {
-        if counts[j] == 0 {
-            // Find the largest cluster
-            let largest = counts
-                .iter()
-                .enumerate()
-                .max_by_key(|&(_, &c)| c)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-
-            // Find farthest point in largest cluster from its center
-            let mut farthest_idx = 0usize;
-            let mut farthest_dist = 0.0f64;
-            for i in 0..n {
-                if labels[i] as usize != largest {
-                    continue;
+    for center in centers.iter_mut().skip(1) {
+        let mut best_sum = f64::MAX;
+        let mut best_center = None;
+        for _ in 0..trials {
+            let mut p = rng.next_f64() * sum0;
+            let mut ci = 0;
+            while ci < n - 1 {
+                p -= dist[ci] as f64;
+                if p <= 0.0 {
+                    break;
                 }
-                let s = &samples[i * dims..(i + 1) * dims];
-                let c = &centers[largest * dims..(largest + 1) * dims];
-                let mut dist = 0.0f64;
-                for d in 0..dims {
-                    let diff = s[d] - c[d];
-                    dist += diff * diff;
-                }
-                if dist > farthest_dist {
-                    farthest_dist = dist;
-                    farthest_idx = i;
-                }
+                ci += 1;
             }
-
-            // Move that sample to the empty cluster
-            labels[farthest_idx] = j as i32;
-            counts[j] += 1;
-            counts[largest] -= 1;
-
-            // Copy sample as new center
-            let s = &samples[farthest_idx * dims..(farthest_idx + 1) * dims];
-            centers[j * dims..(j + 1) * dims].copy_from_slice(s);
-
-            // Recompute largest cluster center
-            kmeans_compute_centers_single(samples, labels, centers, n, dims, largest);
-        }
-    }
-}
-
-/// Recompute a single cluster center.
-fn kmeans_compute_centers_single(
-    samples: &[f64],
-    labels: &[i32],
-    centers: &mut [f64],
-    n: usize,
-    dims: usize,
-    cluster: usize,
-) {
-    let c = &mut centers[cluster * dims..(cluster + 1) * dims];
-    c.iter_mut().for_each(|v| *v = 0.0);
-    let mut cnt = 0usize;
-    for i in 0..n {
-        if labels[i] as usize == cluster {
-            cnt += 1;
-            let s = &samples[i * dims..(i + 1) * dims];
-            for d in 0..dims {
-                c[d] += s[d];
+            for (i, (t, &d)) in tdist2.iter_mut().zip(&dist).enumerate() {
+                let c = kmeans_norm_l2_sqr(row(i), row(ci));
+                *t = if d < c { d } else { c };
+            }
+            let mut s = 0.0f64;
+            for &t in &tdist2 {
+                s += t as f64;
+            }
+            if s < best_sum {
+                best_sum = s;
+                best_center = Some(ci);
+                core::mem::swap(&mut tdist, &mut tdist2);
             }
         }
+        let Some(bc) = best_center else {
+            cv_bail!(
+                tags::CORE,
+                InternalError,
+                "kmeans: can't update cluster center (check input for huge or NaN values)"
+            );
+        };
+        *center = bc;
+        sum0 = best_sum;
+        core::mem::swap(&mut dist, &mut tdist);
     }
-    if cnt > 0 {
-        let cnt_f = cnt as f64;
-        for v in c.iter_mut() {
-            *v /= cnt_f;
-        }
+
+    for (dst, &c) in out.chunks_exact_mut(dims).zip(&centers) {
+        dst.copy_from_slice(row(c));
     }
-}
-
-/// Compute compactness (sum of squared distances to assigned centers).
-fn kmeans_compactness(
-    samples: &[f64],
-    centers: &[f64],
-    labels: &[i32],
-    n: usize,
-    dims: usize,
-) -> f64 {
-    let mut sum = 0.0f64;
-    for i in 0..n {
-        let lbl = labels[i] as usize;
-        let s = &samples[i * dims..(i + 1) * dims];
-        let c = &centers[lbl * dims..(lbl + 1) * dims];
-        for d in 0..dims {
-            let diff = s[d] - c[d];
-            sum += diff * diff;
-        }
-    }
-    sum
-}
-
-/// Random center initialization: pick k distinct sample indices.
-fn kmeans_random_init(
-    samples: &[f64],
-    centers: &mut [f64],
-    n: usize,
-    dims: usize,
-    k: usize,
-    seed: u64,
-) {
-    // Simple Fisher-Yates-style selection using a basic LCG
-    let mut rng_state: u64 = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    let mut indices: Vec<usize> = (0..n).collect();
-    for i in 0..k {
-        rng_state = rng_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let j = i + (rng_state as usize % (n - i));
-        indices.swap(i, j);
-        let idx = indices[i];
-        centers[i * dims..(i + 1) * dims].copy_from_slice(&samples[idx * dims..(idx + 1) * dims]);
-    }
-}
-
-/// K-means++ center initialization.
-fn kmeans_pp_init(
-    samples: &[f64],
-    centers: &mut [f64],
-    n: usize,
-    dims: usize,
-    k: usize,
-    seed: u64,
-) {
-    let mut rng_state: u64 = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-
-    // Pick first center uniformly at random
-    rng_state = rng_state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    let first = rng_state as usize % n;
-    centers[0..dims].copy_from_slice(&samples[first * dims..(first + 1) * dims]);
-
-    let mut min_dists = vec![f64::MAX; n];
-
-    for c_idx in 1..k {
-        // Update min distances to the latest center
-        let prev = c_idx - 1;
-        let prev_center = &centers[prev * dims..(prev + 1) * dims];
-        let mut total_dist = 0.0f64;
-        for i in 0..n {
-            let s = &samples[i * dims..(i + 1) * dims];
-            let mut dist = 0.0f64;
-            for d in 0..dims {
-                let diff = s[d] - prev_center[d];
-                dist += diff * diff;
-            }
-            if dist < min_dists[i] {
-                min_dists[i] = dist;
-            }
-            total_dist += min_dists[i];
-        }
-
-        // Weighted random selection proportional to D²
-        rng_state = rng_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let threshold = (rng_state as f64 / u64::MAX as f64) * total_dist;
-        let mut cumulative = 0.0f64;
-        let mut chosen = 0usize;
-        for (i, &d) in min_dists.iter().enumerate().take(n) {
-            cumulative += d;
-            if cumulative >= threshold {
-                chosen = i;
-                break;
-            }
-        }
-        centers[c_idx * dims..(c_idx + 1) * dims]
-            .copy_from_slice(&samples[chosen * dims..(chosen + 1) * dims]);
-    }
+    Ok(())
 }
 
 /// Performs a look-up table transform of a matrix.
@@ -3800,12 +4611,12 @@ mod tests {
     fn test_determinant() {
         let mut mat = Matrix::<f32>::new(2, 2, 1);
         mat.data = vec![1.0, 2.0, 3.0, 4.0];
-        assert_eq!(determinant(&mat), -2.0);
+        assert_eq!(determinant(&mat).unwrap(), -2.0);
 
         let mut mat3 = Matrix::<f32>::new(3, 3, 1);
         mat3.data = vec![1.0, 2.0, 3.0, 0.0, 1.0, 4.0, 5.0, 6.0, 0.0];
         // det = 1*(0-24) - 2*(0-20) + 3*(0-5) = -24 + 40 - 15 = 1.0
-        assert_eq!(determinant(&mat3), 1.0);
+        assert_eq!(determinant(&mat3).unwrap(), 1.0);
     }
 
     #[test]

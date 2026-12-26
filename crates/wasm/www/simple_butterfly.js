@@ -47,7 +47,7 @@
  *   cvtColor(matU8, code)  → PureCvMatrixU8   (takes integer constant)
  *   blur(matF32, kw, kh, border)
  *   gaussianBlur(matF32, kw, kh, σ1, σ2, border)
- *   canny(matF32, lo, hi, aperture, l2)        → PureCvMatrixU8
+ *   canny(matU8, lo, hi, aperture, l2)         → PureCvMatrixU8
  *   sobel(matF32, dx, dy, k, scale, delta, border) → PureCvMatrixF32
  *   laplacian(matF32, k, scale, delta, border)     → PureCvMatrixF32
  *   threshold(matF32, thresh, max, type)       → ThresholdResult
@@ -235,7 +235,7 @@ async function run() {
 
         // ── Canny ─────────────────────────────────────────────────────────────
         log('canny lo=50 hi=150…', 'info');
-        const matCanny = m.canny(matGrayF32, 50, 150, 3, false);
+        const matCanny = m.canny(matGrayU8, 50, 150, 3, false);
         drawGray('c-canny', matCanny.dataU8(), width, height);
         log('Canny ✓');
 
