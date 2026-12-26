@@ -36,6 +36,8 @@
 
 #[cfg(test)]
 mod imgproc_tests {
+    use crate::core::saturate::SaturatingOps;
+    use crate::core::simd::SimdElement;
     use crate::core::*;
     use crate::imgproc::*;
 
@@ -790,17 +792,15 @@ mod imgproc_tests {
         }
     }
 
-    /// Images smaller than the block and the kernels, with every border, and a matrix whose data
-    /// is shorter than its size: no panic, and finite values.
+    /// Images smaller than the block and the kernels, with every accepted border, and a matrix
+    /// whose data is shorter than its size: no panic, and finite values.
     #[test]
     fn test_corner_responses_small_and_malformed_images() {
         let borders = [
             BorderTypes::Constant,
             BorderTypes::Replicate,
             BorderTypes::Reflect,
-            BorderTypes::Wrap,
             BorderTypes::Reflect101,
-            BorderTypes::Transparent,
             BorderTypes::Isolated,
         ];
         for (rows, cols) in [(1, 1), (1, 4), (3, 1), (2, 3)] {
@@ -820,6 +820,52 @@ mod imgproc_tests {
         short.data.truncate(15);
         assert!(corner_harris(&short, 3, 3, 0.04, BorderTypes::Reflect101).is_err());
         assert!(pre_corner_detect(&short, 3, BorderTypes::Reflect101).is_err());
+    }
+
+    /// OpenCV 4.10.0's corner functions raise for Wrap and Transparent
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_corner_responses_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn expect(name: &str, res: crate::core::error::Result<Matrix<f32>>) {
+                match res {
+                    Err(PureCvError::InvalidInput(msg)) => {
+                        assert!(msg.starts_with(&format!("{name}:")), "{msg}");
+                    }
+                    Err(e) => panic!("{name}: {e}"),
+                    Ok(_) => panic!("{name} returned Ok"),
+                }
+            }
+            for border in [BorderTypes::Wrap, BorderTypes::Transparent] {
+                for (block, ksize) in [(1, 1), (3, 3), (3, -1)] {
+                    let res = corner_eigen_vals_and_vecs(src, block, ksize, border);
+                    expect("corner_eigen_vals_and_vecs", res);
+                    let res = corner_min_eigen_val(src, block, ksize, border);
+                    expect("corner_min_eigen_val", res);
+                    let res = corner_harris(src, block, ksize, 0.04, border);
+                    expect("corner_harris", res);
+                }
+                for ksize in [1, 3, 5] {
+                    expect("pre_corner_detect", pre_corner_detect(src, ksize, border));
+                }
+            }
+        }
+
+        let data: Vec<u8> = (0..12).map(|i| i * 17).collect();
+        check(&Matrix::from_vec(3, 4, 1, data.clone()));
+        let data = data.iter().map(|&v| f32::from(v)).collect();
+        check(&Matrix::<f32>::from_vec(3, 4, 1, data));
     }
 
     #[test]
@@ -2728,6 +2774,518 @@ mod imgproc_tests {
         let (idx1, idx2, w1, w2) = tile_interp_weights(-0.5, 2);
         assert_eq!((idx1, idx2), (0, 0)); // both clamp to the first tile
         assert_eq!((w1, w2), (0.5, 0.5)); // exact in f32
+    }
+
+    /// OpenCV 4.10.0's derivative filters raise for Wrap and Transparent and accept the other
+    /// borders (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_derivatives_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn expect<T>(name: &str, border: BorderTypes, res: crate::core::error::Result<T>) {
+                let rejected = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                match res {
+                    Ok(_) => assert!(!rejected, "{name} {border:?} returned Ok"),
+                    Err(PureCvError::InvalidInput(msg)) => {
+                        assert!(rejected, "{name} {border:?}: {msg}");
+                        assert!(msg.starts_with(&format!("{name}:")), "{msg}");
+                    }
+                    Err(e) => panic!("{name} {border:?}: {e}"),
+                }
+            }
+            for border in [
+                BorderTypes::Constant,
+                BorderTypes::Replicate,
+                BorderTypes::Reflect,
+                BorderTypes::Wrap,
+                BorderTypes::Reflect101,
+                BorderTypes::Transparent,
+                BorderTypes::Isolated,
+            ] {
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    for ksize in [-1, 1, 3, 5, 31] {
+                        let res = sobel(src, dx, dy, ksize, 1.0, 0.0, border);
+                        expect("sobel", border, res);
+                    }
+                    expect("scharr", border, scharr(src, dx, dy, 1.0, 0.0, border));
+                }
+                for ksize in [1, 3, 5] {
+                    for scale in [1.0, 2.0] {
+                        let res = laplacian(src, ksize, scale, 0.0, border);
+                        expect("laplacian", border, res);
+                    }
+                }
+            }
+        }
+
+        let data: Vec<u8> = (0..12).map(|i| i * 17).collect();
+        check(&Matrix::from_vec(3, 4, 1, data.clone()));
+        let data = data.iter().map(|&v| f32::from(v)).collect();
+        check(&Matrix::<f32>::from_vec(3, 4, 1, data));
+    }
+
+    /// OpenCV 4.10.0's box filters raise for Wrap, and for Transparent unless the kernel is 1x1,
+    /// which returns the source (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_box_filters_reject_wrap_and_transparent() {
+        fn check<T>(src: &Matrix<T>)
+        where
+            T: Default
+                + Clone
+                + PartialEq
+                + core::fmt::Debug
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync,
+        {
+            let anchor = Point2i::new(-1, -1);
+            for (width, height) in [(3, 3), (1, 3), (3, 1), (2, 1), (1, 1)] {
+                let ksize = Size2i::new(width, height);
+                let unit = (width, height) == (1, 1);
+                for border in [
+                    BorderTypes::Constant,
+                    BorderTypes::Replicate,
+                    BorderTypes::Reflect,
+                    BorderTypes::Wrap,
+                    BorderTypes::Reflect101,
+                    BorderTypes::Transparent,
+                    BorderTypes::Isolated,
+                ] {
+                    let rejected = border == BorderTypes::Wrap
+                        || (border == BorderTypes::Transparent && !unit);
+                    let results = [
+                        ("blur", blur(src, ksize, anchor, border)),
+                        ("box_filter", box_filter(src, ksize, anchor, true, border)),
+                        ("box_filter", box_filter(src, ksize, anchor, false, border)),
+                    ];
+                    for (name, res) in results {
+                        let case = format!("{name} {width}x{height} {border:?}");
+                        match res {
+                            Ok(dst) => {
+                                assert!(!rejected, "{case} returned Ok");
+                                if border == BorderTypes::Transparent {
+                                    assert_eq!(dst.data, src.data, "{case}");
+                                }
+                            }
+                            Err(PureCvError::InvalidInput(msg)) => {
+                                assert!(rejected, "{case}: {msg}");
+                                assert!(msg.starts_with(&format!("{name}:")), "{case}: {msg}");
+                            }
+                            Err(e) => panic!("{case}: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        for (rows, cols) in [(3, 4), (1, 1), (1, 4)] {
+            let data: Vec<u8> = (0..rows * cols).map(|i| (i * 17 + 5) as u8).collect();
+            let float = data.iter().map(|&v| f32::from(v) + 0.3).collect();
+            check(&Matrix::from_vec(rows, cols, 1, data));
+            check(&Matrix::<f32>::from_vec(rows, cols, 1, float));
+        }
+    }
+
+    /// OpenCV 4.10.0's `GaussianBlur` raises for Transparent, and for Wrap unless the image is
+    /// `u8` or `u16`. A 1x1 kernel accepts both, except Wrap with `i16`, `f32` and `f64` when
+    /// the size comes from the sigma (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_gaussian_blur_rejects_wrap_and_transparent() {
+        /// How the kernel becomes 1x1.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Unit {
+            No,
+            /// Given, or shrunk by a 1-pixel side.
+            Early,
+            /// Derived from a small sigma.
+            FromSigma,
+        }
+
+        fn check<T>(accepts_wrap: bool)
+        where
+            T: Default
+                + Clone
+                + PartialEq
+                + core::fmt::Debug
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + num_traits::NumCast
+                + SaturateCast
+                + Copy
+                + Send
+                + Sync
+                + 'static,
+        {
+            // (rows, cols), (kernel width, kernel height), sigma, unit
+            let cases = [
+                ((2, 3), (3, 3), 0.0, Unit::No),
+                ((2, 3), (1, 3), 0.0, Unit::No),
+                ((2, 3), (3, 1), 0.0, Unit::No),
+                ((2, 3), (0, 0), 1.0, Unit::No),
+                ((2, 3), (5, 1), 0.05, Unit::No),
+                ((1, 4), (3, 3), 0.0, Unit::No),
+                ((2, 3), (1, 1), 0.0, Unit::Early),
+                ((4, 1), (3, 1), 0.0, Unit::Early),
+                ((1, 4), (1, 3), 0.0, Unit::Early),
+                ((2, 3), (0, 0), 0.05, Unit::FromSigma),
+                ((1, 4), (0, 3), 0.05, Unit::FromSigma),
+            ];
+            for ((rows, cols), (width, height), sigma, unit) in cases {
+                let data = (0..rows * cols)
+                    .map(|i| T::from_usize(i * 17 + 5).unwrap())
+                    .collect();
+                let src = Matrix::<T>::from_vec(rows, cols, 1, data);
+                for border in [
+                    BorderTypes::Constant,
+                    BorderTypes::Replicate,
+                    BorderTypes::Reflect,
+                    BorderTypes::Wrap,
+                    BorderTypes::Reflect101,
+                    BorderTypes::Transparent,
+                    BorderTypes::Isolated,
+                ] {
+                    let extra = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                    let rejected = match border {
+                        BorderTypes::Wrap => !accepts_wrap && unit != Unit::Early,
+                        BorderTypes::Transparent => unit == Unit::No,
+                        _ => false,
+                    };
+                    let case = format!(
+                        "{} {rows}x{cols}, kernel {width}x{height}, sigma {sigma}, {border:?}",
+                        core::any::type_name::<T>()
+                    );
+                    match gaussian_blur(&src, Size2i::new(width, height), sigma, 0.0, border) {
+                        Ok(dst) => {
+                            assert!(!rejected, "{case} returned Ok");
+                            if extra && unit != Unit::No {
+                                assert_eq!(dst.data, src.data, "{case}");
+                            }
+                        }
+                        Err(PureCvError::InvalidInput(msg)) => {
+                            assert!(rejected, "{case}: {msg}");
+                            assert!(msg.starts_with("gaussian_blur:"), "{case}: {msg}");
+                        }
+                        Err(e) => panic!("{case}: {e}"),
+                    }
+                }
+            }
+        }
+
+        check::<u8>(true);
+        check::<u16>(true);
+        check::<i16>(false);
+        check::<f32>(false);
+        check::<f64>(false);
+    }
+
+    /// Transparent with a kernel one row high: from 7 taps on, OpenCV 4.10.0 copies the rows of
+    /// `u8` and `u16` images when the centre tap is exactly 1 in fixed point (8 fractional bits
+    /// for `u8`, 16 for `u16`), and raises otherwise
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_gaussian_blur_transparent_when_opencv_copies_the_rows() {
+        // (rows, cols), (kernel width, kernel height), sigmas, accepted for u8, for u16
+        let cases = [
+            ((2, 3), (7, 1), (0.05, 0.0), true, true),
+            ((2, 3), (9, 1), (0.2, 0.0), true, true),
+            ((2, 3), (7, 1), (0.204, 0.0), true, true),
+            ((2, 3), (7, 1), (0.208, 0.0), true, false),
+            ((2, 3), (7, 1), (0.28, 0.0), true, false),
+            ((2, 3), (7, 1), (0.29, 0.0), false, false),
+            ((2, 3), (7, 1), (2.0, 0.0), false, false),
+            ((2, 3), (5, 1), (0.05, 0.0), false, false),
+            ((2, 3), (1, 7), (0.05, 0.0), false, false),
+            ((2, 3), (7, 7), (0.05, 0.0), false, false),
+            // The height becomes 1: from the sigma, and from the single row.
+            ((2, 3), (7, 0), (0.05, 0.0), true, true),
+            ((1, 4), (7, 7), (0.05, 0.0), true, true),
+            // Only the horizontal sigma counts, unless the other one gives the height.
+            ((2, 3), (7, 1), (0.05, 3.0), true, true),
+            ((2, 3), (7, 1), (3.0, 0.05), false, false),
+            ((2, 3), (7, 0), (0.05, 3.0), false, false),
+        ];
+        for ((rows, cols), (width, height), (sigma1, sigma2), u8_ok, u16_ok) in cases {
+            let ksize = Size2i::new(width, height);
+            let border = BorderTypes::Transparent;
+            let data: Vec<u8> = (0..rows * cols).map(|i| (i * 17 + 5) as u8).collect();
+            let case = format!("{rows}x{cols}, kernel {width}x{height}, sigmas {sigma1}, {sigma2}");
+
+            let src = Matrix::<u8>::from_vec(rows, cols, 1, data.clone());
+            match gaussian_blur(&src, ksize, sigma1, sigma2, border) {
+                Ok(dst) => assert!(u8_ok && dst.data == src.data, "u8 {case}: {:?}", dst.data),
+                Err(e) => assert!(
+                    !u8_ok && matches!(e, PureCvError::InvalidInput(_)),
+                    "u8 {case}: {e}"
+                ),
+            }
+            let wide = data.iter().map(|&v| u16::from(v)).collect();
+            let src = Matrix::<u16>::from_vec(rows, cols, 1, wide);
+            match gaussian_blur(&src, ksize, sigma1, sigma2, border) {
+                Ok(dst) => assert!(u16_ok && dst.data == src.data, "u16 {case}: {:?}", dst.data),
+                Err(e) => assert!(
+                    !u16_ok && matches!(e, PureCvError::InvalidInput(_)),
+                    "u16 {case}: {e}"
+                ),
+            }
+            let float = data.iter().map(|&v| f32::from(v)).collect();
+            let src = Matrix::<f32>::from_vec(rows, cols, 1, float);
+            let res = gaussian_blur(&src, ksize, sigma1, sigma2, border);
+            assert!(
+                matches!(res, Err(PureCvError::InvalidInput(_))),
+                "f32 {case}"
+            );
+        }
+    }
+
+    /// Where OpenCV 4.10.0 copies the rows, the output is the source on a high-contrast image
+    /// too, where the small outer weights of the float kernel would show
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `gaussian_blur_7x1_*_transparent_*`).
+    /// On the other side of each limit it raises (the `contrast` cases of the same script).
+    #[test]
+    fn test_gaussian_blur_transparent_copy_is_the_source() {
+        // Alternating columns, and a step at each edge.
+        let pattern = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1];
+        let ksize = Size2i::new(7, 1);
+        let border = BorderTypes::Transparent;
+
+        let data = pattern.iter().map(|&v| v * u8::MAX).collect();
+        let src = Matrix::<u8>::from_vec(2, 10, 1, data);
+        let dst = gaussian_blur(&src, ksize, 0.28, 0.0, border).unwrap();
+        assert_eq!(dst.data, src.data, "u8");
+        let res = gaussian_blur(&src, ksize, 0.29, 0.0, border);
+        assert!(matches!(res, Err(PureCvError::InvalidInput(_))), "u8");
+
+        let data = pattern.iter().map(|&v| u16::from(v) * u16::MAX).collect();
+        let src = Matrix::<u16>::from_vec(2, 10, 1, data);
+        let dst = gaussian_blur(&src, ksize, 0.204, 0.0, border).unwrap();
+        assert_eq!(dst.data, src.data, "u16");
+        let res = gaussian_blur(&src, ksize, 0.208, 0.0, border);
+        assert!(matches!(res, Err(PureCvError::InvalidInput(_))), "u16");
+    }
+
+    /// Wrap with `u8` and `u16`: OpenCV 4.10.0's values
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `gaussian_blur_3x3_sigma0_wrap_*`).
+    /// The `u16` middle column is compared within 1: its value is exactly 162.5, which OpenCV
+    /// rounds up and purecv rounds to even. This rounding does not depend on the border.
+    #[test]
+    fn test_gaussian_blur_wrap_matches_opencv() {
+        let ksize = Size2i::new(3, 3);
+        let src = Matrix::<u8>::from_vec(2, 3, 1, vec![0, 225, 194, 3, 228, 197]);
+        let dst = gaussian_blur(&src, ksize, 0.0, 0.0, BorderTypes::Wrap).unwrap();
+        assert_eq!(dst.data, [106, 163, 155, 106, 163, 155]);
+
+        let src = Matrix::<u16>::from_vec(2, 3, 1, vec![0, 225, 194, 3, 228, 197]);
+        let dst = gaussian_blur(&src, ksize, 0.0, 0.0, BorderTypes::Wrap).unwrap();
+        let expected = [106u16, 163, 155, 106, 163, 155];
+        for (i, (a, e)) in dst.data.iter().zip(expected).enumerate() {
+            let tolerance = u16::from(i % 3 == 1);
+            assert!(a.abs_diff(e) <= tolerance, "element {i}: {a} vs {e}");
+        }
+    }
+
+    /// OpenCV 4.10.0's `bilateralFilter` raises for Transparent, except for a uniform `f32`
+    /// image, which it copies (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_bilateral_filter_rejects_transparent() {
+        fn assert_rejected<T: core::fmt::Debug>(res: Result<Matrix<T>>, case: &str) {
+            match res {
+                Err(PureCvError::InvalidInput(msg)) => {
+                    assert!(msg.starts_with("bilateral_filter:"), "{case}: {msg}")
+                }
+                Err(e) => panic!("{case}: {e}"),
+                Ok(_) => panic!("{case} returned Ok"),
+            }
+        }
+
+        let data = vec![0u8, 225, 194, 3, 228, 197];
+        let float = data.iter().map(|&v| f32::from(v)).collect();
+        let src_u8 = Matrix::<u8>::from_vec(2, 3, 1, data);
+        let src_f32 = Matrix::<f32>::from_vec(2, 3, 1, float);
+        let flat_u8 = Matrix::<u8>::from_vec(2, 3, 1, vec![7; 6]);
+        let flat_f32 = Matrix::<f32>::from_vec(2, 3, 1, vec![7.0; 6]);
+
+        let transparent = BorderTypes::Transparent;
+        for d in [1, 3, 5, 0] {
+            let u8_res = bilateral_filter(&src_u8, d, 50.0, 2.0, transparent);
+            assert_rejected(u8_res, &format!("u8 d={d}"));
+            let flat_res = bilateral_filter(&flat_u8, d, 50.0, 2.0, transparent);
+            assert_rejected(flat_res, &format!("uniform u8 d={d}"));
+            let f32_res = bilateral_filter(&src_f32, d, 50.0, 2.0, transparent);
+            assert_rejected(f32_res, &format!("f32 d={d}"));
+            let copy = bilateral_filter(&flat_f32, d, 50.0, 2.0, transparent).unwrap();
+            assert_eq!(copy.data, flat_f32.data, "uniform f32 d={d}");
+        }
+
+        for border in [
+            BorderTypes::Constant,
+            BorderTypes::Replicate,
+            BorderTypes::Reflect,
+            BorderTypes::Wrap,
+            BorderTypes::Reflect101,
+            BorderTypes::Isolated,
+        ] {
+            assert!(bilateral_filter(&src_u8, 3, 50.0, 2.0, border).is_ok());
+            assert!(bilateral_filter(&src_f32, 3, 50.0, 2.0, border).is_ok());
+        }
+    }
+
+    /// Wrap: OpenCV 4.10.0's values, `f32` within 1e-4
+    /// (`scripts/opencv_ref/imgproc_border_types.py`, `bilateral_filter_d3_sc50_ss2_wrap_*`).
+    #[test]
+    fn test_bilateral_filter_wrap_matches_opencv() {
+        let data = vec![0u8, 225, 194, 3, 228, 197];
+        let float = data.iter().map(|&v| f32::from(v)).collect();
+
+        let src = Matrix::<u8>::from_vec(2, 3, 1, data);
+        let dst = bilateral_filter(&src, 3, 50.0, 2.0, BorderTypes::Wrap).unwrap();
+        assert_eq!(dst.data, [2, 220, 202, 1, 220, 202]);
+
+        let src = Matrix::<f32>::from_vec(2, 3, 1, float);
+        let dst = bilateral_filter(&src, 3, 50.0, 2.0, BorderTypes::Wrap).unwrap();
+        let expected = [
+            1.949_645_5,
+            220.044_11,
+            201.955_08,
+            1.122_833_4,
+            220.015_24,
+            201.926_57,
+        ];
+        for (i, (a, e)) in dst.data.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < 1e-4, "element {i}: {a} vs {e}");
+        }
+    }
+
+    /// OpenCV 4.10.0's `erode`, `dilate` and `morphologyEx` raise for Wrap and Transparent,
+    /// unless `iterations` is 0 or the kernel is 1x1, where they copy the source
+    /// (`scripts/opencv_ref/imgproc_border_types.py`).
+    #[test]
+    fn test_morphology_rejects_wrap_and_transparent() {
+        fn check<T>()
+        where
+            T: Default
+                + Clone
+                + Copy
+                + PartialOrd
+                + core::fmt::Debug
+                + Send
+                + Sync
+                + num_traits::Num
+                + num_traits::Bounded
+                + num_traits::ToPrimitive
+                + num_traits::FromPrimitive
+                + SimdElement
+                + SaturatingOps
+                + 'static,
+        {
+            let data = (0..6).map(|i| T::from_usize(i * 17 + 5).unwrap()).collect();
+            let src = Matrix::<T>::from_vec(2, 3, 1, data);
+            let zeros = [T::zero(); 6];
+            let centre = types::Point::new(-1_i32, -1_i32);
+            let element = |shape, width, height| {
+                get_structuring_element(shape, types::Size::new(width, height), centre).unwrap()
+            };
+            let kernels = [
+                ("3x3", element(MorphShapes::Rect, 3, 3)),
+                ("1x3", element(MorphShapes::Rect, 1, 3)),
+                ("3x1", element(MorphShapes::Rect, 3, 1)),
+                ("cross", element(MorphShapes::Cross, 3, 3)),
+                ("empty", Matrix::<u8>::new(0, 0, 1)),
+                ("1x1", element(MorphShapes::Rect, 1, 1)),
+            ];
+            let ops = [
+                MorphTypes::Erode,
+                MorphTypes::Dilate,
+                MorphTypes::Open,
+                MorphTypes::Close,
+                MorphTypes::Gradient,
+                MorphTypes::TopHat,
+                MorphTypes::BlackHat,
+            ];
+            for (name, kernel) in &kernels {
+                for iterations in [0, 1, 2] {
+                    let unchanged = iterations == 0 || *name == "1x1";
+                    for border in [
+                        BorderTypes::Constant,
+                        BorderTypes::Replicate,
+                        BorderTypes::Reflect,
+                        BorderTypes::Wrap,
+                        BorderTypes::Reflect101,
+                        BorderTypes::Transparent,
+                        BorderTypes::Isolated,
+                    ] {
+                        let extra = matches!(border, BorderTypes::Wrap | BorderTypes::Transparent);
+                        let case = format!(
+                            "{}, kernel {name}, iterations {iterations}, {border:?}",
+                            core::any::type_name::<T>()
+                        );
+                        // `expected` is the output when the call changes nothing.
+                        let verify = |res: Result<Matrix<T>>, expected: &[T], call: &str| match res
+                        {
+                            Ok(dst) => {
+                                assert!(unchanged || !extra, "{call}, {case} returned Ok");
+                                if unchanged {
+                                    assert_eq!(dst.data, expected, "{call}, {case}");
+                                }
+                            }
+                            Err(PureCvError::InvalidInput(msg)) => {
+                                assert!(extra && !unchanged, "{call}, {case}: {msg}");
+                                let name = msg.split(':').next().unwrap();
+                                if call == "erode" || call == "dilate" {
+                                    assert_eq!(name, call, "{case}: {msg}");
+                                } else {
+                                    assert!(
+                                        name == "erode" || name == "dilate",
+                                        "{call}, {case}: {msg}"
+                                    );
+                                }
+                            }
+                            Err(e) => panic!("{call}, {case}: {e}"),
+                        };
+                        verify(
+                            erode(&src, kernel, centre, iterations, border),
+                            &src.data,
+                            "erode",
+                        );
+                        verify(
+                            dilate(&src, kernel, centre, iterations, border),
+                            &src.data,
+                            "dilate",
+                        );
+                        for op in ops {
+                            let expected: &[T] = match op {
+                                MorphTypes::Gradient
+                                | MorphTypes::TopHat
+                                | MorphTypes::BlackHat => &zeros,
+                                _ => &src.data,
+                            };
+                            verify(
+                                morphology_ex(&src, op, kernel, centre, iterations, border),
+                                expected,
+                                &format!("morphology_ex {op:?}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        check::<u8>();
+        check::<f32>();
     }
 }
 

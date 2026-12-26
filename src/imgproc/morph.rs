@@ -48,6 +48,7 @@ use crate::core::simd::SimdElement;
 use crate::core::types::{BorderTypes, Point, Size};
 use crate::core::utils::border_interpolate;
 use crate::core::Matrix;
+use crate::imgproc::filter::reject_borders;
 use num_traits::{Bounded, FromPrimitive, Num, ToPrimitive};
 
 #[cfg(feature = "parallel")]
@@ -564,6 +565,18 @@ fn empty_kernel_substitute(iterations: usize) -> Result<(Matrix<u8>, Point<i32>)
     Ok((kernel, Point::new(anchor, anchor)))
 }
 
+/// Rejects Wrap and Transparent for `erode` and `dilate`, except with a 1x1 kernel.
+fn reject_morph_borders(name: &str, kernel: &Matrix<u8>, border_type: BorderTypes) -> Result<()> {
+    if kernel.rows == 1 && kernel.cols == 1 {
+        return Ok(());
+    }
+    reject_borders(
+        name,
+        border_type,
+        &[BorderTypes::Wrap, BorderTypes::Transparent],
+    )
+}
+
 /// Erodes an image by using a specific structuring element.
 ///
 /// The function erodes the source image using the specified structuring
@@ -579,6 +592,21 @@ fn empty_kernel_substitute(iterations: usize) -> Result<(Matrix<u8>, Point<i32>)
 ///
 /// An empty `kernel` means a 3x3 rectangle: as OpenCV, `iterations` passes of it run as
 /// one pass of a `(1 + 2 * iterations)`-square rectangle anchored at its centre.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// Both borders are accepted when `iterations` is 0, where the source is returned, and when the
+/// kernel is 1x1: OpenCV copies the source in both cases, before any border is used
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L954-L958>).
+/// This function returns the source for a 1x1 kernel only when its value is not 0.
+///
+/// It also returns `InvalidInput` when `kernel` is empty and `iterations` needs a rectangle too
+/// large to represent.
 pub fn erode<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -592,6 +620,7 @@ where
     if iterations == 0 {
         return Ok(src.clone());
     }
+    reject_morph_borders("erode", kernel, border_type)?;
     if kernel.data.is_empty() {
         let (k, a) = empty_kernel_substitute(iterations)?;
         return morph_op(src, &k, a, border_type, true);
@@ -618,6 +647,20 @@ where
 /// * `border_type` - Border extrapolation method.
 ///
 /// An empty `kernel` means a 3x3 rectangle, as in [`erode`].
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for [`BorderTypes::Wrap`] and [`BorderTypes::Transparent`], as OpenCV
+/// raises an error
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/filter.dispatch.cpp#L130>,
+/// <https://github.com/opencv/opencv/blob/4.10.0/modules/core/src/copy.cpp#L791>).
+///
+/// Both borders are accepted when `iterations` is 0, where the source is returned, and when the
+/// kernel is 1x1: OpenCV copies the source in both cases, before any border is used
+/// (<https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/morph.dispatch.cpp#L954-L958>).
+/// This function returns the source for a 1x1 kernel only when its value is not 0.
+///
+/// It also returns `InvalidInput` as [`erode`] does for an empty kernel.
 pub fn dilate<T>(
     src: &Matrix<T>,
     kernel: &Matrix<u8>,
@@ -631,6 +674,7 @@ where
     if iterations == 0 {
         return Ok(src.clone());
     }
+    reject_morph_borders("dilate", kernel, border_type)?;
     if kernel.data.is_empty() {
         let (k, a) = empty_kernel_substitute(iterations)?;
         return morph_op(src, &k, a, border_type, false);
@@ -671,6 +715,12 @@ where
 /// | [`MorphTypes::Gradient`]   | dilate(src) − erode(src)   |
 /// | [`MorphTypes::TopHat`]     | src − open(src)            |
 /// | [`MorphTypes::BlackHat`]   | close(src) − src           |
+///
+/// # Errors
+///
+/// Every operation goes through [`erode`] and [`dilate`], so it returns their errors: see
+/// [`erode`] for the rejected borders and the two exceptions. The message names the function
+/// that rejected the call, `erode` or `dilate`.
 pub fn morphology_ex<T>(
     src: &Matrix<T>,
     op: MorphTypes,
