@@ -2,6 +2,176 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.0] - 2026-12-26
+
+This release completes the core and imgproc steps of [#268]: the functions of both modules now follow OpenCV 4.10.0 where the parity audit found differences. Many results, bounds and error cases change, so check the list below before you upgrade.
+
+**Breaking changes in core**
+
+- Signatures and bounds: `sum`, `mean` and `determinant` return `Result`, and `copy_make_border` needs `PartialEq` ([#285]); the arithmetic, `*_scalar`, `add_weighted`, `gemm`, `transform`, `normalize`, `reduce` and `convert_to` functions have new trait bounds, and `ReduceTypes` gains `Sum2` ([#284]).
+- Output values: integer results round and saturate, and float division by zero follows IEEE ([#284]); `CV_LOG2`, `check_range`, `invert`, `psnr`, `flip_nd`, `get_optimal_dft_size`, `ones`, `eye` and the `copy_make_border` codes follow OpenCV ([#285]); `dft` of real input returns CCS and `idft` no longer scales ([#286]); `kmeans` draws its centers as OpenCV does ([#287]).
+- Now an error: scalars on more than 4 channels, the `reduce` type pairs OpenCV rejects and a `dtype` of another depth in `normalize` ([#284]); `sum` and `mean` on more than 4 channels ([#285]); invalid initial labels in `kmeans` ([#287]).
+
+**Breaking changes in imgproc**
+
+- Signatures and bounds: `SaturateCast` or `'static` on the filters and derivatives ([#288]), `SaturatingOps` on `morphology_ex` ([#284]), `'static` on `canny` ([#300]); `InterpolationFlags` is `#[non_exhaustive]` ([#290]); `cvt_color` returns `PureCvError`, `calc_back_project` returns `Matrix<T>` and `HistCompMethods` has OpenCV's numbers ([#296]).
+- Output values: filters, derivatives and `threshold` ([#288], [#296]); pyramids, `resize`, `remap` and `warp_perspective` ([#290], [#296], [#305]); RGB to gray, `equalize_hist` and `Clahe` ([#296]); corner responses, `good_features_to_track` and `corner_sub_pix` ([#297]); `canny` and the Hough transforms ([#300]).
+- Now `InvalidInput`: element types OpenCV rejects ([#288], [#290], [#296], [#297]), with `canny` on `u8` only ([#300]); invalid parameters and images ([#288], [#290], [#297], [#300], [#305]); borders OpenCV rejects, in the pyramids ([#290]) and `Wrap` and `Transparent` in the filters, morphology and corner responses ([#311]).
+
+**Breaking changes in the wasm package**
+
+- Types: `canny` takes a `u8` Mat ([#300]); `calcBackProjectUniform` and `calcBackProjectNonUniform` return a `u8` Mat for `u8` images ([#296]).
+- Values: `HIST_CMP_INTERSECT`, `HIST_CMP_BHATTACHARYYA` and `HIST_CMP_CHISQR_ALT` have OpenCV's numbers ([#296]).
+- Errors: the bindings throw for the borders that imgproc now rejects ([#290], [#311]).
+
+The open follow-ups are listed in [#268].
+
+[#268]: https://github.com/webarkit/purecv/issues/268
+[#284]: https://github.com/webarkit/purecv/pull/284
+[#285]: https://github.com/webarkit/purecv/pull/285
+[#286]: https://github.com/webarkit/purecv/pull/286
+[#287]: https://github.com/webarkit/purecv/pull/287
+[#288]: https://github.com/webarkit/purecv/pull/288
+[#290]: https://github.com/webarkit/purecv/pull/290
+[#296]: https://github.com/webarkit/purecv/pull/296
+[#297]: https://github.com/webarkit/purecv/pull/297
+[#300]: https://github.com/webarkit/purecv/pull/300
+[#305]: https://github.com/webarkit/purecv/pull/305
+[#311]: https://github.com/webarkit/purecv/pull/311
+
+### ⚙️ Miscellaneous Tasks
+
+- *(core)* Satisfy clippy 1.98 in normalize and transform
+- *(core)* Merge the PR 284 fixes into the edges branch
+- *(core)* Merge the PR 285 border fix into the dft branch
+- *(core)* Merge the PR 285 Miri test fix into the dft branch
+- *(bench)* Add a kmeans_20000x8_k16 benchmark
+- *(bench)* Add a hough_circles_512x512_r10_60 benchmark
+- *(bench)* Remap, warp_perspective and corner_sub_pix
+
+### ⚡ Performance
+
+- *(parallel)* Run convert_to_scaled on the Rayon pool
+- *(core)* Bring normalize back to its baseline speed
+- *(core)* Map reflected border indices in constant time
+- *(imgproc)* Keep laplacian's float images on the f32 sobel path
+- *(imgproc)* Remap and warp_perspective blend and store whole pixels directly
+
+### 🐛 Bug Fixes
+
+- *(core)* [**breaking**] Saturate integer add, subtract, multiply and absdiff
+- *(core)* [**breaking**] Make convert_to round half to even and saturate
+- *(core)* [**breaking**] Round integer divide and make float division IEEE
+- *(core)* [**breaking**] Round and saturate scalar operands like OpenCV
+- *(core)* Restore the UTF-8 comments in the parity tests
+- *(core)* [**breaking**] Round and saturate add_weighted integer outputs
+- *(core)* Round convert_scale_abs ties to even
+- *(core)* [**breaking**] Round normalize output, sort bounds and honour dtype
+- *(core)* [**breaking**] Round reduce averages, reject overflowing sums, add reduce_to
+- *(core)* [**breaking**] Round and saturate transform integer outputs
+- *(core)* Accept a full type code in normalize, tolerate >4 channel scalars, fix stale docs
+- *(core)* [**breaking**] Port the fixed-point transform_8u kernel for u8 3 -> 3
+- *(core)* [**breaking**] Reject scalar operands on more than four channels
+- *(core)* [**breaking**] CV_LOG2 is ln 2, matching cvdef.h
+- *(core)* [**breaking**] Check_range upper bound is exclusive
+- *(core)* [**breaking**] Match OpenCV edge semantics for initializers, stats, flip_nd, dft size and psnr
+- *(core)* [**breaking**] Invert returns a non-zero flag, not the determinant
+- *(core)* Invert gives an n x n zero matrix on singular input
+- *(core)* [**breaking**] Copy_make_border follows BorderTypes and no longer panics on oversized borders
+- *(core)* Check_range rounds integer bounds like OpenCV
+- *(core)* Determinant and mean of an empty matrix match OpenCV
+- *(core)* Check_range saturates integer bounds outside the int range
+- *(core)* Border_interpolate no longer divides by zero on an empty axis
+- *(core)* [**breaking**] Idft no longer scales by default
+- *(core)* [**breaking**] Dft of real input returns CCS by default
+- *(core)* Norm treats an empty mask as no mask, and document i32 wrap
+- *(core)* [**breaking**] Kmeans draws centers and clamps criteria like OpenCV
+- *(core)* Normalize treats an empty mask as no mask, like norm
+- *(core)* Kmeans errors when no attempt has a finite compactness
+- *(imgproc)* Size the separable SIMD morphology padding in elements
+- *(imgproc)* [**breaking**] Port OpenCV's bit-exact Gaussian kernel and 8-bit blur
+- *(imgproc)* Reject non-positive hough_circles arguments instead of panicking
+- *(imgproc)* [**breaking**] Round and saturate integer outputs of blur, box_filter and the derivatives
+- *(imgproc)* [**breaking**] Follow OpenCV's integer threshold rules and add Otsu and triangle
+- *(imgproc)* Round ellipse rows and accept an empty morphology kernel as OpenCV
+- *(imgproc)* [**breaking**] Port getDerivKernels with ksize 1, odd sizes up to 31 and normalize
+- *(imgproc)* [**breaking**] Give median_blur OpenCV's replicate border, ksize 1 and type rules
+- *(imgproc)* [**breaking**] Port OpenCV's bilateral filter: circular window, L1 colour distance
+- *(wasm)* Dispatch medianBlur and bilateralFilter on u8 and f32
+- *(imgproc)* Apply laplacian's scale and delta once; guard deriv orders and canny's aperture
+- *(imgproc)* Keep tall ellipse kernels and empty-kernel substitutes from overflowing
+- *(imgproc)* Reject gaussian sizes from sigma that do not fit in i32
+- *(imgproc)* Weigh bilateral f32 colour distances past the table by the Gaussian itself
+- *(imgproc)* [**breaking**] Port pyrDown/pyrUp edge rules, keep float pyramids unrounded (#238)
+- *(wasm)* Document the borders pyrDown, pyrUp and buildPyramid accept
+- *(imgproc)* [**breaking**] Port OpenCV's INTER_LINEAR resize, add resize_with (#236)
+- *(imgproc)* [**breaking**] Port OpenCV's INTER_LINEAR remap and warpPerspective, add warp_perspective_with (#237)
+- *(imgproc)* Reject resize buffers past isize::MAX bytes instead of panicking
+- *(imgproc)* [**breaking**] Port OpenCV's 15-bit RGB to gray and return PureCvError from cvt_color (#191)
+- *(imgproc)* [**breaking**] Give HistCompMethods OpenCV's discriminants
+- *(wasm)* [**breaking**] Number HIST_CMP_* like OpenCV's HISTCMP_*
+- *(imgproc)* [**breaking**] Return calc_back_project in the images' depth
+- *(imgproc)* [**breaking**] Round nearest warps, pyramids, equalize_hist and Clahe as OpenCV
+- *(imgproc)* [**breaking**] Pad Clahe like OpenCV when only one side divides the grid
+- *(imgproc)* [**breaking**] Filter f64 images in f64 in sobel and laplacian
+- *(imgproc)* [**breaking**] Run laplacian ksize 1 and 3 with a scale as one filter2D
+- *(imgproc)* [**breaking**] Scale the corner responses like OpenCV
+- *(imgproc)* [**breaking**] Port OpenCV's good_features_to_track, with a mask
+- *(imgproc)* [**breaking**] Port OpenCV's cornerSubPix
+- *(wasm)* Correct the docs of the corner bindings
+- *(imgproc)* [**breaking**] Port OpenCV's Canny
+- *(imgproc)* [**breaking**] Port OpenCV's HoughCircles (HOUGH_GRADIENT)
+- *(imgproc)* [**breaking**] Port OpenCV's HoughLines (standard transform)
+- *(imgproc)* [**breaking**] Port OpenCV's HoughLinesP (probabilistic transform)
+- *(wasm)* [**breaking**] Canny takes u8 and the Hough binding docs follow the port
+- *(imgproc)* Hough_circles' voting accumulators use fallible allocation
+- *(imgproc)* [**breaking**] Warp_perspective follows OpenCV for W = 0 and an empty dsize
+- *(imgproc)* [**breaking**] Sobel, scharr and laplacian reject the Wrap and Transparent borders
+- *(imgproc)* [**breaking**] Blur and box_filter reject the Wrap and Transparent borders
+- *(imgproc)* [**breaking**] The corner responses reject the Wrap and Transparent borders
+- *(imgproc)* [**breaking**] Gaussian_blur and bilateral_filter reject the borders OpenCV rejects
+- *(imgproc)* [**breaking**] Erode, dilate and morphology_ex reject the Wrap and Transparent borders
+- *(imgproc)* Gaussian_blur accepts Transparent where OpenCV copies the rows
+- *(imgproc)* Gaussian_blur returns the source where OpenCV copies the rows
+
+### 📚 Documentation
+
+- Add the implementation plan for the core parity fixes
+- *(core)* Describe the u16 multiply divergence by its real cause
+- *(core)* Correct stale comments and the optimal dft size doc
+- *(core)* State purecv's complex-input dft behaviour and bench the CCS path
+- *(core)* Correct the i32 norm note and pin kmeans attempts and seeds
+- *(core)* Use ASCII in the norm and kmeans comments
+- *(imgproc)* State what remap, warp_perspective_with and the 2x resize do not match
+- *(imgproc)* State hough_circles' output order and the houghCircles errors
+- *(imgproc)* State what the allocation in create_dst was measured to cost
+- *(imgproc)* Point the unsupported remap map formats to #306
+
+### 🕸️ WebAssembly & Emscripten
+
+- *(wasm)* GetRectSubPix, and the remap and warpPerspective docs follow the port
+
+### 🚀 Features
+
+- *(core)* Add has_non_zero matching hasNonZero
+- *(core)* Add L2SQR, Hamming and the two-array and relative norm
+- *(imgproc)* [**breaking**] Remap_with takes two-channel maps
+- *(imgproc)* WarpFlags::with_relative_map for remap_with
+- *(imgproc)* Remap_into and warp_perspective_into
+- *(imgproc)* Get_rect_sub_pix
+- *(imgproc)* Resize's other OpenCV 4.10.0 interpolation modes (#268, 6) (#309)
+
+### 🧪 Testing
+
+- *(core)* Separate the u16 multiply overflow from the OpenCV-measured bounds
+- *(core)* Keep only measured values in the u16 multiply bounds
+- *(core)* Keep the border_interpolate tests fast under Miri
+- *(core)* Check the two-array and relative norm against OpenCV's values
+- *(imgproc)* Pin #157's reference-image fixtures and flat bilateral levels
+- *(imgproc)* Pin warp_perspective with M = 1e200*I and 1e-200*I
+- *(imgproc)* Measure laplacian ksize 1 and 3 on OpenCV's generic path
+- *(imgproc)* Measure the borders OpenCV's filters reject
+
 ## [0.12.0] - 2026-11-02
 
 ### ⚙️ Miscellaneous Tasks
