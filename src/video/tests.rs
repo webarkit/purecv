@@ -37,7 +37,7 @@
 #[cfg(test)]
 mod video_tests {
     use crate::core::types::{BorderTypes, Point2f, Size2i, TermCriteria, TermType};
-    use crate::core::Matrix;
+    use crate::core::{Matrix, PureCvError};
     use crate::imgproc::derivatives::scharr;
     use crate::video::optical_flow::{
         build_optical_flow_pyramid, calc_optical_flow_pyramid_lk,
@@ -1068,6 +1068,43 @@ mod video_tests {
             0.0,
         );
         assert!(ok.is_ok(), "win 3x3 is the smallest valid size");
+    }
+
+    #[test]
+    fn test_lk_rejects_overflowing_window_area() {
+        let img = quadratic_bowl();
+        let points = [Point2f::new(16.0, 16.0)];
+        for pts in [&points[..], &[]] {
+            let result = calc_optical_flow_pyramid_lk(
+                &img,
+                &img,
+                pts,
+                None,
+                Size2i::new(1 << 30, 3),
+                0,
+                TermCriteria::new(TermType::Both, 30, 0.01),
+                0,
+                0.0,
+            );
+            assert!(matches!(result, Err(PureCvError::InvalidInput(_))));
+        }
+    }
+
+    #[test]
+    fn test_lk_prebuilt_rejects_overflowing_window_area() {
+        let pyramid = reusable_pyramid(&quadratic_bowl(), Size2i::new(5, 5), true, 0);
+        let result = calc_optical_flow_pyramid_lk_with_pyramids(
+            &pyramid,
+            &pyramid,
+            &[Point2f::new(16.0, 16.0)],
+            None,
+            Size2i::new(46_341, 46_341),
+            0,
+            TermCriteria::new(TermType::Both, 30, 0.01),
+            0,
+            0.0,
+        );
+        assert!(matches!(result, Err(PureCvError::InvalidInput(_))));
     }
 
     // ------------------------------------------------------------------
